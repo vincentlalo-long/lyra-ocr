@@ -69,6 +69,15 @@ LANGUAGE_PROFILES: dict[str, LanguageProfile] = {
         fallback_ocr_model_id="korean_PP-OCRv5_rec_mobile",
         whisper_lang="ko",
     ),
+    "und-Latn": LanguageProfile(
+        code="und-Latn",
+        name="Undetermined Latin",
+        fallback_ocr_model_id="latin_PP-OCRv5_rec_mobile",
+        whisper_lang=None,
+        allow_symspell_repair=False,
+        bypass_en_oov_gate=True,
+        is_cjk_unspaced=False,
+    ),
     "und": LanguageProfile(
         code="und",
         name="Undetermined",
@@ -211,6 +220,7 @@ def romaji_score(text: str) -> float:
 
     total_tokens = len(tokens)
     romaji_tokens = 0
+    raw_romaji_tokens = 0
     unambiguous_romaji_tokens = 0
     positive_ja_hits = 0
     has_english = False
@@ -227,9 +237,13 @@ def romaji_score(text: str) -> float:
         if tok_is_english:
             has_english = True
 
+        is_raw_mora = bool(_ROMAJI_TOKEN_RE.fullmatch(tok_lower))
+        if is_raw_mora:
+            raw_romaji_tokens += 1
+
         norm_tok = (
             tok_lower
-            if (tok_is_english or _ROMAJI_TOKEN_RE.fullmatch(tok_lower))
+            if (tok_is_english or is_raw_mora)
             else _normalize_romaji_ocr_token(tok_lower)
         )
         if _ROMAJI_TOKEN_RE.fullmatch(norm_tok):
@@ -264,22 +278,74 @@ def romaji_score(text: str) -> float:
     if total_tokens <= 4 and positive_ja_hits == 0 and has_english:
         return 0.0
 
+    # 3+ token non-English Latin lines (e.g. Indonesian, Tagalog, Italian) with zero Japanese
+    # particles/morphology — or relying on OCR confusable normalization (l->t, ck->ok) without
+    # >= 2 genuine Japanese indicators — must not hijack ja-Latn.
+    if total_tokens >= 3 and (
+        positive_ja_hits == 0
+        or (raw_romaji_tokens < romaji_tokens and positive_ja_hits < 2)
+    ):
+        return 0.0
+
     unambiguous_ratio = unambiguous_romaji_tokens / total_tokens
     return min(1.0, unambiguous_ratio + (0.15 if positive_ja_hits >= 2 else 0.0))
+
+
+_EN_FUNCTION_WORDS = frozenset({
+    "the", "and", "you", "that", "for", "are", "with", "this", "have", "from",
+    "they", "was", "but", "not", "what", "all", "were", "when", "your", "can",
+    "said", "there", "will", "out", "them", "then", "she", "him", "her", "his",
+    "has", "had", "been", "who", "would", "could", "should", "into", "our",
+    "just", "know", "about", "like", "where", "here", "how", "why",
+    "don't", "i'm", "it's", "you're", "we're", "can't", "won't", "didn't",
+})
+
+
+def _has_english_lexical_evidence(tokens: list[str]) -> bool:
+    """Return True when ASCII alpha tokens (len >= 2) show sufficient English lexicon support."""
+    alpha_tokens: list[str] = []
+    for tok in tokens:
+        norm_tok = tok.replace("\u2019", "'").lower()
+        stripped = norm_tok.replace("'", "")
+        if len(norm_tok) >= 2 and stripped.isascii() and stripped.isalpha():
+            alpha_tokens.append(norm_tok)
+
+    if not alpha_tokens:
+        return False
+
+    try:
+        from lyra_ocr.lyric.text_repair import get_lexicon
+
+        words = get_lexicon()
+    except Exception:
+        return True
+    if not words:
+        return True
+
+    hits = sum(1 for tok in alpha_tokens if tok in words)
+    if (hits / len(alpha_tokens)) >= 0.40:
+        return True
+    if len(tokens) == 3 and any(
+        tok in _EN_FUNCTION_WORDS or words.get(tok, 0) >= 500_000_000
+        for tok in alpha_tokens
+    ):
+        return True
+    return False
 
 
 def detect_line_lang(text: str) -> str:
     """Classify the language/script of a single line of text.
 
     Returns:
-        'ja'      : Japanese containing Hiragana/Katakana
-        'ko'      : Korean containing Hangul
-        'vi'      : Vietnamese containing Vietnamese diacritics/characters
-        'zh'      : Chinese / CJK Unified Ideographs without Kana/Hangul
-        'es'      : Spanish
-        'ja-Latn' : Japanese written in Romaji (Latin script)
-        'en'      : English or generic Latin text
-        'und'     : Undetermined (empty, digits, punctuation only)
+        'ja'       : Japanese containing Hiragana/Katakana
+        'ko'       : Korean containing Hangul
+        'vi'       : Vietnamese containing Vietnamese diacritics/characters
+        'zh'       : Chinese / CJK Unified Ideographs without Kana/Hangul
+        'es'       : Spanish
+        'ja-Latn'  : Japanese written in Romaji (Latin script)
+        'en'       : English (or < 3 Latin tokens)
+        'und-Latn' : Non-English unrecognized Latin text (>= 3 tokens, < 40% English lexicon hits)
+        'und'      : Undetermined (empty, digits, punctuation only)
     """
     if not text or not text.strip():
         return "und"
@@ -340,14 +406,16 @@ def detect_line_lang(text: str) -> str:
     if n_vi_unambiguous >= 3 and n_vi_distinctive >= 2:
         return "vi"
 
-    # 4. Latin Script (Romaji vs English/Spanish/Latin)
+    # 4. Latin Script (Romaji vs English vs Undetermined Latin)
     if has_latin:
         score = romaji_score(norm)
         # Require score >= 0.6 and at least 2 tokens, or single high-confidence token
-        tokens = re.findall(r"[A-Za-zāīūēōâîûêô]+(?:'[A-Za-z]+)*", norm)
+        tokens = re.findall(r"[A-Za-zāīūēōâîûêô]+(?:['\u2019][A-Za-z]+)*", norm)
         if score >= 0.6 and len(tokens) >= 2:
             return "ja-Latn"
-        return "en"
+        if len(tokens) < 3 or _has_english_lexical_evidence(tokens):
+            return "en"
+        return "und-Latn"
 
     return "und"
 
@@ -356,6 +424,7 @@ def vote_layer_lang(line_langs: Sequence[str]) -> str:
     """Aggregate per-line language classifications for an entire spatial text layer.
 
     Promotes pure CJK lines ('zh') to Japanese ('ja') if the layer contains Japanese Kana lines.
+    Preserves 'und-Latn' over 'en' unless 'en' strictly outnumbers 'und-Latn'.
     """
     valid = [l for l in line_langs if l and l != "und"]
     if not valid:
@@ -371,4 +440,7 @@ def vote_layer_lang(line_langs: Sequence[str]) -> str:
             normalized.append(l)
 
     counts = Counter(normalized)
-    return counts.most_common(1)[0][0]
+    top_lang, top_count = counts.most_common(1)[0]
+    if top_lang == "en" and counts.get("und-Latn", 0) >= top_count:
+        return "und-Latn"
+    return top_lang

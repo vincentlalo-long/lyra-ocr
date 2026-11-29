@@ -114,16 +114,44 @@ def build_corpus_vocab(
     return vocab
 
 
-def _variant_quality(text: str, vocab: Mapping[str, int] | None, cache: dict[str, float]) -> float:
-    if text not in cache:
-        cache[text] = text_quality(text, vocab)
-    return cache[text]
+def _variant_quality(
+    text: str,
+    vocab: Mapping[str, int] | None,
+    cache: dict[str, float],
+    *,
+    lang: str = "en",
+) -> float:
+    cache_key = text if lang == "en" else f"{lang}\0{text}"
+    if cache_key not in cache:
+        if lang == "en":
+            cache[cache_key] = text_quality(text, vocab)
+        else:
+            raw = (text or "").strip()
+            if not raw:
+                cache[cache_key] = 0.0
+            else:
+                non_space = sum(1 for ch in raw if not ch.isspace())
+                alpha = sum(1 for ch in raw if ch.isalpha())
+                alpha_ratio = alpha / max(1, non_space)
+                if _is_cjk(raw) or get_language_profile(lang).is_cjk_unspaced:
+                    long_merged_ratio = 0.0
+                else:
+                    latin_tokens = re.findall(r"[A-Za-z\u00c0-\u024f\u1e00-\u1eff]+", raw)
+                    long_merged_ratio = (
+                        sum(1 for tok in latin_tokens if len(tok) >= 14) / len(latin_tokens)
+                        if latin_tokens
+                        else 0.0
+                    )
+                cache[cache_key] = max(0.0, min(1.0, alpha_ratio - 0.45 * long_merged_ratio))
+    return cache[cache_key]
 
 
 def _cluster_variants(
     variants: list[tuple[str, float]],
     vocab: Mapping[str, int] | None,
     quality_cache: dict[str, float],
+    *,
+    lang: str = "en",
 ) -> list[list[tuple[str, float]]]:
     clusters: list[list[tuple[str, float]]] = []
     keys: list[str] = []
@@ -145,10 +173,12 @@ def _representative(
     cluster: list[tuple[str, float]],
     vocab: Mapping[str, int] | None,
     quality_cache: dict[str, float],
+    *,
+    lang: str = "en",
 ) -> tuple[str, float]:
     def _score(item: tuple[str, float]) -> tuple[float, int]:
         text, conf = item
-        quality = _variant_quality(text, vocab, quality_cache)
+        quality = _variant_quality(text, vocab, quality_cache, lang=lang)
         # Confidence dominates, lexical quality breaks OCR ties. Word count is
         # a final tie-break so a spaced variant wins over a merged one.
         return (0.55 * conf + 0.45 * quality, len(text.split()))
@@ -246,6 +276,11 @@ def correct_text(
             confidence=best_conf,
         )
 
+    t_feat = track.get("features") if isinstance(track, dict) else getattr(track, "features", {})
+    if not isinstance(t_feat, dict):
+        t_feat = {}
+    track_lang = t_feat.get("lang") or t_feat.get("line_lang") or "en"
+
     # Clustering, quality weighting and repair all need lexical frequencies,
     # regardless of whether the caller selected dictionary or medoid correction.
     effective_vocab: Mapping[str, int] = (
@@ -253,18 +288,18 @@ def correct_text(
     )
 
     quality_cache: dict[str, float] = {}
-    clusters = _cluster_variants(variants, effective_vocab, quality_cache)
+    clusters = _cluster_variants(variants, effective_vocab, quality_cache, lang=track_lang)
 
     # Weight cluster support by confidence and lexical quality so a repeated
     # merged/garbled variant cannot outvote a single clean variant.
     def _cluster_weight(cluster: list[tuple[str, float]]) -> float:
         return sum(
-            conf * (0.5 + 0.5 * _variant_quality(text, effective_vocab, quality_cache))
+            conf * (0.5 + 0.5 * _variant_quality(text, effective_vocab, quality_cache, lang=track_lang))
             for text, conf in cluster
         )
 
     best_cluster = max(clusters, key=_cluster_weight)
-    medoid, medoid_conf = _representative(best_cluster, effective_vocab, quality_cache)
+    medoid, medoid_conf = _representative(best_cluster, effective_vocab, quality_cache, lang=track_lang)
 
     if config.method == "consensus":
         return medoid, raw_text, CorrectionInfo(
@@ -272,11 +307,6 @@ def correct_text(
             changed=(medoid != raw_text),
             confidence=medoid_conf,
         )
-
-    t_feat = track.get("features") if isinstance(track, dict) else getattr(track, "features", {})
-    if not isinstance(t_feat, dict):
-        t_feat = {}
-    track_lang = t_feat.get("lang") or t_feat.get("line_lang") or "en"
 
     # Suspend destructive Romaji mutation unless explicitly enabled
     if track_lang == "ja-Latn" and not config.repair_romaji:

@@ -365,3 +365,71 @@ def test_write_lrc_enhanced_tags(tmp_path: Path):
     content = out_file.read_text(encoding="utf-8")
     assert "<00:01.00>Hello <00:01.90>world" in content
 
+
+def test_write_lrc_layers_und_latn_export(tmp_path: Path):
+    out_file = tmp_path / "song.lrc"
+    metadata = LrcMetadata(title="Tagalog Song", artist="Artist")
+    cues = [
+        LyricCue(
+            start_ms=1000,
+            end_ms=3000,
+            text="Palayo sa mundo nang hindi nalalaman",
+            layer_id=0,
+            lang="und-Latn",
+        ),
+        LyricCue(
+            start_ms=4000,
+            end_ms=6000,
+            text="Aku ingin selalu bersama kamu di sini",
+            layer_id=0,
+            lang="und-Latn",
+        ),
+    ]
+    res = write_lrc_layers(out_file, cues, metadata)
+    assert res["primary"]["lang"] == "und-Latn"
+    assert out_file.exists()
+    content = out_file.read_text(encoding="utf-8")
+    assert "Palayo sa mundo nang hindi nalalaman" in content
+    assert "Aku ingin selalu bersama kamu di sini" in content
+
+    # Multi-layer: und-Latn + en must produce separate .und-Latn.lrc and .en.lrc files
+    multi_file = tmp_path / "multi.lrc"
+    multi_cues = [
+        LyricCue(
+            start_ms=1000,
+            end_ms=3000,
+            text="Palayo sa mundo nang hindi nalalaman",
+            layer_id=0,
+            lang="und-Latn",
+            y_center=0.80,
+        ),
+        LyricCue(
+            start_ms=4000,
+            end_ms=6000,
+            text="Aku ingin selalu bersama kamu di sini",
+            layer_id=0,
+            lang="und-Latn",
+            y_center=0.80,
+        ),
+        LyricCue(
+            start_ms=1000,
+            end_ms=3000,
+            text="Away from the world without knowing",
+            layer_id=1,
+            lang="en",
+            y_center=0.20,
+        ),
+        LyricCue(
+            start_ms=4000,
+            end_ms=6000,
+            text="I always want to be with you here",
+            layer_id=1,
+            lang="en",
+            y_center=0.20,
+        ),
+    ]
+    multi_res = write_lrc_layers(multi_file, multi_cues, metadata)
+    assert (tmp_path / "multi.und-Latn.lrc").exists()
+    assert (tmp_path / "multi.en.lrc").exists()
+    assert {layer["lang"] for layer in multi_res["layers"]} == {"und-Latn", "en"}
+

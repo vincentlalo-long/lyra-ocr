@@ -277,6 +277,41 @@ def test_language_profile_registry_controls_pipeline_consumers():
         LANGUAGE_PROFILES.pop("x-test", None)
 
 
+def test_detect_line_lang_routes_unknown_latin_to_und_latn_not_en():
+    # Tagalog & Indonesian lines without Spanish/Vietnamese markers
+    assert detect_line_lang("Palayo sa mundo nang hindi nalalaman") == "und-Latn"
+    assert detect_line_lang("Aku ingin selalu bersama kamu di sini") == "und-Latn"
+    assert detect_line_lang("Palayo sa mundo") == "und-Latn"
+    assert detect_line_lang("hindi ko alam") == "und-Latn"
+    # Unaccented German & Italian lines
+    assert detect_line_lang("Ich liebe dich sehr mein Schatz") == "und-Latn"
+    assert detect_line_lang("Ti amo per sempre nel cuore") == "und-Latn"
+
+    # True English lines (including 3-token and short lines) must remain "en"
+    assert detect_line_lang("I walk in like thunder through the night") == "en"
+    assert detect_line_lang("When I say so baby") == "en"
+    assert detect_line_lang("When I say") == "en"
+    assert detect_line_lang("Castle in the sky") == "en"
+    assert detect_line_lang("the xqzv blorp") == "en"
+    assert detect_line_lang("Yeah baby") == "en"
+
+    prof = get_language_profile("und-Latn")
+    assert prof.code == "und-Latn"
+    assert prof.fallback_ocr_model_id == "latin_PP-OCRv5_rec_mobile"
+    assert prof.whisper_lang is None
+    assert prof.allow_symspell_repair is False
+    assert prof.bypass_en_oov_gate is True
+    assert prof.is_cjk_unspaced is False
+
+
+def test_vote_layer_lang_und_latn_tie_breaking():
+    assert vote_layer_lang(["en", "und-Latn"]) == "und-Latn"
+    assert vote_layer_lang(["und-Latn", "en"]) == "und-Latn"
+    assert vote_layer_lang(["und", "en", "und-Latn"]) == "und-Latn"
+    assert vote_layer_lang(["en", "en", "und-Latn"]) == "en"
+    assert vote_layer_lang(["und-Latn", "und-Latn", "en"]) == "und-Latn"
+
+
 
 
 

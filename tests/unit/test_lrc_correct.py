@@ -339,5 +339,109 @@ def test_consolidate_track_segments_absorbs_1frame_fade_and_crossfade():
     assert consolidated[1]["text"] == "Completely separate line"
 
 
+def test_correct_text_und_latn_skips_english_symspell_and_english_medoid_bias():
+    track = {
+        "track_id": 1,
+        "features": {"lang": "und-Latn", "dominant_text": "Palayo sa mundo"},
+        "occurrences": [
+            {"text_norm": "Palayo sa mundo", "confidence": 0.91},
+            {"text_norm": "Palayo sa mundo", "confidence": 0.90},
+            {"text_norm": "Play so mound", "confidence": 0.88},  # English-looking OCR glitch
+        ],
+    }
+    text, _raw, _info = correct_text(track, [track], CorrectionConfig(method="dictionary", enable_nlp=True))
+    assert text == "Palayo sa mundo"
+
+    # Even in a 1-vs-1 competition with higher-confidence non-English text, an accidental
+    # English-word OCR glitch must NOT outscore the non-English variant via English lexicon bias.
+    tied_track = {
+        "track_id": 2,
+        "features": {"lang": "und-Latn"},
+        "occurrences": [
+            {"text_norm": "Palayo sa mundo", "confidence": 0.92},
+            {"text_norm": "Play so mound", "confidence": 0.88},
+        ],
+    }
+    tied_text, _raw2, _info2 = correct_text(
+        tied_track, [tied_track], CorrectionConfig(method="dictionary", enable_nlp=True)
+    )
+    assert tied_text == "Palayo sa mundo"
+
+    # English SymSpell split/spell repair must NOT mutate non-English tokens in und-Latn
+    merged_track = {
+        "track_id": 3,
+        "features": {"lang": "und-Latn", "dominant_text": "oniy palayo"},
+        "occurrences": [
+            {"text_norm": "oniy palayo", "confidence": 0.95},
+        ],
+    }
+    merged_text, _raw3, _info3 = correct_text(
+        merged_track, [merged_track], CorrectionConfig(method="dictionary", enable_nlp=True)
+    )
+    assert merged_text == "oniy palayo"
+
+
+def test_select_cues_und_latn_bypasses_english_oov_gate():
+    from lyra_ocr.lyric.select import select_cues
+
+    tracks = [
+        {
+            "track_id": 10,
+            "start_ms": 1000,
+            "end_ms": 4000,
+            "label": "lyric",
+            "decision": "accept",
+            "confidence": 0.91,
+            "features": {
+                "dominant_text": "Palayo sa mundo nang hindi nalalaman",
+                "lang": "und-Latn",
+                "layer_id": 1,
+                "layer_kind": "sparse",
+            },
+            "segments": [
+                {
+                    "segment_id": 0,
+                    "start_ms": 1000,
+                    "end_ms": 4000,
+                    "text": "Palayo sa mundo nang hindi nalalaman",
+                    "confidence": 0.91,
+                }
+            ],
+        },
+        {
+            # Hard OCR confidence floor (< 0.55) must still gate catastrophically low-conf lines
+            "track_id": 11,
+            "start_ms": 5000,
+            "end_ms": 8000,
+            "label": "lyric",
+            "decision": "accept",
+            "confidence": 0.40,
+            "features": {
+                "dominant_text": "Aku ingin selalu bersama",
+                "lang": "und-Latn",
+                "layer_id": 1,
+                "layer_kind": "sparse",
+            },
+            "segments": [
+                {
+                    "segment_id": 0,
+                    "start_ms": 5000,
+                    "end_ms": 8000,
+                    "text": "Aku ingin selalu bersama",
+                    "confidence": 0.40,
+                }
+            ],
+        },
+    ]
+
+    cues, skipped = select_cues(tracks, human_labels={}, include_review=False)
+    assert [c.source_track_ids[0] for c in cues] == [10]
+    assert cues[0].lang == "und-Latn"
+    assert cues[0].text == "Palayo sa mundo nang hindi nalalaman"
+    assert len(skipped) == 1
+    assert skipped[0]["track_id"] == 11
+    assert skipped[0]["reason"] == "low_ocr_confidence"
+
+
 
 

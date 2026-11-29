@@ -484,11 +484,18 @@ def select_cues(
                 and (seg_conf is None or seg_conf >= 0.70)
                 and quality >= cfg.min_text_quality_hard
             )
-            gate_reason = (
-                ""
-                if (seg_human_text or reference_match >= 0.55 or is_non_en or is_trusted_lyric_layer)
-                else _quality_gate(seg_conf, quality, n_words, oov, cfg)
-            )
+            if seg_human_text or reference_match >= 0.55:
+                gate_reason = ""
+            elif is_non_en:
+                gate_reason = (
+                    "low_ocr_confidence"
+                    if (seg_conf is not None and seg_conf < cfg.min_ocr_confidence)
+                    else ""
+                )
+            elif is_trusted_lyric_layer:
+                gate_reason = ""
+            else:
+                gate_reason = _quality_gate(seg_conf, quality, n_words, oov, cfg)
             if gate_reason and not include_review:
                 skipped_records.append({
                     "track_id": track.get("track_id"),
