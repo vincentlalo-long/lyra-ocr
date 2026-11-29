@@ -210,10 +210,13 @@ class OcrPreprocessThresholds:
     upscale_trigger_height_px: int = 36
     upscale_min_scale: float = 2.0
     upscale_target_height_px: float = 56.0
+    enable_clahe: bool = True
     clahe_min_std: float = 8.0
     clahe_clip_limit: float = 1.8
     clahe_tile_grid_size: tuple[int, int] = (4, 4)
     border_pad_px: int = 4
+    crop_margin_px: int = 0
+    soft_bw_skip_repreprocess: bool = True
 
     # Border background distance & soft B&W stroke normalization
     border_y_fraction_div: int = 8

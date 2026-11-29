@@ -52,15 +52,16 @@ def preprocess_crop_for_recognition(
 
     # Apply subtle CLAHE only on images with non-trivial texture/contrast to avoid
     # amplifying flat-background noise or distorting uniform synthetic crops.
-    if img.ndim == 3 and img.shape[2] == 3 and float(img.std()) >= cfg.clahe_min_std:
-        lab = cv2.cvtColor(img, cv2.COLOR_BGR2LAB)
-        l_chan, a_chan, b_chan = cv2.split(lab)
-        clahe = cv2.createCLAHE(clipLimit=cfg.clahe_clip_limit, tileGridSize=cfg.clahe_tile_grid_size)
-        l_enhanced = clahe.apply(l_chan)
-        img = cv2.cvtColor(cv2.merge((l_enhanced, a_chan, b_chan)), cv2.COLOR_LAB2BGR)
-    elif img.ndim == 2 and float(img.std()) >= cfg.clahe_min_std:
-        clahe = cv2.createCLAHE(clipLimit=cfg.clahe_clip_limit, tileGridSize=cfg.clahe_tile_grid_size)
-        img = clahe.apply(img)
+    if cfg.enable_clahe:
+        if img.ndim == 3 and img.shape[2] == 3 and float(img.std()) >= cfg.clahe_min_std:
+            lab = cv2.cvtColor(img, cv2.COLOR_BGR2LAB)
+            l_chan, a_chan, b_chan = cv2.split(lab)
+            clahe = cv2.createCLAHE(clipLimit=cfg.clahe_clip_limit, tileGridSize=cfg.clahe_tile_grid_size)
+            l_enhanced = clahe.apply(l_chan)
+            img = cv2.cvtColor(cv2.merge((l_enhanced, a_chan, b_chan)), cv2.COLOR_LAB2BGR)
+        elif img.ndim == 2 and float(img.std()) >= cfg.clahe_min_std:
+            clahe = cv2.createCLAHE(clipLimit=cfg.clahe_clip_limit, tileGridSize=cfg.clahe_tile_grid_size)
+            img = clahe.apply(img)
 
     pad = cfg.border_pad_px
     return cv2.copyMakeBorder(img, pad, pad, pad, pad, cv2.BORDER_REPLICATE)
@@ -504,6 +505,8 @@ class OCREngine:
         self,
         crop: np.ndarray,
         model_id: str | None = None,
+        *,
+        skip_preprocess: bool = False,
     ) -> tuple[str, float, str]:
         """Recognize text in a cropped image.
 
@@ -516,7 +519,11 @@ class OCREngine:
         chosen_model = model_id or self._default_model
         engine = self._get_model(chosen_model)
 
-        proc_crop = preprocess_crop_for_recognition(crop, thresholds=self._preprocess_thresholds)
+        proc_crop = (
+            crop
+            if skip_preprocess
+            else preprocess_crop_for_recognition(crop, thresholds=self._preprocess_thresholds)
+        )
         out = engine(proc_crop)
         txts = getattr(out, "txts", None)
         scores = getattr(out, "scores", None)
@@ -592,10 +599,10 @@ class OCREngine:
         else:
             img_bgr = image
 
-        crops = [crop_quad(img_bgr, det.polygon) for det in detections]
+        cfg = self._preprocess_thresholds
+        crops = [crop_quad(img_bgr, det.polygon, margin_px=cfg.crop_margin_px) for det in detections]
         recognized = self.recognize_crops(crops, model_id=model_id)
 
-        cfg = self._preprocess_thresholds
         lines: list[TextLine] = []
         for det, crop, (text_raw, conf, used_model) in zip(detections, crops, recognized):
             text_norm = normalize_text(text_raw, form="NFC")
@@ -630,6 +637,7 @@ class OCREngine:
                     bw_raw, bw_conf, bw_model = self.recognize_crop(
                         bw_crop,
                         model_id=used_model or model_id,
+                        skip_preprocess=cfg.soft_bw_skip_repreprocess,
                     )
                     bw_norm = normalize_text(bw_raw, form="NFC") if bw_raw else ""
                     recovers_extra_chars = (
@@ -651,7 +659,6 @@ class OCREngine:
                 spaced = reconstruct_visual_word_spaces(crop, text_norm, thresholds=cfg)
                 if spaced != text_norm:
                     text_norm = spaced
-                    text_raw = spaced
 
             lines.append(
                 TextLine(

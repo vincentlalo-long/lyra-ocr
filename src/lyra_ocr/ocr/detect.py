@@ -31,9 +31,39 @@ def polygon_to_bbox(polygon: list[list[int | float]]) -> list[int]:
     return [int(round(min(xs))), int(round(min(ys))), int(round(max(xs))), int(round(max(ys)))]
 
 
-def crop_quad(image: np.ndarray, polygon: list[list[int | float]]) -> np.ndarray:
+def _unit_vector(vec: np.ndarray, fallback: tuple[float, float]) -> np.ndarray:
+    norm = float(np.linalg.norm(vec))
+    if norm < 1e-6:
+        return np.array(fallback, dtype=np.float32)
+    return vec / norm
+
+
+def crop_quad(
+    image: np.ndarray,
+    polygon: list[list[int | float]],
+    *,
+    margin_px: int = 0,
+) -> np.ndarray:
     """Crop a quadrilateral from image using perspective transform."""
     pts = np.array(polygon, dtype=np.float32)
+    if margin_px > 0 and pts.shape == (4, 2) and image.ndim >= 2 and image.shape[0] > 0 and image.shape[1] > 0:
+        top_dir = _unit_vector(pts[1] - pts[0], (1.0, 0.0))
+        bot_dir = _unit_vector(pts[2] - pts[3], (1.0, 0.0))
+        left_dir = _unit_vector(pts[3] - pts[0], (0.0, 1.0))
+        right_dir = _unit_vector(pts[2] - pts[1], (0.0, 1.0))
+        m = float(margin_px)
+        pts = np.stack(
+            [
+                pts[0] - m * top_dir - m * left_dir,
+                pts[1] + m * top_dir - m * right_dir,
+                pts[2] + m * bot_dir + m * right_dir,
+                pts[3] - m * bot_dir + m * left_dir,
+            ]
+        )
+        img_h, img_w = image.shape[:2]
+        pts[:, 0] = np.clip(pts[:, 0], 0.0, float(max(0, img_w - 1)))
+        pts[:, 1] = np.clip(pts[:, 1], 0.0, float(max(0, img_h - 1)))
+
     # Calculate width and height of the bounding quad
     w1 = np.linalg.norm(pts[0] - pts[1])
     w2 = np.linalg.norm(pts[2] - pts[3])
@@ -44,7 +74,7 @@ def crop_quad(image: np.ndarray, polygon: list[list[int | float]]) -> np.ndarray
     height = int(max(h1, h2))
 
     if width <= 0 or height <= 0:
-        xmin, ymin, xmax, ymax = polygon_to_bbox(polygon)
+        xmin, ymin, xmax, ymax = polygon_to_bbox(pts.tolist())
         return image[max(0, ymin) : max(0, ymax), max(0, xmin) : max(0, xmax)]
 
     dst_pts = np.array(
@@ -52,7 +82,13 @@ def crop_quad(image: np.ndarray, polygon: list[list[int | float]]) -> np.ndarray
         dtype=np.float32,
     )
     matrix = cv2.getPerspectiveTransform(pts, dst_pts)
-    warped = cv2.warpPerspective(image, matrix, (width, height), flags=cv2.INTER_LINEAR)
+    warped = cv2.warpPerspective(
+        image,
+        matrix,
+        (width, height),
+        flags=cv2.INTER_LINEAR,
+        borderMode=cv2.BORDER_REPLICATE,
+    )
     return warped
 
 

@@ -4,6 +4,7 @@ import numpy as np
 import pytest
 from unittest.mock import MagicMock, patch
 
+from lyra_ocr.config import OcrPreprocessThresholds
 from lyra_ocr.ocr.detect import Detection
 from lyra_ocr.ocr.engine import (
     OCREngine,
@@ -230,9 +231,11 @@ def test_process_detections_retries_soft_bw_when_conf_below_threshold():
 
     # Case 1: Latin line where mobile fallback still has conf < 0.88 -> Soft B&W retry wins
     seen_crops: list[np.ndarray] = []
+    seen_skip_flags: list[bool] = []
 
-    def fake_rec_crop(crop, model_id=None):
+    def fake_rec_crop(crop, model_id=None, *, skip_preprocess: bool = False):
         seen_crops.append(crop)
+        seen_skip_flags.append(skip_preprocess)
         if len(seen_crops) == 1:
             return ("mobarak", 0.72, "latin_PP-OCRv5_rec_mobile")
         return ("mabataki", 0.93, "latin_PP-OCRv5_rec_mobile")
@@ -246,6 +249,7 @@ def test_process_detections_retries_soft_bw_when_conf_below_threshold():
 
     assert len(lines) == 1
     assert len(seen_crops) == 2
+    assert seen_skip_flags == [False, True]
     # Second call received the 3-channel soft B&W crop (upscaled/padded, dark bg)
     assert seen_crops[1].shape[2] == 3
     assert int(seen_crops[1][0, 0, 0]) <= 5
@@ -562,3 +566,20 @@ def test_to_soft_bw_stroke_crop_antialiased_dark_and_outlined_on_saturated_color
     assert float(np.median(inner_outlined[white_core])) >= 200.0
     assert float(np.median(inner_outlined[outline_dark])) <= 45.0
     assert float(np.median(inner_outlined[outline_aa_rim])) <= 45.0
+
+
+def test_process_detections_preserves_text_raw_when_visual_spaces_inserted(monkeypatch):
+    engine = OCREngine.__new__(OCREngine)
+    engine._default_model = OCREngine.DEFAULT_MODEL
+    engine._preprocess_thresholds = OcrPreprocessThresholds()
+    engine._models = {}
+    engine.recognize_crops = lambda crops, model_id=None: [("hikarinosora", 0.96, OCREngine.DEFAULT_MODEL)]
+    monkeypatch.setattr(
+        "lyra_ocr.ocr.engine.reconstruct_visual_word_spaces",
+        lambda crop, text, thresholds=None: "hikari no sora",
+    )
+    frame = np.zeros((60, 220, 3), dtype=np.uint8)
+    det = Detection(polygon=[[10, 10], [210, 10], [210, 50], [10, 50]], bbox=[10, 10, 210, 50], score=0.95)
+    lines = engine.process_detections(frame, [det])
+    assert lines[0].text_norm == "hikari no sora"
+    assert lines[0].text_raw == "hikarinosora"
