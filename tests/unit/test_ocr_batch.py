@@ -5,6 +5,7 @@ from unittest.mock import patch
 import numpy as np
 import pytest
 
+from lyra_ocr.config import OcrPreprocessThresholds
 from lyra_ocr.ocr import runtime as runtime_mod
 from lyra_ocr.ocr.detect import Detection, crop_quad
 from lyra_ocr.ocr.engine import OCREngine, preprocess_crop_for_recognition
@@ -128,3 +129,83 @@ def test_rec_batch_size_and_runtime_reach_rapidocr_params():
     assert FakeRapidOCR.instances[0].params["Rec.rec_batch_num"] == 16
     assert FakeRapidOCR.instances[0].params["EngineConfig.onnxruntime.use_cuda"] is False
     assert engine.runtime_info()["rec_batch_size"] == 16
+
+
+def test_process_detections_hangul_does_not_call_latin_fallback_or_visual_spacing(monkeypatch):
+    requested_models = []
+    spacing_called = False
+
+    def spy_spacing(crop, text, thresholds=None):
+        nonlocal spacing_called
+        spacing_called = True
+        return text
+
+    monkeypatch.setattr("lyra_ocr.ocr.engine.reconstruct_visual_word_spaces", spy_spacing)
+    engine = OCREngine.__new__(OCREngine)
+    engine._default_model = OCREngine.DEFAULT_MODEL
+    engine._preprocess_thresholds = OcrPreprocessThresholds()
+    engine._models = {}
+    engine.recognize_crops = lambda crops, model_id=None: [("안녕하세요", 0.72, OCREngine.DEFAULT_MODEL)]
+
+    def fake_rec_crop(crop, model_id=None, *, skip_preprocess=False):
+        requested_models.append(model_id)
+        return ("안녕하세요", 0.94, model_id or OCREngine.DEFAULT_MODEL)
+
+    engine.recognize_crop = fake_rec_crop
+    frame = np.zeros((60, 200, 3), dtype=np.uint8)
+    det = Detection(polygon=[[10, 10], [190, 10], [190, 50], [10, 50]], bbox=[10, 10, 190, 50], score=0.95)
+    lines = engine.process_detections(frame, [det])
+    assert lines[0].script == "hangul"
+    assert "korean_PP-OCRv5_rec_mobile" in requested_models
+    assert "latin_PP-OCRv5_rec_mobile" not in requested_models
+    assert spacing_called is False
+
+
+@pytest.mark.parametrize(
+    ("text", "expected_script", "expected_model"),
+    [
+        ("สวัสดีครับ", "thai", "th_PP-OCRv5_rec_mobile"),
+        ("Привет мир", "cyrillic", "cyrillic_PP-OCRv5_rec_mobile"),
+        ("مرحبا بالعالم", "arabic", "arabic_PP-OCRv5_rec_mobile"),
+    ],
+)
+def test_process_detections_non_latin_routes_to_script_fallback(monkeypatch, text, expected_script, expected_model):
+    requested_models = []
+    monkeypatch.setattr("lyra_ocr.ocr.engine.reconstruct_visual_word_spaces", lambda crop, txt, thresholds=None: (_ for _ in ()).throw(AssertionError("visual spacing must not run for non-Latin")))
+
+    engine = OCREngine.__new__(OCREngine)
+    engine._default_model = OCREngine.DEFAULT_MODEL
+    engine._preprocess_thresholds = OcrPreprocessThresholds()
+    engine._models = {}
+    engine.recognize_crops = lambda crops, model_id=None: [(text, 0.70, OCREngine.DEFAULT_MODEL)]
+
+    def fake_rec_crop(crop, model_id=None, *, skip_preprocess=False):
+        requested_models.append(model_id)
+        return (text, 0.93, model_id or OCREngine.DEFAULT_MODEL)
+
+    engine.recognize_crop = fake_rec_crop
+    frame = np.zeros((60, 200, 3), dtype=np.uint8)
+    det = Detection(polygon=[[10, 10], [190, 10], [190, 50], [10, 50]], bbox=[10, 10, 190, 50], score=0.95)
+    lines = engine.process_detections(frame, [det])
+    assert lines[0].script == expected_script
+    assert lines[0].model_id == expected_model
+    assert requested_models == [expected_model]
+
+
+def test_recognize_crop_and_crops_report_default_model_on_fallback():
+    engine = _make_engine()
+    crop = np.full((8, 8, 3), 10, np.uint8)
+
+    # Unregistered model falls back to DEFAULT_MODEL
+    _txt, _score, actual_unreg = engine.recognize_crop(crop, model_id="nonexistent_model")
+    assert actual_unreg == OCREngine.DEFAULT_MODEL
+    batch_unreg = engine.recognize_crops([crop], model_id="nonexistent_model")
+    assert batch_unreg[0][2] == OCREngine.DEFAULT_MODEL
+
+    # Registered model whose RapidOCR init fails also falls back and reports DEFAULT_MODEL
+    with patch("rapidocr.RapidOCR", side_effect=RuntimeError("offline")):
+        _txt2, _score2, actual_failed = engine.recognize_crop(crop, model_id="korean_PP-OCRv5_rec_mobile")
+        assert actual_failed == OCREngine.DEFAULT_MODEL
+        batch_failed = engine.recognize_crops([crop], model_id="korean_PP-OCRv5_rec_mobile")
+        assert batch_failed[0][2] == OCREngine.DEFAULT_MODEL
+

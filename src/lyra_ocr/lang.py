@@ -66,6 +66,7 @@ LANGUAGE_PROFILES: dict[str, LanguageProfile] = {
     "ko": LanguageProfile(
         code="ko",
         name="Korean",
+        fallback_ocr_model_id="korean_PP-OCRv5_rec_mobile",
         whisper_lang="ko",
     ),
     "und": LanguageProfile(

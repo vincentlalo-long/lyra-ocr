@@ -88,6 +88,12 @@ def detect_script(text: str) -> str:
         return "empty"
 
     has_kana = False
+    has_hangul = False
+    has_thai = False
+    has_cyrillic = False
+    has_arabic = False
+    has_devanagari = False
+    has_greek = False
     has_cjk = False
     has_latin = False
 
@@ -96,14 +102,45 @@ def detect_script(text: str) -> str:
         # Hiragana: 0x3040-0x309F, Katakana: 0x30A0-0x30FF
         if (0x3040 <= code <= 0x309F) or (0x30A0 <= code <= 0x30FF):
             has_kana = True
-        # CJK Unified Ideographs: 0x4E00-0x9FFF
-        elif 0x4E00 <= code <= 0x9FFF:
+        # Hangul Syllables & Jamo: 0xAC00-0xD7AF, 0x1100-0x11FF, 0x3130-0x318F
+        elif (0xAC00 <= code <= 0xD7AF) or (0x1100 <= code <= 0x11FF) or (0x3130 <= code <= 0x318F):
+            has_hangul = True
+        # Thai: 0x0E00-0x0E7F
+        elif 0x0E00 <= code <= 0x0E7F:
+            has_thai = True
+        # Cyrillic: 0x0400-0x04FF
+        elif 0x0400 <= code <= 0x04FF:
+            has_cyrillic = True
+        # Arabic: 0x0600-0x06FF
+        elif 0x0600 <= code <= 0x06FF:
+            has_arabic = True
+        # Devanagari: 0x0900-0x097F
+        elif 0x0900 <= code <= 0x097F:
+            has_devanagari = True
+        # Greek: 0x0370-0x03FF
+        elif 0x0370 <= code <= 0x03FF:
+            has_greek = True
+        # CJK Unified Ideographs: 0x4E00-0x9FFF, Extension A: 0x3400-0x4DBF
+        elif (0x4E00 <= code <= 0x9FFF) or (0x3400 <= code <= 0x4DBF):
             has_cjk = True
-        elif ch.isalpha():
+        # Latin (Basic + Latin-1/Extended-A/B + Extended Additional)
+        elif ((0x0041 <= code <= 0x024F) or (0x1E00 <= code <= 0x1EFF)) and ch.isalpha():
             has_latin = True
 
     if has_kana or (has_cjk and not has_latin):
         return "japan"
+    if has_hangul:
+        return "hangul"
+    if has_thai:
+        return "thai"
+    if has_cyrillic:
+        return "cyrillic"
+    if has_arabic:
+        return "arabic"
+    if has_devanagari:
+        return "devanagari"
+    if has_greek:
+        return "greek"
     if has_cjk and has_latin:
         return "mixed"
     return "latin"
@@ -429,6 +466,26 @@ def reconstruct_visual_word_spaces(
     return " ".join(words)
 
 
+SUPPORTED_REC_MODELS: dict[str, tuple[str, str, str]] = {
+    "PP-OCRv6_rec_small": ("PPOCRV6", "CH", "SMALL"),
+    "multi_PP-OCRv6_rec_medium": ("PPOCRV6", "CH", "MEDIUM"),
+    "ch_PP-OCRv5_rec_server": ("PPOCRV5", "CH", "SERVER"),
+    "en_PP-OCRv5_rec_mobile": ("PPOCRV5", "EN", "MOBILE"),
+    "latin_PP-OCRv5_rec_mobile": ("PPOCRV5", "LATIN", "MOBILE"),
+    "korean_PP-OCRv5_rec_mobile": ("PPOCRV5", "KOREAN", "MOBILE"),
+    "th_PP-OCRv5_rec_mobile": ("PPOCRV5", "TH", "MOBILE"),
+    "cyrillic_PP-OCRv5_rec_mobile": ("PPOCRV5", "CYRILLIC", "MOBILE"),
+    "arabic_PP-OCRv5_rec_mobile": ("PPOCRV5", "ARABIC", "MOBILE"),
+}
+
+SCRIPT_FALLBACK_MODELS: dict[str, str] = {
+    "hangul": "korean_PP-OCRv5_rec_mobile",
+    "thai": "th_PP-OCRv5_rec_mobile",
+    "cyrillic": "cyrillic_PP-OCRv5_rec_mobile",
+    "arabic": "arabic_PP-OCRv5_rec_mobile",
+}
+
+
 class OCREngine:
     """Text recognition engine supporting multiple REC models and script routing."""
 
@@ -478,28 +535,36 @@ class OCREngine:
         if model_id in self._models:
             return self._models[model_id]
 
+        spec = SUPPORTED_REC_MODELS.get(model_id)
+        if spec is None:
+            return self._models[self.DEFAULT_MODEL]
+
         from rapidocr import LangRec, ModelType, OCRVersion, RapidOCR
 
-        if model_id == "latin_PP-OCRv5_rec_mobile":
-            params = self._rec_params()
-            params.update(
-                {
-                    "Rec.ocr_version": OCRVersion.PPOCRV5,
-                    "Rec.lang_type": LangRec.LATIN,
-                    "Rec.model_type": ModelType.MOBILE,
-                }
-            )
-            try:
-                engine = RapidOCR(params=params)
-                self._models[model_id] = engine
-                return engine
-            except Exception:
-                fallback = self._models[self.DEFAULT_MODEL]
-                self._models[model_id] = fallback
-                return fallback
+        ocr_ver_attr, lang_attr, model_type_attr = spec
+        params = self._rec_params()
+        params.update(
+            {
+                "Rec.ocr_version": getattr(OCRVersion, ocr_ver_attr),
+                "Rec.lang_type": getattr(LangRec, lang_attr),
+                "Rec.model_type": getattr(ModelType, model_type_attr),
+            }
+        )
+        try:
+            engine = RapidOCR(params=params)
+            self._models[model_id] = engine
+            return engine
+        except Exception:
+            fallback = self._models[self.DEFAULT_MODEL]
+            self._models[model_id] = fallback
+            return fallback
 
-        # Fallback to default
-        return self._models[self.DEFAULT_MODEL]
+    def _resolve_actual_model_id(self, chosen_model: str, engine: Any) -> str:
+        """Return DEFAULT_MODEL when _get_model fell back to the cached default instance."""
+        default_engine = self._models.get(self.DEFAULT_MODEL)
+        if chosen_model != self.DEFAULT_MODEL and default_engine is not None and engine is default_engine:
+            return self.DEFAULT_MODEL
+        return chosen_model
 
     def recognize_crop(
         self,
@@ -518,6 +583,7 @@ class OCREngine:
 
         chosen_model = model_id or self._default_model
         engine = self._get_model(chosen_model)
+        actual_model = self._resolve_actual_model_id(chosen_model, engine)
 
         proc_crop = (
             crop
@@ -529,11 +595,11 @@ class OCREngine:
         scores = getattr(out, "scores", None)
 
         if not txts or len(txts) == 0:
-            return "", 0.0, chosen_model
+            return "", 0.0, actual_model
 
         text_raw = str(txts[0])
         score = round(float(scores[0]), 4) if scores and len(scores) > 0 else 0.0
-        return text_raw, score, chosen_model
+        return text_raw, score, actual_model
 
     def recognize_crops(
         self,
@@ -555,7 +621,8 @@ class OCREngine:
 
         chosen_model = model_id or self._default_model
         engine = self._get_model(chosen_model)
-        results: list[tuple[str, float, str]] = [("", 0.0, chosen_model) for _ in crops]
+        actual_model = self._resolve_actual_model_id(chosen_model, engine)
+        results: list[tuple[str, float, str]] = [("", 0.0, actual_model) for _ in crops]
 
         valid: list[tuple[int, np.ndarray]] = [
             (i, preprocess_crop_for_recognition(crop, thresholds=self._preprocess_thresholds))
@@ -572,7 +639,7 @@ class OCREngine:
         for pos, (original_idx, _crop) in enumerate(valid):
             text = str(txts[pos]) if pos < len(txts) else ""
             score = round(float(scores[pos]), 4) if pos < len(scores) else 0.0
-            results[original_idx] = (text, score, chosen_model)
+            results[original_idx] = (text, score, actual_model)
 
         return results
 
@@ -626,6 +693,22 @@ class OCREngine:
                                 conf = alt_conf
                                 used_model = alt_model
                                 script = detect_script(text_norm)
+                    except Exception:
+                        pass
+            elif script in SCRIPT_FALLBACK_MODELS and conf < cfg.fallback_min_confidence:
+                alt_model_id = SCRIPT_FALLBACK_MODELS[script]
+                if used_model != alt_model_id:
+                    try:
+                        alt_raw, alt_conf, alt_model = self.recognize_crop(
+                            crop,
+                            model_id=alt_model_id,
+                        )
+                        if alt_raw and alt_model == alt_model_id and alt_conf > conf:
+                            text_raw = alt_raw
+                            text_norm = normalize_text(alt_raw, form="NFC")
+                            conf = alt_conf
+                            used_model = alt_model
+                            script = detect_script(text_norm)
                     except Exception:
                         pass
 
