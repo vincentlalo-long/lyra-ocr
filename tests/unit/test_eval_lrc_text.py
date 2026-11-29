@@ -91,3 +91,36 @@ def test_eval_supports_cjk_tokens_and_repeated_timestamps():
     assert metrics["reference_line_recall"] == 1.0
     assert metrics["tokens"] > 0
     assert metrics["cer"] == 0.0
+
+
+def test_eval_lrc_text_preserves_vietnamese_and_spanish_diacritics_in_cer():
+    cues = [{"text": "duong ve nha", "confidence": 0.95}]
+    metrics = compute_text_metrics(cues, reference_text="đường về nhà")
+    # Missing diacritics must yield non-zero CER (previously stripped to empty/identical)
+    assert metrics["cer"] > 0.20
+
+    # Words composed solely of extended-Latin Vietnamese letters must not vanish in _normalize_reference or TOKEN_RE
+    vi_only_metrics = compute_text_metrics(
+        [{"text": "do o", "confidence": 0.95}],
+        reference_text="độ ở",
+    )
+    assert vi_only_metrics["cer"] > 0.20
+
+    vi_token_metrics = compute_text_metrics(
+        [{"text": "độ ẩm", "confidence": 0.95}],
+        reference_text="đô\u0323 â\u0309m",  # NFD equivalent
+    )
+    assert vi_token_metrics["cer"] == 0.0
+    assert vi_token_metrics["tokens"] == 2
+
+    vi_nfd_metrics = compute_text_metrics(
+        [{"text": "tường", "confidence": 0.95}],
+        reference_text="tu\u031bo\u031b\u0300ng",  # NFD
+    )
+    assert vi_nfd_metrics["cer"] == 0.0
+
+    es_cues = [{"text": "¡Corazon, siempre!", "confidence": 0.95}]
+    es_metrics = compute_text_metrics(es_cues, reference_text="Corazón, siempre")
+    assert es_metrics["cer"] > 0.0
+    assert es_metrics["tokens"] == 2
+

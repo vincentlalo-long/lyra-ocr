@@ -1,14 +1,13 @@
 from __future__ import annotations
 
-import re
-import string
-import unicodedata
+from collections import Counter
 from typing import Any
 
 import numpy as np
 from scipy.optimize import linear_sum_assignment
 from scipy.stats import theilslopes
 
+from lyra_ocr.eval.ocr_eval import extract_span_confusions, normalize_unicode_eval
 from lyra_ocr.lyric.models import LyricCue
 from lyra_ocr.track import string_similarity
 
@@ -40,12 +39,7 @@ def _levenshtein_chars(s1: str, s2: str) -> int:
 
 
 def normalize_text_for_eval(text: str) -> str:
-    text = unicodedata.normalize("NFC", text).lower()
-    # Strip punctuation
-    text = text.translate(str.maketrans("", "", string.punctuation))
-    # Collapse whitespace
-    text = re.sub(r"\s+", " ", text).strip()
-    return text
+    return normalize_unicode_eval(text, casefold=True, strip_punct=True)
 
 
 def evaluate_text_selection(
@@ -71,6 +65,11 @@ def evaluate_text_selection(
             "extra_line_rate": 1.0 if norm_gen else 0.0,
             "order_inversions": 0,
             "order_inversion_rate": 0.0,
+            "total_char_dist": 0,
+            "total_ref_chars": sum(max(1, len(r)) for r in norm_ref),
+            "total_word_dist": 0,
+            "total_ref_words": sum(max(1, len(r.split())) for r in norm_ref),
+            "top_span_confusions": [],
         }
 
     cost_matrix = np.zeros((len(norm_gen), len(norm_ref)), dtype=np.float32)
@@ -118,6 +117,7 @@ def evaluate_text_selection(
     total_ref_chars = 0
     total_word_dist = 0
     total_ref_words = 0
+    confusion_counts: Counter[tuple[str, str]] = Counter()
 
     for g_text, r_text in matched_pairs:
         total_char_dist += _levenshtein_chars(g_text, r_text)
@@ -128,8 +128,18 @@ def evaluate_text_selection(
         total_word_dist += _levenshtein_tokens(g_words, r_words)
         total_ref_words += max(1, len(r_words))
 
+        for span in extract_span_confusions(r_text, g_text):
+            confusion_counts[span] += 1
+
     cer = total_char_dist / max(1, total_ref_chars) if matched_pairs else 1.0
     wer = total_word_dist / max(1, total_ref_words) if matched_pairs else 1.0
+    top_span_confusions = [
+        {"ref": r, "hyp": h, "count": count}
+        for (r, h), count in sorted(
+            confusion_counts.items(),
+            key=lambda item: (-item[1], item[0][0], item[0][1]),
+        )[:20]
+    ]
 
     return {
         "scorable": scorable,
@@ -144,6 +154,11 @@ def evaluate_text_selection(
         "n_matched": n_matched,
         "n_generated": len(norm_gen),
         "n_reference": len(norm_ref),
+        "total_char_dist": total_char_dist,
+        "total_ref_chars": total_ref_chars,
+        "total_word_dist": total_word_dist,
+        "total_ref_words": total_ref_words,
+        "top_span_confusions": top_span_confusions,
     }
 
 

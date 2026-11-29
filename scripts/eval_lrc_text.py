@@ -22,13 +22,19 @@ import argparse
 import json
 import re
 import sys
+import unicodedata
 from pathlib import Path
 from typing import Any, Iterable
 
+from lyra_ocr.eval.ocr_eval import normalize_unicode_eval
 from lyra_ocr.lyric.text_repair import get_lexicon
 
 CJK_RANGES = "\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\uf900-\ufaff"
-TOKEN_RE = re.compile(rf"[A-Za-z\u00c0-\u00d6\u00d8-\u00f6\u00f8-\u00ff'{CJK_RANGES}]+")
+EXTENDED_ALPHA_RANGES = (
+    r"A-Za-z\u00c0-\u024f\u1e00-\u1eff\u0300-\u036f"
+    r"\u0370-\u03ff\u0400-\u04ff\u0600-\u06ff\u0e00-\u0e7f"
+)
+TOKEN_RE = re.compile(rf"[{EXTENDED_ALPHA_RANGES}'{CJK_RANGES}]+")
 REPEATED_PUNCT_RE = re.compile(r"([!?.,])\1{2,}")
 
 OVERLAY_PATTERNS = [
@@ -58,13 +64,17 @@ def load_cues(path: str | Path) -> tuple[list[dict[str, Any]], list[dict[str, An
     return list(cues), list(skipped)
 
 
+def _tokenize(text: str) -> list[str]:
+    return TOKEN_RE.findall(unicodedata.normalize("NFC", text or ""))
+
+
 def _is_suspicious(text: str) -> bool:
     stripped = (text or "").strip()
     if not stripped:
         return False
     if REPEATED_PUNCT_RE.search(stripped):
         return True
-    tokens = TOKEN_RE.findall(stripped)
+    tokens = _tokenize(stripped)
     if not tokens:
         return False
     if any(len(token) >= 16 for token in tokens):
@@ -99,9 +109,13 @@ def _levenshtein(a: str, b: str) -> int:
 
 
 def _normalize_reference(text: str) -> str:
-    lowered = (text or "").lower()
-    kept = re.sub(rf"[^a-z0-9' {CJK_RANGES}]+", " ", lowered)
-    return re.sub(r"\s+", " ", kept).strip()
+    cleaned = (text or "").replace("\u2019", "'")
+    return normalize_unicode_eval(
+        cleaned,
+        casefold=True,
+        strip_punct=True,
+        preserve_chars="'",
+    )
 
 
 def _cer(reference: str, hypothesis: str) -> float:
@@ -135,7 +149,7 @@ def lexical_stats(texts: Iterable[str], vocab: dict[str, int] | None = None) -> 
     lexicon = get_lexicon()
     tokens: list[str] = []
     for text in texts:
-        tokens.extend(token.lower() for token in TOKEN_RE.findall(text or ""))
+        tokens.extend(token.lower() for token in _tokenize(text or ""))
     if not tokens:
         return {"tokens": 0, "known_tokens": 0, "oov_rate": 0.0, "lexical_coverage": 0.0}
     known = sum(
@@ -209,8 +223,8 @@ def compute_text_metrics(
             replaced_count += 1
             raw_text = str(cue.get("raw_text") or "")
             text = str(cue.get("text") or "")
-            raw_tokens = TOKEN_RE.findall(raw_text)
-            text_tokens = TOKEN_RE.findall(text)
+            raw_tokens = _tokenize(raw_text)
+            text_tokens = _tokenize(text)
             ratio = len(text_tokens) / max(1, len(raw_tokens))
             cer_val = _cer(raw_text, text)
             if ratio < 0.60 or ratio > 1.80 or cer_val > 0.40:
