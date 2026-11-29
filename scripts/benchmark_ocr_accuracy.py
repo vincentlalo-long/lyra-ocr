@@ -18,6 +18,7 @@ import dataclasses
 import hashlib
 import inspect
 import json
+import logging
 import random
 import resource
 import subprocess
@@ -26,7 +27,7 @@ import time
 from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 import cv2
 import numpy as np
@@ -136,6 +137,39 @@ def _supports_kwarg(fn: Callable[..., Any], name: str) -> bool:
         return False
 
 
+def _unit_dir(vec: np.ndarray, fallback: tuple[float, float]) -> np.ndarray:
+    norm = float(np.linalg.norm(vec))
+    if norm < 1e-6:
+        return np.array(fallback, dtype=np.float32)
+    return vec / norm
+
+
+def _expand_polygon_for_margin(
+    polygon: list[list[int]],
+    margin_px: int,
+    img_width: int,
+    img_height: int,
+) -> list[list[int]]:
+    pts = np.array(polygon, dtype=np.float32)
+    top_dir = _unit_dir(pts[1] - pts[0], (1.0, 0.0))
+    bot_dir = _unit_dir(pts[2] - pts[3], (1.0, 0.0))
+    left_dir = _unit_dir(pts[3] - pts[0], (0.0, 1.0))
+    right_dir = _unit_dir(pts[2] - pts[1], (0.0, 1.0))
+
+    m = float(margin_px)
+    expanded = np.stack(
+        [
+            pts[0] - m * top_dir - m * left_dir,
+            pts[1] + m * top_dir - m * right_dir,
+            pts[2] + m * bot_dir + m * right_dir,
+            pts[3] - m * bot_dir + m * left_dir,
+        ]
+    )
+    expanded[:, 0] = np.clip(expanded[:, 0], 0.0, float(max(0, img_width - 1)))
+    expanded[:, 1] = np.clip(expanded[:, 1], 0.0, float(max(0, img_height - 1)))
+    return [[int(round(x)), int(round(y))] for x, y in expanded.tolist()]
+
+
 def _safe_crop_quad(
     image: np.ndarray,
     polygon: list[list[int]] | None,
@@ -144,10 +178,15 @@ def _safe_crop_quad(
     margin_px: int = 0,
 ) -> np.ndarray:
     if polygon:
-        if margin_px > 0 and _supports_kwarg(crop_quad, "margin_px"):
-            return crop_quad(image, polygon, margin_px=margin_px)
-        if margin_px > 0 and _supports_kwarg(crop_quad, "crop_margin_px"):
-            return crop_quad(image, polygon, crop_margin_px=margin_px)
+        if margin_px > 0:
+            if _supports_kwarg(crop_quad, "margin_px"):
+                return crop_quad(image, polygon, margin_px=margin_px)
+            if _supports_kwarg(crop_quad, "crop_margin_px"):
+                return crop_quad(image, polygon, crop_margin_px=margin_px)
+            if len(polygon) == 4:
+                h, w = image.shape[:2]
+                expanded = _expand_polygon_for_margin(polygon, margin_px, w, h)
+                return crop_quad(image, expanded)
         return crop_quad(image, polygon)
     if bbox and len(bbox) == 4:
         h, w = image.shape[:2]
@@ -355,6 +394,7 @@ def export_manifest_from_artifacts(
                     tags=item["tags"],
                     polygon=item["polygon"],
                     bbox=item["bbox"],
+                    frame_path=str(item["frame_path"].resolve()),
                 )
             )
 
@@ -362,12 +402,27 @@ def export_manifest_from_artifacts(
     return exported
 
 
-def _resolve_crop_path(crop_path: str, manifest_dir: Path) -> Path:
-    p = Path(crop_path)
+def _resolve_manifest_path(path_str: str, manifest_dir: Path) -> Path:
+    p = Path(path_str)
     if p.is_absolute() or p.is_file():
         return p
-    rel = manifest_dir / p
-    return rel
+    return manifest_dir / p
+
+
+def _resolve_executed_model(engine: Any, requested_model: str) -> tuple[str, bool]:
+    """Detect silent OCREngine fallback to DEFAULT_MODEL when _models is exposed."""
+    models = getattr(engine, "_models", None)
+    if not isinstance(models, Mapping):
+        return requested_model, False
+    default_model = getattr(engine, "DEFAULT_MODEL", None) or getattr(engine, "_default_model", None)
+    if not default_model or requested_model == default_model:
+        return requested_model, False
+    default_instance = models.get(default_model)
+    if requested_model not in models or (
+        default_instance is not None and models.get(requested_model) is default_instance
+    ):
+        return str(default_model), True
+    return requested_model, False
 
 
 def _recognize_with_options(
@@ -416,13 +471,41 @@ def run_single_config(
     predictions: dict[str, str] = {}
     latencies_ms: list[float] = []
     actual_models_used: dict[str, int] = defaultdict(int)
+    fallback_to_default = False
     reocr_triggered = 0
     reocr_adopted = 0
     missing_crops = 0
+    crop_margin_px = int(extra_opts.get("crop_margin_px", 0))
+    margin_samples_recropped = 0
+    margin_samples_skipped = 0
+    warnings: list[str] = []
 
     for sample in samples:
-        crop_file = _resolve_crop_path(sample.crop_path, manifest_dir)
-        crop = cv2.imread(str(crop_file))
+        crop: np.ndarray | None = None
+        if crop_margin_px > 0:
+            if sample.frame_path and sample.polygon:
+                frame_file = _resolve_manifest_path(sample.frame_path, manifest_dir)
+                frame_img = cv2.imread(str(frame_file)) if frame_file.is_file() else None
+                if frame_img is not None and getattr(frame_img, "size", 0) > 0:
+                    recropped = _safe_crop_quad(
+                        frame_img,
+                        sample.polygon,
+                        sample.bbox,
+                        margin_px=crop_margin_px,
+                    )
+                    if recropped is not None and getattr(recropped, "size", 0) > 0:
+                        crop = recropped
+                        margin_samples_recropped += 1
+                    else:
+                        margin_samples_skipped += 1
+                else:
+                    margin_samples_skipped += 1
+            else:
+                margin_samples_skipped += 1
+
+        if crop is None:
+            crop_file = _resolve_manifest_path(sample.crop_path, manifest_dir)
+            crop = cv2.imread(str(crop_file))
         if crop is None or getattr(crop, "size", 0) == 0:
             missing_crops += 1
             predictions[sample.sample_id] = ""
@@ -435,6 +518,9 @@ def run_single_config(
             model_id=model_id,
             skip_preprocess=False,
         )
+        used_model, fell_back = _resolve_executed_model(engine, used_model)
+        if fell_back:
+            fallback_to_default = True
         text_norm = normalize_text(raw_text, form="NFC")
 
         if include_reocr:
@@ -449,6 +535,9 @@ def run_single_config(
                         model_id=used_model or model_id,
                         skip_preprocess=extra_opts["soft_bw_skip_repreprocess"],
                     )
+                    bw_model, bw_fell_back = _resolve_executed_model(engine, bw_model)
+                    if bw_fell_back:
+                        fallback_to_default = True
                     bw_norm = normalize_text(bw_raw, form="NFC") if bw_raw else ""
                     recovers_extra = (
                         is_multi
@@ -469,6 +558,15 @@ def run_single_config(
         actual_models_used[used_model] += 1
         predictions[sample.sample_id] = final_text
 
+    if crop_margin_px > 0 and margin_samples_skipped > 0:
+        msg = (
+            f"crop_margin_px={crop_margin_px} skipped frame re-cropping for "
+            f"{margin_samples_skipped}/{len(samples)} sample(s) missing frame_path/polygon or readable frame image; "
+            "fell back to pre-cropped crop_path."
+        )
+        warnings.append(msg)
+        logging.warning(msg)
+
     metrics = evaluate_ocr_samples(samples, predictions)
     median_ms = round(float(np.median(latencies_ms)), 2) if latencies_ms else 0.0
     p95_ms = round(float(np.percentile(latencies_ms, 95)), 2) if latencies_ms else 0.0
@@ -479,8 +577,12 @@ def run_single_config(
         "post_ocr": post_ocr_mode,
         "reocr": include_reocr,
         "actual_models_used": dict(sorted(actual_models_used.items())),
+        "fallback_to_default": fallback_to_default,
         "deferred_preprocess_options": extra_opts["deferred_overrides"],
         "missing_crops": missing_crops,
+        "margin_samples_recropped": margin_samples_recropped,
+        "margin_samples_skipped": margin_samples_skipped,
+        "warnings": warnings,
         "reocr_triggered": reocr_triggered,
         "reocr_adopted": reocr_adopted,
         "latency_ms": {

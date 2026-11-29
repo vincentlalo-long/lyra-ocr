@@ -211,6 +211,8 @@ def test_export_manifest_and_run_matrix_end_to_end(tmp_path: Path):
     assert exported[0].lang == "ja-Latn"
     assert exported[0].gt_text == "hikari no sora"
     assert (manifest_path.parent / exported[0].crop_path).is_file()
+    assert exported[0].frame_path is not None
+    assert Path(exported[0].frame_path).is_file()
 
     class _FakeOCREngine:
         def __init__(self, default_model="PP-OCRv6_rec_small", runtime=None, preprocess_thresholds=None):
@@ -239,4 +241,139 @@ def test_export_manifest_and_run_matrix_end_to_end(tmp_path: Path):
     md_text = md_path.read_text(encoding="utf-8")
     assert "PP-OCRv6_rec_small" in md_text
     assert "ri->n" in md_text
+
+
+def test_run_matrix_recrops_from_frame_with_margin_and_warns_when_missing(tmp_path: Path):
+    frame_dir = tmp_path / "artifacts" / "vid1" / "frames"
+    frame_dir.mkdir(parents=True)
+    # Build a frame with black border outside the tight bbox and white interior,
+    # or distinct pixel values in the 4px margin ring around [20, 20, 100, 40].
+    frame = np.zeros((80, 140, 3), dtype=np.uint8)
+    frame[16:44, 16:104] = 128  # 4px margin ring = 128
+    frame[20:40, 20:100] = 255  # tight bbox interior = 255
+    frame_path = frame_dir / "frame_000001.jpg"
+    cv2.imwrite(str(frame_path), frame)
+
+    tight_crop = frame[20:40, 20:100]
+    crop_path = tmp_path / "bench" / "crops" / "s1.png"
+    crop_path.parent.mkdir(parents=True)
+    cv2.imwrite(str(crop_path), tight_crop)
+
+    manifest_path = tmp_path / "bench" / "manifest.jsonl"
+    samples = [
+        OcrSample(
+            sample_id="s1",
+            video_id="vid1",
+            frame_id=1,
+            lang="en",
+            script="latin",
+            split="stratified_val",
+            crop_path="crops/s1.png",
+            gt_text="hello",
+            text_height_px=20,
+            polygon=[[20, 20], [100, 20], [100, 40], [20, 40]],
+            bbox=[20, 20, 100, 40],
+            frame_path=str(frame_path),
+        ),
+        OcrSample(
+            sample_id="s2",
+            video_id="vid1",
+            frame_id=2,
+            lang="en",
+            script="latin",
+            split="stratified_val",
+            crop_path="crops/s1.png",
+            gt_text="hello",
+            text_height_px=20,
+            polygon=[[20, 20], [100, 20], [100, 40], [20, 40]],
+            bbox=[20, 20, 100, 40],
+            frame_path=None,  # Missing frame_path -> should be counted as skipped & warn
+        ),
+    ]
+    save_ocr_manifest(samples, manifest_path)
+    loaded = load_ocr_manifest(manifest_path)
+    assert loaded[0].frame_path == str(frame_path)
+    assert loaded[1].frame_path is None
+
+    seen_shapes: dict[str, tuple[int, ...]] = {}
+
+    class _ShapeCapturingEngine:
+        def __init__(self, default_model="PP-OCRv6_rec_small", runtime=None, preprocess_thresholds=None):
+            self.default_model = default_model
+
+        def recognize_crop(self, crop, model_id=None):
+            key = f"{crop.shape[0]}x{crop.shape[1]}"
+            seen_shapes[key] = seen_shapes.get(key, ()) + (crop.shape[0],)
+            return ("hello", 0.99, model_id or self.default_model)
+
+    report, _, _ = run_benchmark_matrix(
+        manifest_path=manifest_path,
+        models=["PP-OCRv6_rec_small"],
+        preprocess_presets=["baseline", "margin4"],
+        out_dir=tmp_path / "reports",
+        engine_factory=_ShapeCapturingEngine,
+    )
+    baseline_run, margin4_run = report["runs"]
+    assert baseline_run["margin_samples_recropped"] == 0
+    assert margin4_run["margin_samples_recropped"] == 1
+    assert margin4_run["margin_samples_skipped"] == 1
+    assert margin4_run["warnings"]
+    # s1 recropped with margin=4 expands 80x20 -> 88x28
+    assert "28x88" in seen_shapes
+
+
+def test_run_matrix_detects_ocr_engine_fallback_in_actual_models_used(tmp_path: Path):
+    crop = np.full((24, 80, 3), 255, dtype=np.uint8)
+    crop_path = tmp_path / "crops" / "s1.png"
+    crop_path.parent.mkdir(parents=True)
+    cv2.imwrite(str(crop_path), crop)
+
+    manifest_path = tmp_path / "manifest.jsonl"
+    save_ocr_manifest(
+        [
+            OcrSample(
+                sample_id="s1",
+                video_id="v1",
+                frame_id=1,
+                lang="vi",
+                script="latin",
+                split="stratified_val",
+                crop_path="crops/s1.png",
+                gt_text="nhà",
+            )
+        ],
+        manifest_path,
+    )
+
+    shared_default_instance = object()
+
+    class _FallbackLikeEngine:
+        DEFAULT_MODEL = "PP-OCRv6_rec_small"
+
+        def __init__(self, default_model=DEFAULT_MODEL, runtime=None, preprocess_thresholds=None):
+            self._default_model = default_model
+            self._models = {
+                self.DEFAULT_MODEL: shared_default_instance,
+                # Simulate aliased fallback for failed optional model
+                "latin_PP-OCRv5_rec_mobile": shared_default_instance,
+            }
+
+        def recognize_crop(self, crop, model_id=None):
+            chosen = model_id or self._default_model
+            # Mirrors OCREngine.recognize_crop returning chosen_model even on fallback
+            return ("nha", 0.90, chosen)
+
+    report, _, _ = run_benchmark_matrix(
+        manifest_path=manifest_path,
+        models=["multi_PP-OCRv6_rec_medium", "latin_PP-OCRv5_rec_mobile"],
+        preprocess_presets=["baseline"],
+        out_dir=tmp_path / "reports",
+        engine_factory=_FallbackLikeEngine,
+    )
+    unregistered_run, aliased_run = report["runs"]
+    assert unregistered_run["fallback_to_default"] is True
+    assert unregistered_run["actual_models_used"] == {"PP-OCRv6_rec_small": 1}
+    assert aliased_run["fallback_to_default"] is True
+    assert aliased_run["actual_models_used"] == {"PP-OCRv6_rec_small": 1}
+
 

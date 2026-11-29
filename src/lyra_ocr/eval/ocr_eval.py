@@ -38,6 +38,7 @@ class OcrSample:
     tags: tuple[str, ...] = ()
     polygon: list[list[int]] | None = None
     bbox: list[int] | None = None
+    frame_path: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         payload = asdict(self)
@@ -49,6 +50,7 @@ class OcrSample:
         raw_tags = data.get("tags") or ()
         raw_poly = data.get("polygon")
         raw_bbox = data.get("bbox")
+        raw_frame_path = data.get("frame_path")
         return cls(
             sample_id=str(data["sample_id"]),
             video_id=str(data.get("video_id", "")),
@@ -62,6 +64,7 @@ class OcrSample:
             tags=tuple(str(t) for t in raw_tags),
             polygon=[[int(x), int(y)] for x, y in raw_poly] if raw_poly is not None else None,
             bbox=[int(v) for v in raw_bbox] if raw_bbox is not None else None,
+            frame_path=str(raw_frame_path) if raw_frame_path is not None else None,
         )
 
 
