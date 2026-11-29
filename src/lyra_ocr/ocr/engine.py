@@ -566,6 +566,23 @@ class OCREngine:
             return self.DEFAULT_MODEL
         return chosen_model
 
+    def _prepare_recognition(
+        self,
+        crop: np.ndarray,
+        model_id: str | None = None,
+        *,
+        skip_preprocess: bool = False,
+    ) -> tuple[Any, str, np.ndarray]:
+        chosen_model = model_id or self._default_model
+        engine = self._get_model(chosen_model)
+        actual_model = self._resolve_actual_model_id(chosen_model, engine)
+        proc_crop = (
+            crop
+            if skip_preprocess
+            else preprocess_crop_for_recognition(crop, thresholds=self._preprocess_thresholds)
+        )
+        return engine, actual_model, proc_crop
+
     def recognize_crop(
         self,
         crop: np.ndarray,
@@ -581,14 +598,8 @@ class OCREngine:
         if crop is None or crop.size == 0:
             return "", 0.0, self.DEFAULT_MODEL
 
-        chosen_model = model_id or self._default_model
-        engine = self._get_model(chosen_model)
-        actual_model = self._resolve_actual_model_id(chosen_model, engine)
-
-        proc_crop = (
-            crop
-            if skip_preprocess
-            else preprocess_crop_for_recognition(crop, thresholds=self._preprocess_thresholds)
+        engine, actual_model, proc_crop = self._prepare_recognition(
+            crop, model_id=model_id, skip_preprocess=skip_preprocess
         )
         out = engine(proc_crop)
         txts = getattr(out, "txts", None)
@@ -600,6 +611,53 @@ class OCREngine:
         text_raw = str(txts[0])
         score = round(float(scores[0]), 4) if scores and len(scores) > 0 else 0.0
         return text_raw, score, actual_model
+
+    def recognize_crop_with_char_confs(
+        self,
+        crop: np.ndarray,
+        model_id: str | None = None,
+        *,
+        skip_preprocess: bool = False,
+    ) -> tuple[str, float, list[tuple[str, float]], str]:
+        """Recognize text in a cropped image with per-character CTC confidences.
+
+        Returns:
+            Tuple of (text_raw, confidence, char_confs, actual_model_id).
+        """
+        if crop is None or crop.size == 0:
+            return "", 0.0, [], self.DEFAULT_MODEL
+
+        engine, actual_model, proc_crop = self._prepare_recognition(
+            crop, model_id=model_id, skip_preprocess=skip_preprocess
+        )
+        has_rwb = hasattr(engine, "return_word_box")
+        prev_rwb = getattr(engine, "return_word_box", None) if has_rwb else None
+        try:
+            out = engine(proc_crop, return_word_box=True)
+        finally:
+            if has_rwb:
+                engine.return_word_box = prev_rwb
+
+        txts = getattr(out, "txts", None)
+        scores = getattr(out, "scores", None)
+        if not txts or len(txts) == 0:
+            return "", 0.0, [], actual_model
+
+        text_raw = str(txts[0])
+        score = round(float(scores[0]), 4) if scores and len(scores) > 0 else 0.0
+        char_confs: list[tuple[str, float]] = []
+        word_results = getattr(out, "word_results", None)
+        if word_results and len(word_results) > 0:
+            first_word = word_results[0]
+            confs = (
+                first_word.get("confs")
+                if isinstance(first_word, dict)
+                else getattr(first_word, "confs", None)
+            )
+            if confs is not None and len(confs) > 0:
+                char_confs = [(ch, round(float(c), 4)) for ch, c in zip(text_raw, confs)]
+
+        return text_raw, score, char_confs, actual_model
 
     def recognize_crops(
         self,

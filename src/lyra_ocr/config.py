@@ -265,6 +265,12 @@ class OcrPreprocessThresholds:
     multicolor_min_extra_chars: int = 4
     multicolor_min_bw_confidence: float = 0.78
 
+    # Two-pass sharpest-keyframe re-OCR (opt-in until benchmark gates pass)
+    enable_pass2_reocr: bool = False
+    pass2_max_keyframes_per_track: int = 3
+    pass2_trigger_confidence: float = 0.90
+    pass2_default_model_id: str = "multi_PP-OCRv6_rec_medium"
+
 
 @dataclass(frozen=True)
 class VocalIsolationThresholds:
