@@ -86,7 +86,7 @@ Key observations:
 
 ### 3B. Two-Pass Sharpest-Keyframe Re-OCR (`reocr_track_keyframes` on Multi-Frame Track Artifacts)
 
-Evaluated on the `2` processed multi-frame videos in `outputs/` (`oP6LapS0NCc`: 38 tracks / 35 eligible lyric; `Mqps4anhz0Q`: 352 tracks / 134 eligible lyric) using `PP-OCRv6_rec_small` Pass 1 + `multi_PP-OCRv6_rec_medium` Pass 2 (`max_k=3`, `pass2_trigger_confidence=0.90`). Accuracy is scored on the `50` verified `manifest.jsonl` samples belonging to those track IDs (`val=12`, `test=20`, `diag=18`; covers `ja`, `ja-Latn`, `en` only).
+Evaluated on the `2` processed multi-frame videos in `outputs/` (`oP6LapS0NCc`: 38 tracks / 35 eligible lyric; `Mqps4anhz0Q`: 352 tracks / 134 eligible lyric) using `PP-OCRv6_rec_small` Pass 1 + `multi_PP-OCRv6_rec_medium` Pass 2 (`max_k=3`, `pass2_trigger_confidence=0.90`). Accuracy is scored on the `50` verified `manifest.jsonl` samples belonging to those track IDs (`val=10`, `test=20`, `diag=20`; covers `ja`, `ja-Latn`, `en` only).
 
 | Mode (50 matched track samples) | Overall CER / WER | `stratified_val` CER | `stratified_test` CER | `diagnostic_slice` CER | Tracked Spans (`diag`) |
 |---|---:|---:|---:|---:|---|
@@ -113,7 +113,7 @@ Evaluated on the `2` processed multi-frame videos in `outputs/` (`oP6LapS0NCc`: 
 | `und_latn_protected` (`repair_text` w/ `und-Latn`) | 3.80% (269/7078) | 3.12% (95/3041) | 4.29% (103/2403) | 4.35% (71/1634) | **0.00% / 1.09% / 0.00%** | **0** |
 
 > [!NOTE]
-> On `en` (`stratified_val`), `repair_text` fixed 1 error (`rourd -> round` on `diagnostic_slice`) while changing 3 colloquial/rare tokens (`LOOKIN'`→`LOOKING'`, `NOTHIN'`→`NOTHING'`, `chery`→`chevy`). Zero `ri->n` or `n->ri` conversions were introduced on negative controls.
+> On `en`, `repair_text` fixed 1 char edit on `diagnostic_slice` (`rourd -> round` on `Mqps4anhz0Q_tr070_f00053`) while introducing 1 char edit on `diagnostic_slice` (`chery -> chevy` on `Mqps4anhz0Q_tr077_f00057`, net `0` on `diagnostic_slice`), and introduced 4 char edits across 2 `en` lines in `stratified_val` from colloquial contractions (`LOOKIN' -> LOOKING'` twice on `zG9gd-k2Kbg_t018_b1`, and `NOTHIN' -> NOTHING'` plus `GOIN' -> GO IN'` on `zG9gd-k2Kbg_t041_b0`, explaining the `91 -> 95` char-edit increase). Zero `ri->n` or `n->ri` conversions were introduced on negative controls.
 
 ### 4B. Cue-Retention & OOV-Gate Ablation on Tagalog `und-Latn` (`select_cues`, 38 verified tracks)
 
