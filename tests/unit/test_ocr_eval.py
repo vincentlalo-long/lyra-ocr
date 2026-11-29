@@ -377,3 +377,47 @@ def test_run_matrix_detects_ocr_engine_fallback_in_actual_models_used(tmp_path: 
     assert aliased_run["actual_models_used"] == {"PP-OCRv6_rec_small": 1}
 
 
+def test_observed_real_ri_n_and_negative_controls_regression():
+    """Pin observed real ri->n / rn->m failures and valid ri/n negative controls from benchmark."""
+    from lyra_ocr.lang import detect_line_lang
+    from lyra_ocr.lyric.text_repair import repair_text
+
+    diag_samples = [
+        OcrSample("Mqps4anhz0Q_tr041_f00040", "Mqps4anhz0Q", 40, "ja-Latn", "latin", "diagnostic_slice", "a.png", "hinomaru jirushi no nirinsha korogashi"),
+        OcrSample("Mqps4anhz0Q_tr053_f00044", "Mqps4anhz0Q", 44, "ja-Latn", "latin", "diagnostic_slice", "b.png", "kanjousen o hashirinukete"),
+        OcrSample("Mqps4anhz0Q_tr090_f00062", "Mqps4anhz0Q", 62, "ja-Latn", "latin", "diagnostic_slice", "c.png", "koko wa utage hagane no ori"),
+        OcrSample("Mqps4anhz0Q_tr139_f00097", "Mqps4anhz0Q", 97, "ja-Latn", "latin", "diagnostic_slice", "d.png", "ittari kitari no oiran douchuu"),
+        OcrSample("Mqps4anhz0Q_tr100_f00070", "Mqps4anhz0Q", 70, "en", "latin", "diagnostic_slice", "e.png", "Darkness of Eternal World, Buddhist Cosmology"),
+    ]
+    diag_preds = {
+        "Mqps4anhz0Q_tr041_f00040": "hinomaru jirushi no ninnsha korogashi",
+        "Mqps4anhz0Q_tr053_f00044": "kanjousen o hashinnukete",
+        "Mqps4anhz0Q_tr090_f00062": "koko wa utage hagane no on",
+        "Mqps4anhz0Q_tr139_f00097": "ittari kitan no oiran douchuu",
+        "Mqps4anhz0Q_tr100_f00070": "Darkness of Etemal World, Buddhist Cosmology",
+    }
+    diag_report = evaluate_ocr_samples(diag_samples, diag_preds)
+    assert diag_report["by_split"]["diagnostic_slice"]["tracked_spans"]["ri->n"] == 4
+    assert diag_report["by_split"]["diagnostic_slice"]["tracked_spans"]["rn->m"] == 1
+    assert diag_report["by_split"]["diagnostic_slice"]["tracked_spans"]["n->ri"] == 0
+
+    # Negative controls: valid 'ri' and 'n' across ja-Latn, en, es, und-Latn (Tagalog), and vi
+    neg_controls = [
+        ("oP6LapS0NCc_tr009_f00080", "ja-Latn", "Itsuka bokura ga mirai furikaeru toki ni wa"),
+        ("_jyZZD3Yq4I_t030_b4", "ja-Latn", "kono chikara ga hikari chirasu sono sakini harukana omoi wo"),
+        ("LUv-W1WEBbQ_t144_b0", "es", "¿POR QUÉ UNO SE RETUERCE ENTRE RINCONES"),
+        ("56HAIJ-HJQA_t025_b1", "und-Latn", "WALA RING MAHAWAKAN SA MUNDO, HMM"),
+        ("56HAIJ-HJQA_t147_b0", "und-Latn", "NGUNIT KAYA 'PAG IKAW LANG KASAMA (HA)"),
+        ("AiHD_d8rTQ0_t108_b0", "und-Latn", "KUNG PWEDE LANG NAMANG MAIBALIK"),
+        ("zG9gd-k2Kbg_t041_b1", "en", "AIN'T NO REASON TO RUSH IN"),
+        ("OMj2UFXa3G0_t080_b1", "vi", "Nếu mai này chúng ta ngoảnh mặt với tương lai"),
+    ]
+    for _sid, lang, text in neg_controls:
+        repaired = repair_text(text, lang=lang)
+        assert repaired == text
+        if lang == "und-Latn":
+            assert detect_line_lang(text) in ("und-Latn", "ja-Latn")
+        assert extract_span_confusions(normalize_unicode_eval(text), normalize_unicode_eval(repaired)) == []
+
+
+
