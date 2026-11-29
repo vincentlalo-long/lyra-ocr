@@ -255,14 +255,14 @@ class _MetricsAccumulator:
             self.wer_applicable_any = True
 
         c_edits = _levenshtein_seq(list(ref_norm), list(hyp_norm))
-        ref_words_list = ref_norm.split()
-        hyp_words_list = hyp_norm.split()
-        w_edits = _levenshtein_seq(ref_words_list, hyp_words_list)
-
         self.char_edits += c_edits
         self.ref_chars += len(ref_norm)
-        self.word_edits += w_edits
-        self.ref_words += len(ref_words_list)
+        if wer_applicable:
+            ref_words_list = ref_norm.split()
+            hyp_words_list = hyp_norm.split()
+            w_edits = _levenshtein_seq(ref_words_list, hyp_words_list)
+            self.word_edits += w_edits
+            self.ref_words += len(ref_words_list)
         if ref_norm == hyp_norm:
             self.exact_matches += 1
 

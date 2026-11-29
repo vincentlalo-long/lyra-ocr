@@ -38,16 +38,16 @@ Evaluated on `CPU` across all `7` presets in `scripts/benchmark_ocr_accuracy.py`
 
 | Preset | Soft-BW Re-OCR | Overall CER (edits/ref) | `stratified_val` CER / WER | `stratified_test` CER / WER | `diagnostic_slice` CER (`ri->n`, `rn->m`) | Median / p95 ms |
 |---|---|---:|---:|---:|---:|---:|
-| `baseline` (`h56, clahe=T, m=0`) | False | 3.74% (265/7078) | **2.99%** (91/3041) / 16.13% | **4.29%** (103/2403) / 19.06% | 4.35% (71/1634) (`3`, `1`) | 12.81 / 25.20 |
-| `baseline` (`skip_preprocess=False`) | True | 3.74% (265/7078) | **2.99%** (91/3041) / 16.13% | **4.29%** (103/2403) / 19.06% | 4.35% (71/1634) (`3`, `1`) | 19.69 / 32.16 |
-| `no_double_bw` (`skip_preprocess=True`) | False | 3.74% (265/7078) | **2.99%** (91/3041) / 16.13% | **4.29%** (103/2403) / 19.06% | 4.35% (71/1634) (`3`, `1`) | 17.28 / 27.42 |
-| `no_double_bw` (`skip_preprocess=True`) | True | 3.74% (265/7078) | **2.99%** (91/3041) / 16.13% | **4.29%** (103/2403) / 19.06% | 4.35% (71/1634) (`3`, `1`) | 19.75 / 32.17 |
-| `target_h48` | False | 3.84% (272/7078) | 3.06% (93/3041) / 16.47% | 4.37% (105/2403) / 19.06% | 4.53% (74/1634) (`4`, `1`) | 16.96 / 26.38 |
-| `no_clahe` | False | 3.76% (266/7078) | 3.06% (93/3041) / 16.47% | 4.62% (111/2403) / 21.11% | **3.79%** (62/1634) (`0`, `1`) | 15.93 / 25.19 |
-| `no_clahe` | True | 3.77% (267/7078) | 3.06% (93/3041) / 16.47% | 4.62% (111/2403) / 21.11% | 3.86% (63/1634) (`1`, `1`) | 18.20 / 30.31 |
-| `margin2` (`crop_margin_px=2`) | False | 4.24% (300/7078) | 3.35% (102/3041) / 18.15% | 4.79% (115/2403) / 21.52% | 5.08% (83/1634) (`3`, `1`) | 15.24 / 23.27 |
-| `margin4` (`crop_margin_px=4`) | False | 5.00% (354/7078) | 3.52% (107/3041) / 18.82% | 5.04% (121/2403) / 21.93% | 7.71% (126/1634) (`4`, `1`) | 13.59 / 20.80 |
-| `target_h48_no_clahe_margin2` | False | 4.27% (302/7078) | 3.45% (105/3041) / 18.82% | 4.62% (111/2403) / 20.90% | 5.26% (86/1634) (`3`, `1`) | 10.50 / 17.16 |
+| `baseline` (`h56, clahe=T, m=0`) | False | 3.74% (265/7078) | **2.99%** (91/3041) / 14.41% | **4.29%** (103/2403) / 18.80% | 4.35% (71/1634) (`3`, `1`) | 12.81 / 25.20 |
+| `baseline` (`skip_preprocess=False`) | True | 3.74% (265/7078) | **2.99%** (91/3041) / 14.41% | **4.29%** (103/2403) / 18.80% | 4.35% (71/1634) (`3`, `1`) | 19.69 / 32.16 |
+| `no_double_bw` (`skip_preprocess=True`) | False | 3.74% (265/7078) | **2.99%** (91/3041) / 14.41% | **4.29%** (103/2403) / 18.80% | 4.35% (71/1634) (`3`, `1`) | 17.28 / 27.42 |
+| `no_double_bw` (`skip_preprocess=True`) | True | 3.74% (265/7078) | **2.99%** (91/3041) / 14.41% | **4.29%** (103/2403) / 18.80% | 4.35% (71/1634) (`3`, `1`) | 19.75 / 32.17 |
+| `target_h48` | False | 3.84% (272/7078) | 3.06% (93/3041) / 14.76% | 4.37% (105/2403) / 18.80% | 4.53% (74/1634) (`4`, `1`) | 16.96 / 26.38 |
+| `no_clahe` | False | 3.76% (266/7078) | 3.06% (93/3041) / 14.58% | 4.62% (111/2403) / 20.30% | **3.79%** (62/1634) (`0`, `1`) | 15.93 / 25.19 |
+| `no_clahe` | True | 3.77% (267/7078) | 3.06% (93/3041) / 14.58% | 4.62% (111/2403) / 20.30% | 3.86% (63/1634) (`1`, `1`) | 18.20 / 30.31 |
+| `margin2` (`crop_margin_px=2`) | False | 4.24% (300/7078) | 3.35% (102/3041) / 16.49% | 4.79% (115/2403) / 21.37% | 5.08% (83/1634) (`3`, `1`) | 15.24 / 23.27 |
+| `margin4` (`crop_margin_px=4`) | False | 5.00% (354/7078) | 3.52% (107/3041) / 16.84% | 5.04% (121/2403) / 22.01% | 7.71% (126/1634) (`4`, `1`) | 13.59 / 20.80 |
+| `target_h48_no_clahe_margin2` | False | 4.27% (302/7078) | 3.45% (105/3041) / 17.01% | 4.62% (111/2403) / 20.73% | 5.26% (86/1634) (`3`, `1`) | 10.50 / 17.16 |
 
 **Selection on `stratified_val`:**
 - `no_double_bw` / `baseline` (`upscale_target_height_px=56.0`, `enable_clahe=True`, `crop_margin_px=0`, `soft_bw_skip_repreprocess=True`) is the best configuration on `stratified_val` (`2.99%`) and `stratified_test` (`4.29%`). With `reocr=True`, `no_double_bw` increased soft-BW adoptions (`5/16` vs `2/16` on `baseline`) with `0.00 pp` CER regression.
@@ -64,10 +64,10 @@ All four models executed natively (`fallback_to_default=False`, `actual_models_u
 
 | Model ID | Overall CER | `stratified_val` CER / WER | `stratified_test` CER / WER | `diagnostic_slice` CER (`ri->n`, `n->ri`) |
 |---|---:|---:|---:|---:|
-| `PP-OCRv6_rec_small` | **3.74%** (265/7078) | 2.99% (91/3041) / 16.13% | **4.29%** (103/2403) / **19.06%** | **4.35%** (71/1634) (`3`, `0`) |
-| `multi_PP-OCRv6_rec_medium` | 4.97% (352/7078) | **2.83%** (86/3041) / **15.13%** | 4.49% (108/2403) / 20.90% | 9.67% (158/1634) (`4`, `0`) |
-| `latin_PP-OCRv5_rec_mobile` | 9.45% (669/7078) | 8.65% (263/3041) / 18.82% | 11.03% (265/2403) / 24.59% | 8.63% (141/1634) (`0`, `0`) |
-| `ch_PP-OCRv5_rec_server` | 19.84% (1404/7078) | 19.04% (579/3041) / 74.62% | 16.90% (406/2403) / 61.68% | 25.64% (419/1634) (`2`, `0`) |
+| `PP-OCRv6_rec_small` | **3.74%** (265/7078) | 2.99% (91/3041) / 14.41% | **4.29%** (103/2403) / **18.80%** | **4.35%** (71/1634) (`3`, `0`) |
+| `multi_PP-OCRv6_rec_medium` | 4.97% (352/7078) | **2.83%** (86/3041) / **13.37%** | 4.49% (108/2403) / 19.66% | 9.67% (158/1634) (`4`, `0`) |
+| `latin_PP-OCRv5_rec_mobile` | 9.45% (669/7078) | 8.65% (263/3041) / 16.15% | 11.03% (265/2403) / 21.37% | 8.63% (141/1634) (`0`, `0`) |
+| `ch_PP-OCRv5_rec_server` | 19.84% (1404/7078) | 19.04% (579/3041) / 74.48% | 16.90% (406/2403) / 61.11% | 25.64% (419/1634) (`2`, `0`) |
 
 #### Per-Language CER Breakdown on Held-Out `stratified_test` (and `stratified_val`)
 
@@ -90,8 +90,8 @@ Evaluated on the `2` processed multi-frame videos in `outputs/` (`oP6LapS0NCc`: 
 
 | Mode (50 matched track samples) | Overall CER / WER | `stratified_val` CER | `stratified_test` CER | `diagnostic_slice` CER | Tracked Spans (`diag`) |
 |---|---:|---:|---:|---:|---|
-| Pass 1 Track Dominant (`PP-OCRv6_rec_small`) | 2.64% (43/1626) / 11.66% | 2.43% (12/493) | 2.07% (9/435) | 3.15% (22/698) | `ri->n=3`, `rn->m=0`, `n->ri=0` |
-| **Pass 2 Keyframe Re-OCR (`small` + `medium`)** | **1.41%** (23/1626) / **6.71%** | **0.41%** (2/493) | **1.15%** (5/435) | **2.29%** (16/698) | `ri->n=1`, `rn->m=1`, `n->ri=0` |
+| Pass 1 Track Dominant (`PP-OCRv6_rec_small`) | 2.64% (43/1626) / 8.55% | 2.43% (12/493) | 2.07% (9/435) | 3.15% (22/698) | `ri->n=3`, `rn->m=0`, `n->ri=0` |
+| **Pass 2 Keyframe Re-OCR (`small` + `medium`)** | **1.41%** (23/1626) / **3.72%** | **0.41%** (2/493) | **1.15%** (5/435) | **2.29%** (16/698) | `ri->n=1`, `rn->m=1`, `n->ri=0` |
 
 - Pass-2 fixed real `ri->n` and clipping errors (`ninnsha -> nirinsha`, `hashinnukete -> hashirinukete`, `oshifa -> Sugoshita`, `waralte -> waratte`, `Ifsumo -> Itsumo`, `Intrepudly -> Intrepidly`), reducing overall matched-track CER by `46.6%` relative (`2.64% -> 1.41%`).
 - One regression occurred on `Mqps4anhz0Q` track `100` (`Darkness of Eternal World` -> `Darkness.of Etemal World`, introducing `rn->m=1`).
@@ -124,17 +124,17 @@ Evaluated on the `2` processed multi-frame videos in `outputs/` (`oP6LapS0NCc`: 
 
 ### 4C. Multi-Frame Track Pipeline & `screen-faithful` vs `reference-assisted` (`50` matched tracks)
 
-Evaluated across all `5` sequential stages on `oP6LapS0NCc` + `Mqps4anhz0Q` (`1626` ref chars, `283` ref words):
+Evaluated across all `5` sequential stages on `oP6LapS0NCc` + `Mqps4anhz0Q` (`1626` ref chars, `269` spaced ref words; aggregate WER excludes unspaced `ja` samples):
 
 | Stage / Mode | Overall CER (edits/ref) | Overall WER (edits/ref) | Tracked Spans (`ri->n`, `n->ri`, `rn->m`) |
 |---|---:|---:|---|
-| `raw_ocr` (single-frame occ) | 1.41% (23/1626) | 6.36% (18/283) | `0`, `0`, `1` |
-| `consensus` (`CorrectionConfig(method="consensus")`) | 1.29% (21/1626) | 6.01% (17/283) | `1`, `0`, `0` |
-| `corpus_dict` (`method="dictionary", enable_nlp=False`) | 1.29% (21/1626) | 6.01% (17/283) | `1`, `0`, `0` |
-| `symspell_en` (`method="dictionary", enable_nlp=True`) | 1.29% (21/1626) | 6.01% (17/283) | `1`, `0`, `0` |
-| `und_latn_protected` (`method="dictionary", enable_nlp=True`) | 1.29% (21/1626) | 6.01% (17/283) | `1`, `0`, `0` |
-| **`screen-faithful`** (`select_cues`, no reference) | **1.29%** (21/1626) | **6.01%** (17/283) | `1`, `0`, `0` |
-| **`reference-assisted`** (`select_cues` + `align_reference`) | **1.29%** (21/1626) | **6.01%** (17/283) | `1`, `0`, `0` |
+| `raw_ocr` (single-frame occ) | 1.41% (23/1626) | 3.72% (10/269) | `0`, `0`, `1` |
+| `consensus` (`CorrectionConfig(method="consensus")`) | 1.29% (21/1626) | 3.72% (10/269) | `1`, `0`, `0` |
+| `corpus_dict` (`method="dictionary", enable_nlp=False`) | 1.29% (21/1626) | 3.72% (10/269) | `1`, `0`, `0` |
+| `symspell_en` (`method="dictionary", enable_nlp=True`) | 1.29% (21/1626) | 3.72% (10/269) | `1`, `0`, `0` |
+| `und_latn_protected` (`method="dictionary", enable_nlp=True`) | 1.29% (21/1626) | 3.72% (10/269) | `1`, `0`, `0` |
+| **`screen-faithful`** (`select_cues`, no reference) | **1.29%** (21/1626) | **3.72%** (10/269) | `1`, `0`, `0` |
+| **`reference-assisted`** (`select_cues` + `align_reference`) | **1.29%** (21/1626) | **3.72%** (10/269) | `1`, `0`, `0` |
 
 - `consensus` reduced CER vs single-frame `raw_ocr` (`1.41% -> 1.29%`).
 - `reference-assisted` matched `28/28` cached LRCLIB lines on `oP6LapS0NCc` (romanized via `romanize_bundle`) with `replaced_count=0` (high-similarity screen-faithful Romaji preserved), and safely ignored noisy Thai YouTube auto-captions (`matched_count=0`, `replaced_count=0`) on `Mqps4anhz0Q`.

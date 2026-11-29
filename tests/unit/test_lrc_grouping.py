@@ -1748,3 +1748,78 @@ def test_continuation_wrap_respects_trailing_closers_and_600_to_1200ms_start_del
     assert len(res_offset) == 1
     assert res_offset[0].text == "Even the tears will turn into my strength"
     assert "multiline_merged" in res_offset[0].qa_flags
+
+
+def test_revote_layer_languages_preserves_non_en_against_und_latn_and_keeps_gap_filler():
+    from lyra_ocr.lyric.layer_consolidation import _revote_layer_languages
+
+    # Unaccented Tagalog/Indonesian-like lines that detect_line_lang routes to "und-Latn"
+    by_layer = {
+        1: [
+            LyricCue(start_ms=1000, end_ms=3000, text="Palayo sa mundo", layer_id=1, lang="es"),
+            LyricCue(start_ms=4000, end_ms=6000, text="hindi ko alam", layer_id=1, lang="es"),
+        ],
+        2: [
+            LyricCue(start_ms=1000, end_ms=3000, text="Palayo sa mundo", layer_id=2, lang="ja-Latn"),
+            LyricCue(start_ms=4000, end_ms=6000, text="hindi ko alam", layer_id=2, lang="ja-Latn"),
+        ],
+        3: [
+            LyricCue(start_ms=1000, end_ms=3000, text="Palayo sa mundo", layer_id=3, lang="en"),
+            LyricCue(start_ms=4000, end_ms=6000, text="hindi ko alam", layer_id=3, lang="en"),
+        ],
+    }
+    layers_by_lang = _revote_layer_languages(by_layer)
+    assert 1 in layers_by_lang["es"]
+    assert {c.lang for c in by_layer[1]} == {"es"}
+    assert 2 in layers_by_lang["ja-Latn"]
+    assert {c.lang for c in by_layer[2]} == {"ja-Latn"}
+    assert 3 in layers_by_lang["und-Latn"]
+    assert {c.lang for c in by_layer[3]} == {"und-Latn"}
+
+    # Secondary layer with overlap > threshold plus a non-overlapping und-Latn gap-filler cue
+    dom = [
+        LyricCue(
+            start_ms=i * 3000 + 1000,
+            end_ms=i * 3000 + 2500,
+            text=f"Aunque llore ya nada volvera {i}",
+            layer_id=10,
+            lang="es",
+            x_center=0.50,
+            y_center=0.84,
+        )
+        for i in range(10)
+    ]
+    sec = [
+        LyricCue(
+            start_ms=1000,
+            end_ms=2500,
+            text="Aunque llore ya nada volvera 0",
+            layer_id=11,
+            lang="es",
+            x_center=0.50,
+            y_center=0.85,
+        ),
+        LyricCue(
+            start_ms=4000,
+            end_ms=5500,
+            text="Aunque llore ya nada volvera 1",
+            layer_id=11,
+            lang="es",
+            x_center=0.50,
+            y_center=0.85,
+        ),
+        LyricCue(
+            start_ms=35000,
+            end_ms=37000,
+            text="Palayo sa mundo",
+            layer_id=11,
+            lang="es",
+            x_center=0.50,
+            y_center=0.85,
+        ),
+    ]
+    consolidated = consolidate_language_layers(dom + sec)
+    assert "Palayo sa mundo" in [c.text for c in consolidated]
+    gap_cue = [c for c in consolidated if c.text == "Palayo sa mundo"][0]
+    assert gap_cue.layer_id == 10
+    assert gap_cue.lang == "es"

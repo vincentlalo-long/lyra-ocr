@@ -91,6 +91,39 @@ def test_evaluate_ocr_samples_marks_unspaced_scripts_and_top_confusions():
     assert report["overall"]["top_span_confusions"]
 
 
+def test_evaluate_ocr_samples_excludes_unspaced_scripts_from_aggregate_wer():
+    samples = [
+        OcrSample("j1", "v1", 1, "ja", "japan", "stratified_val", "j1.png", "君の声"),
+        OcrSample("e1", "v1", 2, "en", "latin", "stratified_val", "e1.png", "clear sky"),
+    ]
+    preds = {
+        "j1": "別の歌",
+        "e1": "dear sky",
+    }
+    report = evaluate_ocr_samples(samples, preds)
+
+    assert report["by_lang"]["ja"]["wer_applicable"] is False
+    assert report["by_lang"]["ja"]["word_edits"] == 0
+    assert report["by_lang"]["ja"]["ref_words"] == 0
+    assert report["by_lang"]["ja"]["wer"] == 0.0
+    assert report["by_script"]["japan"]["wer_applicable"] is False
+    assert report["by_script"]["japan"]["word_edits"] == 0
+    assert report["by_script"]["japan"]["ref_words"] == 0
+
+    # Aggregate WER must reflect spaced-script samples only ("clear sky" vs "dear sky" -> 1/2 = 0.5)
+    assert report["overall"]["wer_applicable"] is True
+    assert report["overall"]["word_edits"] == 1
+    assert report["overall"]["ref_words"] == 2
+    assert report["overall"]["wer"] == 0.5
+    assert report["by_split"]["stratified_val"]["word_edits"] == 1
+    assert report["by_split"]["stratified_val"]["ref_words"] == 2
+    assert report["by_split"]["stratified_val"]["wer"] == 0.5
+
+    # Aggregate CER must still include both ja (2 char edits / 3 ref chars) and en (2 char edits / 9 ref chars)
+    assert report["overall"]["char_edits"] == 4
+    assert report["overall"]["ref_chars"] == 12
+
+
 def test_manifest_jsonl_roundtrip(tmp_path: Path):
     manifest_path = tmp_path / "manifest.jsonl"
     samples = [

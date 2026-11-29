@@ -9,6 +9,7 @@ from lyra_ocr.audio.asr import (
     ASRSegment,
     ASRTranscript,
     ASRWord,
+    _normalize_whisper_lang,
     align_cues_words_with_asr,
     align_multiline_cues_with_asr,
     asr_has_new_prefix_onset,
@@ -412,6 +413,60 @@ def test_infer_vocal_language_from_cues_prefers_ja_when_romaji_or_ja_present():
         for i in range(8)
     ]
     assert infer_vocal_language_from_cues(cues_vi_with_en) == "vi"
+
+
+def test_normalize_whisper_lang_und_latn_returns_none_for_autodetect(tmp_path: Path):
+    from types import SimpleNamespace
+
+    assert _normalize_whisper_lang("und") is None
+    assert _normalize_whisper_lang("und-Latn") is None
+    assert _normalize_whisper_lang("und-latn") is None
+    assert _normalize_whisper_lang("und-Cyrl") is None
+    assert _normalize_whisper_lang("ja-Latn") == "ja"
+    assert _normalize_whisper_lang("en") == "en"
+
+    cues_tl = [
+        LyricCue(start_ms=1000, end_ms=3000, text="Palayo sa mundo", lang="und-Latn"),
+        LyricCue(start_ms=4000, end_ms=6000, text="hindi ko alam", lang="und-Latn"),
+    ]
+    inferred = infer_vocal_language_from_cues(cues_tl)
+    assert inferred == "und-Latn"
+
+    seen_languages = []
+
+    class _FakeWhisperModel:
+        def __init__(self, model_size, device="auto", compute_type="default"):
+            pass
+
+        def transcribe(self, audio_input, **kwargs):
+            seen_languages.append(kwargs.get("language"))
+            if kwargs.get("language") == "und":
+                raise ValueError("'und' is not a valid language code")
+            info = SimpleNamespace(language="tl", duration=30.0)
+            segs = [
+                SimpleNamespace(
+                    text="Palayo sa mundo",
+                    start=1.0,
+                    end=3.0,
+                    no_speech_prob=0.05,
+                    words=[
+                        SimpleNamespace(word="Palayo", start=1.0, end=1.6, probability=0.95),
+                        SimpleNamespace(word="sa", start=1.6, end=2.0, probability=0.95),
+                        SimpleNamespace(word="mundo", start=2.0, end=3.0, probability=0.95),
+                    ],
+                )
+            ]
+            return iter(segs), info
+
+    audio_30s = np.zeros(16000 * 30, dtype=np.float32)
+    fake_module = SimpleNamespace(WhisperModel=_FakeWhisperModel)
+    with patch.dict("sys.modules", {"faster_whisper": fake_module}):
+        transcript = transcribe_audio_words(audio_30s, cache_dir=tmp_path, language=inferred)
+
+    assert seen_languages and all(lang is None for lang in seen_languages)
+    assert transcript is not None
+    assert transcript.language == "tl"
+    assert [s.text for s in transcript.segments] == ["Palayo sa mundo"]
 
 
 def test_transcribe_audio_words_invalidates_mismatched_cached_language(tmp_path: Path):

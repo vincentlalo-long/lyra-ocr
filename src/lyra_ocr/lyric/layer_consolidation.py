@@ -236,8 +236,8 @@ def _revote_layer_languages(by_layer: dict[Any, list[LyricCue]]) -> dict[str, li
             lang = stored_lang
         elif fresh_lang == "zh" and stored_lang == "ja":
             lang = "ja"
-        elif fresh_lang == "en" and stored_lang not in ("und", "en"):
-            # 'en' is the generic Latin fallback; preserve already-classified non-English layers.
+        elif fresh_lang in ("en", "und-Latn") and stored_lang not in ("und", "en", "und-Latn"):
+            # 'en' and 'und-Latn' are generic Latin fallbacks; preserve already-classified non-English layers.
             lang = stored_lang
         else:
             lang = fresh_lang
@@ -311,7 +311,7 @@ def _merge_or_filter_secondary_layer(
         is_gap_filler = (
             not sc_overlaps_dom
             and (
-                sc_detected_lang in (lang, "en", "und")
+                sc_detected_lang in (lang, "en", "und", "und-Latn")
                 or (lang == "ja" and sc_detected_lang == "zh")
             )
             and abs(sc.y_center - dom_y) <= cfg.gap_cue_max_y_diff

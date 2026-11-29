@@ -119,13 +119,15 @@ def _normalize_whisper_lang(language: str | None) -> str | None:
     if lang in ("", "und", "auto", "unknown"):
         return None
     profile = get_language_profile(raw)
-    if profile.code != "und" and profile.whisper_lang:
+    if profile.code != "und":
         return profile.whisper_lang
     for code, prof in LANGUAGE_PROFILES.items():
-        if code.lower() == lang and prof.whisper_lang:
+        if code.lower() == lang:
             return prof.whisper_lang
     if "-" in lang:
         base = lang.split("-", 1)[0]
+        if base in ("", "und", "auto", "unknown"):
+            return None
         base_prof = get_language_profile(base)
         if base_prof.code != "und" and base_prof.whisper_lang:
             return base_prof.whisper_lang
