@@ -124,7 +124,12 @@ def sample_frames(
     frame_pattern = str(frames_dir / "frame_%06d.jpg")
     cmd.append(frame_pattern)
 
-    result = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    try:
+        result = subprocess.run(
+            cmd, capture_output=True, text=True, check=False, timeout=600
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(f"ffmpeg frame extraction timed out after 600s on {video}") from exc
     if result.returncode != 0:
         raise RuntimeError(f"ffmpeg frame extraction failed: {result.stderr.strip()}")
 
@@ -133,24 +138,25 @@ def sample_frames(
     if not extracted_files:
         raise RuntimeError("ffmpeg completed but no frames were extracted")
 
-    # Parse PTS from ffmpeg showinfo filter output: n: <n> pts: <pts> pts_time:<pts_time>
-    pts_matches = re.findall(r"n:\s*(\d+)\s+pts:\s*(\d+)\s+pts_time:([\d.]+)", result.stderr)
+    # Parse PTS from ffmpeg showinfo filter output using shared _SHOWINFO_RE
     pts_by_idx: dict[int, float] = {}
-    for n_str, _pts_str, pts_time_str in pts_matches:
+    for match in _SHOWINFO_RE.finditer(result.stderr):
         try:
-            pts_by_idx[int(n_str)] = float(pts_time_str)
+            pts_by_idx[int(match.group(1))] = float(match.group(3))
         except ValueError:
             pass
 
     index_entries: list[dict[str, Any]] = []
-    step_sec = 1.0 / max(0.1, fps)
+    step_sec = 1.0 / max(1e-6, float(fps))
 
     for idx, fpath in enumerate(extracted_files):
         # Prefer exact PTS from showinfo filter; fallback to calculated step
         if idx in pts_by_idx:
             rel_pts = pts_by_idx[idx]
+            pts_source = "showinfo"
         else:
             rel_pts = idx * step_sec
+            pts_source = "estimated"
 
         t_ms = int(round((start_sec + rel_pts) * 1000.0))
         rel_path = f"frames/{fpath.name}"
@@ -161,6 +167,7 @@ def sample_frames(
                 "timestamp_ms": t_ms,
                 "pts_time": round(start_sec + rel_pts, 4),
                 "image_path": rel_path,
+                "pts_source": pts_source,
             }
         )
 
@@ -258,11 +265,12 @@ def _produce_packets(
     save_frames: bool,
 ) -> None:
     """Split ffmpeg's MJPEG stdout into frames and push packets onto the queue."""
-    step_sec = 1.0 / max(0.1, fps)
+    step_sec = 1.0 / max(1e-6, float(fps))
     idx = 0
     buffer = b""
     stdout = proc.stdout
-    frames_dir.mkdir(parents=True, exist_ok=True)
+    if save_frames:
+        frames_dir.mkdir(parents=True, exist_ok=True)
 
     def read_chunk() -> bytes:
         if stdout is None:
@@ -295,6 +303,8 @@ def _produce_packets(
                 jpeg = raw[soi:]
                 image = cv2.imdecode(np.frombuffer(jpeg, dtype=np.uint8), cv2.IMREAD_COLOR)
                 if image is None:
+                    # Advance idx so subsequent frames stay aligned with showinfo's frame counter.
+                    idx += 1
                     continue  # skip undecodable chunk, keep the stream alive
 
                 pts = _wait_for_pts(pts_by_idx, cond, eof, idx)
@@ -413,8 +423,11 @@ def iter_sampled_frames(
 
     out_root = Path(output_dir).resolve()
     frames_dir = out_root / "frames"
-    frames_dir.mkdir(parents=True, exist_ok=True)
-    _clear_extracted_frames(frames_dir)
+    if save_frames:
+        frames_dir.mkdir(parents=True, exist_ok=True)
+        _clear_extracted_frames(frames_dir)
+    elif frames_dir.is_dir():
+        _clear_extracted_frames(frames_dir)
 
     cmd = _build_pipe_command(ffmpeg_bin, video, fps, max_frames, start_sec, jpeg_quality)
     try:

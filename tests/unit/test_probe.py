@@ -70,3 +70,32 @@ def test_probe_no_video_stream(tmp_path):
     with patch("subprocess.run", return_value=mock_res), patch("shutil.which", return_value="/usr/bin/ffprobe"):
         with pytest.raises(RuntimeError, match="No video stream found"):
             probe_video(dummy_video)
+
+
+def test_probe_vfr_prefers_avg_frame_rate_and_guards_null_dimensions(tmp_path):
+    dummy_video = tmp_path / "vfr.mp4"
+    dummy_video.write_bytes(b"dummy")
+
+    data = {
+        "streams": [
+            {
+                "codec_type": "video",
+                "width": None,
+                "height": None,
+                "r_frame_rate": "90000/1",
+                "avg_frame_rate": "24000/1001",
+                "duration": "30.0",
+            }
+        ],
+        "format": {"duration": "30.0"},
+    }
+    mock_res = MagicMock(returncode=0, stdout=json.dumps(data))
+    with patch("subprocess.run", return_value=mock_res) as mock_run, patch(
+        "shutil.which", return_value="/usr/bin/ffprobe"
+    ):
+        meta = probe_video(dummy_video)
+
+    assert meta["fps"] == 23.976
+    assert meta["width"] == 0
+    assert meta["height"] == 0
+    assert mock_run.call_args.kwargs.get("timeout") == 30

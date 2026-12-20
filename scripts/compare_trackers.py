@@ -31,7 +31,7 @@ def run_tracker_batch(
     count: int = 30,
     device: str = "auto",
     rec_batch_size: int = 8,
-    dedup: bool = True,
+    dedup: bool = False,
     workspace_root: Path = Path.cwd(),
 ) -> tuple[str, dict, list]:
     dataset_dir = registry.dataset_dir(workspace_root, dataset_name)

@@ -215,6 +215,21 @@ SUPPLEMENTARY_KEYWORDS = [
     "sub. español",
 ]
 
+# Keywords that can legitimately appear inside song lyrics mid-song (e.g. "get out now").
+# When a track belongs to a confirmed lyric layer outside intro/outro, skip these.
+_LYRIC_AMBIGUOUS_SUPPLEMENTARY = frozenset({
+    "download",
+    "out now",
+    "watch now",
+    "stream now",
+    "presents",
+})
+
+_SUPPLEMENTARY_KW_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
+    (kw, re.compile(rf"(?<!\w){re.escape(kw)}(?!\w)", re.IGNORECASE))
+    for kw in SUPPLEMENTARY_KEYWORDS
+]
+
 
 def classify_track(
     track: TextTrack,
@@ -357,8 +372,8 @@ def classify_track(
         track.classification = res
         return res
 
-    # Rule 0: Isolated single fragment or credit word
-    if word_count == 1 and dom_lower in ("sound", "only", "presents"):
+    # Rule 0: Isolated single fragment or credit word (only outside confirmed lyric layers)
+    if not in_lyric_layer and word_count == 1 and dom_lower in ("sound", "only", "presents"):
         res = ClassificationResult(
             label="non_lyric",
             confidence=0.85,
@@ -369,9 +384,11 @@ def classify_track(
         track.classification = res
         return res
 
-    # Rule 1: Supplementary / Social Keywords
-    for kw in SUPPLEMENTARY_KEYWORDS:
-        if kw in dom_lower:
+    # Rule 1: Supplementary / Social Keywords (word-bounded; skip lyric-ambiguous phrases mid-song)
+    for kw, kw_pat in _SUPPLEMENTARY_KW_PATTERNS:
+        if in_lyric_layer and not in_boundary_window and kw in _LYRIC_AMBIGUOUS_SUPPLEMENTARY:
+            continue
+        if kw_pat.search(dom_lower):
             res = ClassificationResult(
                 label="non_lyric",
                 confidence=0.96,
@@ -500,17 +517,15 @@ def classify_track(
         return res
 
     # Vocal Activity Prior: in silent intro/outro sections without lyric layer, reject static overlay
-    if vocal_profile is not None and not in_lyric_layer:
-        from lyra_ocr.audio.vad import vocal_active_ratio
-        vocal_ratio = vocal_active_ratio(vocal_profile, track.start_ms, track.end_ms)
-        if vocal_ratio < cfg.vad_silent_max_vocal_ratio and (
+    if track_vocal_ratio is not None and not in_lyric_layer:
+        if track_vocal_ratio < cfg.vad_silent_max_vocal_ratio and (
             start_time_ratio < cfg.vad_intro_start_ratio_max
             or start_time_ratio > cfg.vad_outro_start_ratio_min
         ):
             res = ClassificationResult(
                 label="non_lyric",
                 confidence=0.88,
-                reason=f"Silent section overlay (vocal active ratio {vocal_ratio:.2f})",
+                reason=f"Silent section overlay (vocal active ratio {track_vocal_ratio:.2f})",
                 decision="reject",
                 qa_flags=["vad_silent_overlay"],
             )
@@ -646,11 +661,8 @@ def classify_track(
         track.classification = res
         return res
 
-    # Check natural language characters
-    has_text = any(
-        ch.isalpha() or "\u4e00" <= ch <= "\u9fff" or "\u3040" <= ch <= "\u30ff" or "\uac00" <= ch <= "\ud7af"
-        for ch in dominant_text
-    )
+    # Check natural language characters (Python str.isalpha covers Latin, CJK, Kana, Hangul, etc.)
+    has_text = any(ch.isalpha() for ch in dominant_text)
 
     # Rule L1: Confirmed Lyric Layer Member
     if (
@@ -670,28 +682,25 @@ def classify_track(
         track.classification = res
         return res
 
-    # Static text strictly in intro (< 10% of duration or <= 12 seconds)
+    # Static text strictly in intro (< 5% of duration and <= 15 seconds)
     if (
         not in_lyric_layer
         and start_time_ratio <= cfg.intro_card_start_ratio_max
         and track.end_ms <= cfg.intro_card_end_ms_max
         and n_text_changes <= cfg.intro_card_max_text_changes
-        and duration_ms <= cfg.intro_card_max_dur_ms
+        and cfg.intro_card_strict_min_dur_ms <= duration_ms <= cfg.intro_card_strict_max_dur_ms
+        and not is_corner
+        and looks_like_card
     ):
-        if (
-            cfg.intro_card_strict_min_dur_ms <= duration_ms <= cfg.intro_card_strict_max_dur_ms
-            and not is_corner
-            and looks_like_card
-        ):
-            res = ClassificationResult(
-                label="non_lyric",
-                confidence=0.88,
-                reason="Static title card bounded strictly within video intro",
-                decision="reject",
-                qa_flags=["intro_bounded_card"],
-            )
-            track.classification = res
-            return res
+        res = ClassificationResult(
+            label="non_lyric",
+            confidence=0.88,
+            reason="Static title card bounded strictly within video intro",
+            decision="reject",
+            qa_flags=["intro_bounded_card"],
+        )
+        track.classification = res
+        return res
 
     # Rule 5: Lyric Stream (Recurring Distinct Text Changes in Stable Region)
     if (
@@ -768,20 +777,10 @@ def classify_track(
         return res
 
     # Rule 6: Transient Single Lyric Line in Active Reading Zone
-    if n_text_changes <= 1:
-        # Check natural language characters (Latin / CJK / Vietnamese)
-        has_text = any(
-            ch.isalpha() or "\u4e00" <= ch <= "\u9fff" or "\u3040" <= ch <= "\u30ff"
-            for ch in dominant_text
-        )
-        # Spatial prior: horizontally centered, within active reading zone (center or lower-third),
-        # not tucked into extreme corners
-        in_reading_zone = (
-            not is_corner
-            and cfg.reading_zone_cx_min <= mean_cx <= cfg.reading_zone_cx_max
-            and cfg.reading_zone_cy_min <= mean_cy <= cfg.reading_zone_cy_max
-            and aspect_ratio >= cfg.reading_zone_min_aspect_ratio
-        )
+    # Single-frame observations (len(occurrences) == 1 and zero raw span) must fall
+    # through to Rule 6b so sample_interval_ms inflation never accepts 1-frame noise.
+    is_single_frame_obs = len(track.occurrences) == 1 and track.end_ms <= track.start_ms
+    if n_text_changes <= 1 and not is_single_frame_obs:
         if (
             cfg.lyric_min_dur_ms <= duration_ms <= cfg.lyric_max_dur_ms
             and in_reading_zone

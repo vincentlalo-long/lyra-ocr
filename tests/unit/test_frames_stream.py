@@ -200,3 +200,21 @@ def test_pipe_and_disk_pts_parity(tmp_path):
 
     index = json.loads((tmp_path / "disk" / "frame_index.json").read_text(encoding="utf-8"))
     assert len(index) == len(disk)
+
+
+def test_stream_corrupt_jpeg_preserves_pts_alignment_and_save_frames_false_no_dir(tmp_path, monkeypatch):
+    # Frame 0 is valid, frame 1 is corrupt JPEG (FFD8..FFD9), frame 2 is valid.
+    # Frame 2 MUST keep showinfo PTS idx=2 (2.0s), not shift onto idx=1 (1.0s).
+    corrupt_jpeg = b"\xff\xd8corrupt_payload\xff\xd9"
+    proc = FakeProcess(
+        [],
+        stdout=_jpeg(10) + corrupt_jpeg + _jpeg(30),
+        stderr=_showinfo([0.0, 1.0, 2.0]),
+    )
+    video = _install(monkeypatch, proc)
+    out_dir = tmp_path / "no_save_art"
+    packets = list(frames.iter_sampled_frames(video, out_dir, fps=1.0, save_frames=False))
+
+    assert [p.frame_id for p in packets] == [0, 2]
+    assert [p.timestamp_ms for p in packets] == [0, 2000]
+    assert not (out_dir / "frames").exists()

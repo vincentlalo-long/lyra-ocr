@@ -104,3 +104,61 @@ def test_pipeline_resolves_runtime_from_run_options(tmp_path, engines, video, mo
     assert manifest["runtime"]["device"] == "cuda"
     assert manifest["runtime"]["rec_batch_size"] == 8
     assert manifest["runtime"]["frame_source"] == "disk"
+
+
+def test_pipeline_closes_stream_when_engine_init_fails(tmp_path, monkeypatch):
+    from unittest.mock import MagicMock
+
+    closed = False
+
+    def fake_pipe_iter(*args, **kwargs):
+        nonlocal closed
+        try:
+            yield {
+                "frame_id": 0,
+                "timestamp_ms": 0,
+                "pts_time": 0.0,
+                "image_path": "frames/frame_000001.jpg",
+                "image_bgr": None,
+                "jpeg_bytes": b"",
+                "pts_source": "showinfo",
+            }
+            yield {
+                "frame_id": 1,
+                "timestamp_ms": 1000,
+                "pts_time": 1.0,
+                "image_path": "frames/frame_000002.jpg",
+                "image_bgr": None,
+                "jpeg_bytes": b"",
+                "pts_source": "showinfo",
+            }
+        finally:
+            closed = True
+
+    dummy_video = tmp_path / "clip.mp4"
+    dummy_video.write_bytes(b"mp4")
+    monkeypatch.setattr(
+        "lyra_ocr.pipeline.probe_video",
+        lambda p: {
+            "duration": 5.0,
+            "fps": 30.0,
+            "width": 1280,
+            "height": 720,
+            "rotation": 0,
+            "has_audio": True,
+        },
+    )
+    monkeypatch.setattr("lyra_ocr.pipeline._iter_pipe_frames", fake_pipe_iter)
+
+    broken_engines = MagicMock()
+    broken_engines.get_or_init.side_effect = RuntimeError("init boom")
+
+    with pytest.raises(RuntimeError, match="init boom"):
+        run_phase1_pipeline(
+            dummy_video,
+            tmp_path / "art",
+            fps=1.0,
+            engines=broken_engines,
+            force=True,
+        )
+    assert closed is True

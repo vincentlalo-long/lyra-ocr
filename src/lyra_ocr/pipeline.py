@@ -173,7 +173,12 @@ def _iter_disk_frames(
         image_bgr = cv2.imread(str(out_dir / entry["image_path"]))
         if image_bgr is None:
             continue
-        yield {**entry, "image_bgr": image_bgr, "jpeg_bytes": None, "pts_source": "showinfo"}
+        yield {
+            **entry,
+            "image_bgr": image_bgr,
+            "jpeg_bytes": None,
+            "pts_source": entry.get("pts_source", "showinfo"),
+        }
 
 
 def _iter_pipe_frames(
@@ -300,38 +305,7 @@ def run_phase1_pipeline(
     # 2. Frame sampling (streaming by default, with automatic disk fallback)
     check_cancel()
     frame_source_used = frame_source
-    if frame_source == "pipe":
-        report("sampling", 5.0, f"streaming frames at {fps} fps")
-        stream_iter: Iterator[dict[str, Any]] = _iter_pipe_frames(
-            video_path,
-            out_dir,
-            fps,
-            max_frames,
-            start_sec,
-            jpeg_quality=jpeg_quality,
-            queue_size=queue_size,
-            cancel_event=cancel_event,
-        )
-        try:
-            first_frame = next(stream_iter, None)
-        except FrameStreamError as exc:
-            report("sampling", 6.0, f"pipe extraction failed; falling back to disk mode: {exc}")
-            frame_source_used = "disk"
-            stream_iter = _iter_disk_frames(video_path, out_dir, fps, max_frames, start_sec)
-            first_frame = None
-        frame_iter: Iterator[dict[str, Any]] = (
-            itertools.chain([first_frame], stream_iter) if first_frame is not None else stream_iter
-        )
-    else:
-        report("sampling", 5.0, f"sampling frames at {fps} fps")
-        stream_iter = _iter_disk_frames(video_path, out_dir, fps, max_frames, start_sec)
-        frame_iter = stream_iter
-
-    # 3. Detection + recognition
-    check_cancel()
-    detector, ocr_engine = engine_holder.get_or_init(runtime)
-    frames_dir = out_dir / "frames"
-
+    stream_iter: Optional[Iterator[dict[str, Any]]] = None
     processed_frames: list[dict[str, Any]] = []
     total_time_ms = 0.0
     best_frame_path: Optional[Path] = None
@@ -339,12 +313,47 @@ def run_phase1_pipeline(
     max_box_count = -1
     total_ocr_calls = 0
 
-    prev_signature = None
-    prev_lines: list[TextLine] = []
-    prev_frame_id: Optional[int] = None
-    prev_image_path: Optional[str] = None
-
     try:
+        if frame_source == "pipe":
+            report("sampling", 5.0, f"streaming frames at {fps} fps")
+            stream_iter = _iter_pipe_frames(
+                video_path,
+                out_dir,
+                fps,
+                max_frames,
+                start_sec,
+                jpeg_quality=jpeg_quality,
+                queue_size=queue_size,
+                cancel_event=cancel_event,
+            )
+            try:
+                first_frame = next(stream_iter, None)
+            except FrameStreamError as exc:
+                close_failed = getattr(stream_iter, "close", None)
+                if close_failed is not None:
+                    close_failed()
+                report("sampling", 6.0, f"pipe extraction failed; falling back to disk mode: {exc}")
+                frame_source_used = "disk"
+                stream_iter = _iter_disk_frames(video_path, out_dir, fps, max_frames, start_sec)
+                first_frame = None
+            frame_iter: Iterator[dict[str, Any]] = (
+                itertools.chain([first_frame], stream_iter) if first_frame is not None else stream_iter
+            )
+        else:
+            report("sampling", 5.0, f"sampling frames at {fps} fps")
+            stream_iter = _iter_disk_frames(video_path, out_dir, fps, max_frames, start_sec)
+            frame_iter = stream_iter
+
+        # 3. Detection + recognition
+        check_cancel()
+        detector, ocr_engine = engine_holder.get_or_init(runtime)
+        frames_dir = out_dir / "frames"
+
+        prev_signature = None
+        prev_lines: list[TextLine] = []
+        prev_frame_id: Optional[int] = None
+        prev_image_path: Optional[str] = None
+
         for i, frame in enumerate(frame_iter):
             check_cancel()
             fid = int(frame["frame_id"])
@@ -533,7 +542,7 @@ def run_phase1_pipeline(
     # 7. Classification
     check_cancel()
     report("classifying", 90.0, "rule-based classification")
-    sample_interval_ms = int(1000 / meta["fps"]) if meta.get("fps") and meta["fps"] > 0 else int(1000 / fps)
+    sample_interval_ms = int(1000 / max(0.1, float(fps)))
     classify_all_tracks(
         tracks=tracks,
         metadata={

@@ -34,7 +34,12 @@ def probe_video(video_path: str | Path) -> dict[str, Any]:
         str(path),
     ]
 
-    result = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    try:
+        result = subprocess.run(
+            cmd, capture_output=True, text=True, check=False, timeout=30
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(f"ffprobe timed out after 30s on {path}") from exc
     if result.returncode != 0:
         raise RuntimeError(f"ffprobe failed with error: {result.stderr.strip()}")
 
@@ -59,27 +64,25 @@ def probe_video(video_path: str | Path) -> dict[str, Any]:
     if not video_stream:
         raise RuntimeError(f"No video stream found in {path}")
 
-    # Calculate FPS
-    fps = 0.0
-    r_frame_rate = video_stream.get("r_frame_rate", "")
-    if "/" in r_frame_rate:
-        num, den = r_frame_rate.split("/", 1)
+    # Calculate FPS: prefer avg_frame_rate (real VFR average) over r_frame_rate
+    # (which can be a huge timebase like 90000/1 on VFR containers).
+    def _parse_rate(raw_rate: Any) -> float:
+        if not isinstance(raw_rate, str) or "/" not in raw_rate:
+            return 0.0
+        num, den = raw_rate.split("/", 1)
         try:
             den_val = float(den)
             if den_val > 0:
-                fps = round(float(num) / den_val, 3)
+                val = round(float(num) / den_val, 3)
+                if 0.0 < val <= 240.0:
+                    return val
         except ValueError:
             pass
+        return 0.0
+
+    fps = _parse_rate(video_stream.get("avg_frame_rate"))
     if fps <= 0:
-        avg_frame_rate = video_stream.get("avg_frame_rate", "")
-        if "/" in avg_frame_rate:
-            num, den = avg_frame_rate.split("/", 1)
-            try:
-                den_val = float(den)
-                if den_val > 0:
-                    fps = round(float(num) / den_val, 3)
-            except ValueError:
-                pass
+        fps = _parse_rate(video_stream.get("r_frame_rate"))
 
     # Duration: prefer format.duration, fallback to video stream duration
     duration = 0.0
@@ -90,8 +93,8 @@ def probe_video(video_path: str | Path) -> dict[str, Any]:
         except ValueError:
             pass
 
-    width = int(video_stream.get("width", 0))
-    height = int(video_stream.get("height", 0))
+    width = int(video_stream.get("width") or 0)
+    height = int(video_stream.get("height") or 0)
 
     # Rotation: check tags or side_data_list
     rotation = 0

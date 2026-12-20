@@ -21,6 +21,12 @@ class LayerDiscoveryThresholds:
     center_cx_min: float = 0.30
     center_cx_max: float = 0.70
     max_cx_stddev: float = 0.14
+    side_lyric_cx_min: float = 0.20
+    side_lyric_cx_max: float = 0.80
+    side_lyric_max_cx_stddev: float = 0.05
+    side_lyric_min_tracks: int = 12
+    side_lyric_min_distinct_texts: int = 10
+    side_lyric_max_credit_ratio: float = 0.35
     hud_code_max_len: int = 6
     hud_code_min_ratio: float = 0.60
     lyric_min_tracks: int = 4

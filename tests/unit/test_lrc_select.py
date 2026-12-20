@@ -774,3 +774,38 @@ def test_select_cues_reference_rescue_blocks_phase8_non_lyric_flags():
         )
         assert cues == [], f"flag {flag} should block reference rescue"
         assert len(skipped) == 1
+
+
+def test_human_accept_bypasses_quality_gate_and_survives_boundary_filter():
+    from lyra_ocr.lyric.build import filter_boundary_unvoiced_and_distractor_cues
+
+    track = {
+        "track_id": 99,
+        "start_ms": 1000,
+        "end_ms": 4000,
+        "label": "non_lyric",
+        "decision": "reject",
+        "confidence": 0.40,
+        "features": {"dominant_text": "xqzv", "lang": "en", "mean_centroid": [0.5, 0.8]},
+        "segments": [
+            {"segment_id": 0, "start_ms": 1000, "end_ms": 4000, "text": "xqzv", "confidence": 0.40}
+        ],
+    }
+    human_labels = {
+        "99": {"human_label": "lyric", "human_decision": "accept"},
+    }
+    cues, skipped = select_cues([track], human_labels=human_labels)
+    assert len(cues) == 1
+    assert cues[0].decision == "human_accept"
+
+    kept = filter_boundary_unvoiced_and_distractor_cues(
+        cues,
+        skipped,
+        duration_ms=180000,
+        title="xqzv",
+        artist="artist",
+        asr_transcript=None,
+        vocal_profile=None,
+    )
+    assert len(kept) == 1
+    assert kept[0].decision == "human_accept"

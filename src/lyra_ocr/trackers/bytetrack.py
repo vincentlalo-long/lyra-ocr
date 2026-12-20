@@ -47,6 +47,7 @@ class ByteTextTracker(BaseTracker):
             frame_width=frame_width,
             frame_height=frame_height,
             max_gap_ms=max_gap_ms,
+            **kwargs,
         )
         self.high_threshold = high_threshold
         self.low_threshold = low_threshold
@@ -75,6 +76,7 @@ class ByteTextTracker(BaseTracker):
             n_tracks = len(self.active_tracks)
             n_dets = len(high_dets)
             cost_matrix = np.ones((n_tracks, n_dets), dtype=np.float32)
+            pair_metrics: dict[tuple[int, int], tuple[float, float]] = {}
 
             for t_idx, tr in enumerate(self.active_tracks):
                 for d_idx, det in enumerate(high_dets):
@@ -82,6 +84,7 @@ class ByteTextTracker(BaseTracker):
                     c_dist = centroid_distance(
                         tr.bbox, det.bbox, self.frame_width, self.frame_height
                     )
+                    pair_metrics[(t_idx, d_idx)] = (iou, c_dist)
                     # Cost is 1 - IoU, discounted by close centroid proximity
                     cost_matrix[t_idx, d_idx] = 1.0 - (0.7 * iou + 0.3 * max(0.0, 1.0 - c_dist))
 
@@ -89,10 +92,7 @@ class ByteTextTracker(BaseTracker):
             for r, c in zip(row_ind, col_ind):
                 tr = self.active_tracks[r]
                 det = high_dets[c]
-                iou = bbox_iou(tr.bbox, det.bbox)
-                c_dist = centroid_distance(
-                    tr.bbox, det.bbox, self.frame_width, self.frame_height
-                )
+                iou, c_dist = pair_metrics[(r, c)]
 
                 # Gating condition
                 if iou >= self.match_threshold_high or (iou >= 0.10 and c_dist <= 0.08):
@@ -109,10 +109,13 @@ class ByteTextTracker(BaseTracker):
         ]
 
         # 3. Stage 2: Associate Remaining Active Tracks with Low-Confidence Detections
+        # Stage 2 only extends existing tracks across temporary blur/low-conf frames;
+        # it must NEVER retire a track or spawn a new track from a low-confidence box.
         if unmatched_tracks and low_dets:
             n_unmatched = len(unmatched_tracks)
             n_low = len(low_dets)
             cost_matrix_low = np.ones((n_unmatched, n_low), dtype=np.float32)
+            low_metrics: dict[tuple[int, int], tuple[float, float]] = {}
 
             for t_idx, tr in enumerate(unmatched_tracks):
                 for d_idx, det in enumerate(low_dets):
@@ -120,22 +123,22 @@ class ByteTextTracker(BaseTracker):
                     c_dist = centroid_distance(
                         tr.bbox, det.bbox, self.frame_width, self.frame_height
                     )
+                    low_metrics[(t_idx, d_idx)] = (iou, c_dist)
                     cost_matrix_low[t_idx, d_idx] = 1.0 - (0.5 * iou + 0.5 * max(0.0, 1.0 - c_dist))
 
             row_ind_low, col_ind_low = linear_sum_assignment(cost_matrix_low)
             for r, c in zip(row_ind_low, col_ind_low):
                 tr = unmatched_tracks[r]
                 det = low_dets[c]
-                iou = bbox_iou(tr.bbox, det.bbox)
-                c_dist = centroid_distance(
-                    tr.bbox, det.bbox, self.frame_width, self.frame_height
-                )
+                iou, c_dist = low_metrics[(r, c)]
 
-                # Relaxed gating for low-confidence recovery
-                if iou >= self.match_threshold_low or (iou >= 0.08 and c_dist <= 0.08):
-                    owning_track = self.associate(tr, det)
+                # Relaxed gating for low-confidence recovery without turnover spawning
+                if (
+                    (iou >= self.match_threshold_low or (iou >= 0.08 and c_dist <= 0.08))
+                    and not self.is_text_turnover(tr, det)
+                ):
+                    self.add_occurrence_to_track(tr, det)
                     matched_track_ids.add(tr.track_id)
-                    matched_track_ids.add(owning_track.track_id)
 
         # 4. Handle tracks still unmatched after Stage 2
         still_active: list[TextTrack] = []

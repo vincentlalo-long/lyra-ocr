@@ -27,6 +27,7 @@ class GreedyTracker(BaseTracker):
             frame_width=frame_width,
             frame_height=frame_height,
             max_gap_ms=max_gap_ms,
+            **kwargs,
         )
         self.iou_threshold = iou_threshold
         self.centroid_threshold = centroid_threshold

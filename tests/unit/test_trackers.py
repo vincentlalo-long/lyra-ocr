@@ -215,3 +215,26 @@ def test_twostage_absorbs_low_confidence_ghost_that_greedy_turns_into_a_track():
 
     greedy_tracks = run(GreedyTracker(frame_width=1280, frame_height=720))
     assert len(greedy_tracks) == 2, "baseline behaviour being documented: ghost spawns a track"
+
+
+def test_bytetrack_stage2_low_conf_garbage_never_spawns_or_retires_track():
+    # Frame 0: clean high-conf lyric
+    # Frame 1: blurry low-conf garbage at same box (similarity < 0.60)
+    # Frame 2: same clean lyric returns -> must stay 1 single track, NEVER split/spawn low-conf track!
+    bt = ByteTextTracker(frame_width=1280, frame_height=720)
+    bt.update({"frame_id": 0, "timestamp_ms": 1000, "boxes": [make_box(300, 600, 800, 650, "Castle in the sky", conf=0.95)]})
+    bt.update({"frame_id": 1, "timestamp_ms": 1500, "boxes": [make_box(300, 600, 800, 650, "xzq99 blur", conf=0.40)]})
+    bt.update({"frame_id": 2, "timestamp_ms": 2000, "boxes": [make_box(300, 600, 800, 650, "Castle in the sky", conf=0.94)]})
+    tracks = bt.finalize(video_duration_ms=10000)
+
+    assert len(tracks) == 1
+    assert tracks[0].start_ms == 1000
+    assert tracks[0].end_ms == 2000
+    assert tracks[0].features["dominant_text"] == "Castle in the sky"
+
+
+def test_trackers_forward_turnover_split_similarity_kwarg():
+    gt = GreedyTracker(turnover_split_similarity=0.85)
+    bt = ByteTextTracker(turnover_split_similarity=0.85)
+    assert gt.turnover_split_similarity == 0.85
+    assert bt.turnover_split_similarity == 0.85

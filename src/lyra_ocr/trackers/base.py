@@ -11,6 +11,7 @@ from lyra_ocr.track import (
     TextSegment,
     TextTrack,
     compute_track_features,
+    consolidate_track_segments,
     string_similarity,
 )
 
@@ -179,8 +180,6 @@ class BaseTracker(ABC):
 
     def finalize(self, video_duration_ms: int = 0) -> list[TextTrack]:
         """Close active tracks, sort chronologically, and compute statistical features."""
-        from lyra_ocr.lyric.select import consolidate_track_segments
-
         for tr in self.active_tracks:
             self.finished_tracks.append(tr)
         self.active_tracks = []

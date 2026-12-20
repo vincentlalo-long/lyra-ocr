@@ -41,6 +41,42 @@ def test_download_video_format_string_unrestricted_ext(tmp_path: Path):
     assert "bestvideo[height<=720]+bestaudio/best[height<=720]/best" in fmt
     assert captured_options.get("merge_output_format") == "mp4"
 
-    # 2. Result must record height and format_id
+    # 2. Result must record height and format_id and pass socket_timeout
     assert res["height"] == 720
     assert res["format_id"] == "247+140"
+    assert captured_options.get("socket_timeout") == 30
+
+
+def test_download_with_retry_does_not_retry_value_error_and_propagates_meta(tmp_path: Path):
+    from lyra_ocr.web.runners import _download_with_retry
+
+    calls = 0
+
+    def fail_value_error(url, out_dir, progress=None, max_height=None):
+        nonlocal calls
+        calls += 1
+        raise ValueError("YouTube URL is required")
+
+    with patch("lyra_ocr.video.downloader.download_video", side_effect=fail_value_error):
+        with pytest.raises(ValueError, match="URL is required"):
+            _download_with_retry("", tmp_path, lambda *a: None, max_height=720, attempts=3)
+    assert calls == 1
+
+    meta_out = {}
+    vid_file = tmp_path / "song [abc].mp4"
+    vid_file.write_bytes(b"mp4")
+
+    def ok_download(url, out_dir, progress=None, max_height=None):
+        return {"video_path": str(vid_file), "title": "Song Title", "duration": 210}
+
+    with patch("lyra_ocr.video.downloader.download_video", side_effect=ok_download):
+        p = _download_with_retry(
+            "https://youtu.be/abc",
+            tmp_path,
+            lambda *a: None,
+            max_height=720,
+            meta_out=meta_out,
+        )
+    assert p == vid_file
+    assert meta_out["title"] == "Song Title"
+    assert meta_out["duration"] == 210

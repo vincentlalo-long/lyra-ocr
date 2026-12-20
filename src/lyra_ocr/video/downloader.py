@@ -81,6 +81,7 @@ def download_video(
         "quiet": True,
         "no_warnings": True,
         "restrictfilenames": True,
+        "socket_timeout": 30,
         "progress_hooks": [progress_hook],
         "extractor_args": {
             "youtube": {

@@ -8,8 +8,11 @@ from __future__ import annotations
 
 import difflib
 import math
+import re
 from dataclasses import dataclass, field
 from typing import Any, Optional
+
+from lyra_ocr.config import DEFAULT_GROUPING_THRESHOLDS
 
 
 def bbox_iou(boxA: list[int] | list[float], boxB: list[int] | list[float]) -> float:
@@ -156,10 +159,13 @@ def compute_track_features(
     frame_height: int,
 ) -> dict[str, Any]:
     """Compute temporal, spatial, and textual statistical metrics for a track."""
-    v_dur = max(1, video_duration_ms)
     lifetime_ms = max(0, track.end_ms - track.start_ms)
-    lifetime_ratio = lifetime_ms / v_dur
-    start_time_ratio = track.start_ms / v_dur
+    if video_duration_ms > 0:
+        lifetime_ratio = lifetime_ms / video_duration_ms
+        start_time_ratio = track.start_ms / video_duration_ms
+    else:
+        lifetime_ratio = 0.0
+        start_time_ratio = 0.0
 
     # Spatial statistics
     centroids = []
@@ -251,24 +257,166 @@ def _track_dominant_text(track: TextTrack) -> str:
     return ""
 
 
+def _seg_occ_count(seg: dict[str, Any]) -> int:
+    n = seg.get("num_occurrences")
+    if n is not None:
+        return int(n)
+    s = int(seg.get("start_ms", 0))
+    e = int(seg.get("end_ms", s))
+    return 1 if e <= s else 2
+
+
+def _segments_text_overlap_score(text_a: str, text_b: str) -> float:
+    """Return positive overlap length when two segment texts share substring/affix fade text."""
+    a = re.sub(r"\s+", "", (text_a or "").lower())
+    b = re.sub(r"\s+", "", (text_b or "").lower())
+    if not a or not b:
+        return 0.0
+    min_len = min(len(a), len(b))
+    if a in b or b in a:
+        return float(min_len)
+    pref = 0
+    while pref < min_len and a[pref] == b[pref]:
+        pref += 1
+    suff = 0
+    while suff < min_len and a[-1 - suff] == b[-1 - suff]:
+        suff += 1
+    best_affix = max(pref, suff)
+    is_cjk = bool(re.search(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]", a + b))
+    sim = string_similarity(a, b)
+    sim_threshold = (
+        DEFAULT_GROUPING_THRESHOLDS.segment_cjk_min_similarity
+        if is_cjk
+        else DEFAULT_GROUPING_THRESHOLDS.segment_non_cjk_min_similarity
+    )
+    if sim >= sim_threshold:
+        return max(float(best_affix), sim * min_len)
+    min_ratio = 0.35 if is_cjk else 0.70
+    if best_affix >= 10 or best_affix >= min_ratio * min_len:
+        return float(best_affix)
+    return 0.0
+
+
+def _merge_single_occ_jitter_segments(
+    work: list[dict[str, Any]],
+    max_boundary_gap_ms: int,
+) -> list[dict[str, Any]]:
+    """Collapse adjacent 1-occurrence OCR jitter segments into a single highest-confidence segment."""
+    merged: list[dict[str, Any]] = [dict(work[0])]
+    for nxt in work[1:]:
+        cur = merged[-1]
+        cur_start = int(cur.get("start_ms", 0))
+        cur_end = int(cur.get("end_ms", cur_start))
+        nxt_start = int(nxt.get("start_ms", 0))
+        nxt_end = int(nxt.get("end_ms", nxt_start))
+        gap = max(0, nxt_start - cur_end, cur_start - nxt_end)
+        if (
+            gap <= max_boundary_gap_ms
+            and _segments_text_overlap_score(str(cur.get("text", "")), str(nxt.get("text", ""))) > 0.0
+        ):
+            cur_conf = float(cur.get("confidence") or 0.0)
+            nxt_conf = float(nxt.get("confidence") or 0.0)
+            cur_text = str(cur.get("text", ""))
+            nxt_text = str(nxt.get("text", ""))
+            if (nxt_conf, len(nxt_text.strip())) > (cur_conf, len(cur_text.strip())):
+                cur["text"] = nxt_text
+                if nxt.get("confidence") is not None:
+                    cur["confidence"] = nxt["confidence"]
+            cur["start_ms"] = min(cur_start, nxt_start)
+            cur["end_ms"] = max(cur_end, nxt_end)
+            cur["num_occurrences"] = _seg_occ_count(cur) + _seg_occ_count(nxt)
+        else:
+            merged.append(dict(nxt))
+    return merged
+
+
+def consolidate_track_segments(
+    segments: list[dict[str, Any]],
+    max_boundary_gap_ms: int = 1500,
+) -> list[dict[str, Any]]:
+    """Absorb 1-occurrence boundary fade/crossfade segments into adjacent dominant segments."""
+    if len(segments) <= 1:
+        return [dict(s) for s in segments]
+
+    work = sorted(
+        (dict(s) for s in segments),
+        key=lambda s: (int(s.get("start_ms", 0)), int(s.get("end_ms", 0))),
+    )
+
+    if all(_seg_occ_count(s) <= 1 for s in work):
+        return _merge_single_occ_jitter_segments(work, max_boundary_gap_ms)
+
+    changed = True
+    while changed and len(work) > 1:
+        changed = False
+        for i, seg in enumerate(work):
+            s_start = int(seg.get("start_ms", 0))
+            s_end = int(seg.get("end_ms", s_start))
+            s_occ = _seg_occ_count(seg)
+            if not (s_occ <= 1 or s_end <= s_start):
+                continue
+
+            seg_text = str(seg.get("text", ""))
+            seg_compact_len = max(1, len(re.sub(r"\s+", "", seg_text)))
+
+            best_candidate: tuple[float, int, int] | None = None
+            for nb_idx in (i - 1, i + 1):
+                if nb_idx < 0 or nb_idx >= len(work):
+                    continue
+                nb = work[nb_idx]
+                nb_start = int(nb.get("start_ms", 0))
+                nb_end = int(nb.get("end_ms", nb_start))
+                nb_occ = _seg_occ_count(nb)
+                if nb_occ < 2 or nb_end <= nb_start:
+                    continue
+                gap = max(0, s_start - nb_end, nb_start - s_end)
+                if gap > max_boundary_gap_ms:
+                    continue
+                overlap = _segments_text_overlap_score(seg_text, str(nb.get("text", "")))
+                if overlap <= 0.0:
+                    continue
+                cand = (overlap / seg_compact_len, -gap, nb_idx)
+                if best_candidate is None or cand > best_candidate:
+                    best_candidate = cand
+
+            if best_candidate is not None:
+                target = work[best_candidate[2]]
+                target_start = int(target.get("start_ms", 0))
+                target_end = int(target.get("end_ms", target_start))
+                target["start_ms"] = min(target_start, s_start)
+                target["end_ms"] = max(target_end, s_end)
+                target["num_occurrences"] = _seg_occ_count(target) + s_occ
+                work.pop(i)
+                changed = True
+                break
+
+    return work
+
+
 def _merge_occurrences(dst: TextTrack, src: TextTrack) -> None:
     combined = sorted(
         dst.occurrences + src.occurrences,
         key=lambda o: (o.timestamp_ms, o.frame_id),
     )
-    seen: set[tuple[int, tuple[int, ...]]] = set()
-    occurrences: list[DetectionOccurrence] = []
+    # Deduplicate by frame_id, keeping the highest-confidence observation per frame.
+    by_frame: dict[int, DetectionOccurrence] = {}
     for occ in combined:
-        key = (occ.frame_id, tuple(occ.bbox))
-        if key in seen:
-            continue
-        seen.add(key)
-        occurrences.append(occ)
+        prev = by_frame.get(occ.frame_id)
+        if prev is None or (occ.confidence, len(occ.text_norm.strip())) > (
+            prev.confidence,
+            len(prev.text_norm.strip()),
+        ):
+            by_frame[occ.frame_id] = occ
+    occurrences = sorted(by_frame.values(), key=lambda o: (o.timestamp_ms, o.frame_id))
 
     dst.occurrences = occurrences
     dst.start_ms = min(o.timestamp_ms for o in occurrences)
     dst.end_ms = max(o.timestamp_ms for o in occurrences)
-    dst.bbox = occurrences[-1].bbox
+    # Recompute EMA bbox across merged occurrences instead of snapping to the last frame
+    ema_bbox = list(occurrences[0].bbox)
+    for occ in occurrences[1:]:
+        ema_bbox = [int(round(0.7 * ema_bbox[k] + 0.3 * occ.bbox[k])) for k in range(4)]
+    dst.bbox = ema_bbox
     dst.segments = []
     dst.n_text_changes = 0
 
@@ -305,6 +453,22 @@ def _merge_occurrences(dst: TextTrack, src: TextTrack) -> None:
                     num_occurrences=1,
                 )
             )
+
+    if len(dst.segments) >= 2:
+        consolidated = consolidate_track_segments([s.to_dict() for s in dst.segments])
+        if len(consolidated) != len(dst.segments):
+            dst.segments = [
+                TextSegment(
+                    segment_id=idx,
+                    start_ms=int(s["start_ms"]),
+                    end_ms=int(s["end_ms"]),
+                    text=str(s["text"]),
+                    confidence=float(s["confidence"]),
+                    num_occurrences=int(s["num_occurrences"]),
+                )
+                for idx, s in enumerate(consolidated)
+            ]
+            dst.n_text_changes = max(0, len(dst.segments) - 1)
 
 
 def merge_fragmented_tracks(

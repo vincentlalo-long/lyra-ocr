@@ -871,5 +871,76 @@ def test_classify_does_not_reject_boundary_lyric_on_artist_stopwords():
     assert res2.decision == "accept"
 
 
+def test_single_frame_noise_with_1000ms_interval_and_zero_duration_guard():
+    from lyra_ocr.classify import classify_track
+
+    # Single-frame isolated word with 1000ms sample_interval_ms must hit Rule 6b (reject), not Rule 6
+    noise = create_mock_track(
+        track_id=112,
+        start_ms=12000,
+        end_ms=12000,
+        texts=["noise"],
+        bbox=[400, 400, 460, 440],
+        video_duration_ms=180000,
+    )
+    res_noise = classify_track(noise, video_duration_ms=180000, sample_interval_ms=1000)
+    assert res_noise.label == "non_lyric"
+    assert res_noise.decision == "reject"
+    assert "single_frame_isolated" in res_noise.qa_flags
+
+    # video_duration_ms=0 must NOT divide by 1 and produce lifetime_ratio=3000.0
+    from lyra_ocr.track import compute_track_features
+
+    t_zero = create_mock_track(
+        track_id=113,
+        start_ms=1000,
+        end_ms=4000,
+        texts=["Hello world tonight"],
+        bbox=[320, 580, 960, 630],
+        video_duration_ms=180000,
+    )
+    t_zero.features = {}
+    compute_track_features(t_zero, video_duration_ms=0, frame_width=1280, frame_height=720)
+    assert t_zero.features["lifetime_ratio"] == 0.0
+    res_zero = classify_track(t_zero, video_duration_ms=0, sample_interval_ms=1000)
+    assert res_zero.label == "lyric"
+    assert res_zero.decision == "accept"
+
+
+def test_rule0_and_rule1_preserve_mid_song_lyrics_inside_confirmed_lyric_layer():
+    from lyra_ocr.classify import classify_track
+
+    v_dur = 180000
+    for txt in ("Only", "Sound", "We gotta get out now", "Download my memories"):
+        tr = create_mock_track(
+            track_id=120,
+            start_ms=60000,
+            end_ms=63000,
+            texts=[txt],
+            bbox=[320, 580, 960, 630],
+            video_duration_ms=v_dur,
+        )
+        tr.features["layer_id"] = 1
+        tr.features["layer_kind"] = "lyric"
+        res = classify_track(tr, video_duration_ms=v_dur, sample_interval_ms=1000)
+        assert res.label == "lyric", f"'{txt}' inside lyric layer should not be rejected"
+        assert res.decision == "accept"
+
+    # Unambiguous social keyword ("subscribe") is still rejected even inside a lyric layer
+    sub_tr = create_mock_track(
+        track_id=121,
+        start_ms=60000,
+        end_ms=63000,
+        texts=["Please subscribe to our channel"],
+        bbox=[320, 580, 960, 630],
+        video_duration_ms=v_dur,
+    )
+    sub_tr.features["layer_id"] = 1
+    sub_tr.features["layer_kind"] = "lyric"
+    res_sub = classify_track(sub_tr, video_duration_ms=v_dur, sample_interval_ms=1000)
+    assert res_sub.label == "non_lyric"
+    assert res_sub.decision == "reject"
+
+
 
 

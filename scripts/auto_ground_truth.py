@@ -282,7 +282,7 @@ def process_video(
     tracker: str = "greedy",
     device: str = "auto",
     rec_batch_size: int = 8,
-    dedup: bool = True,
+    dedup: bool = False,
     fps: float = 2.0,
     engines: Optional[PipelineEngines] = None,
     write_gt: bool = True,
@@ -418,7 +418,7 @@ def main() -> None:
     parser.add_argument("--device", default="auto", help="Device (auto, cpu, cuda)")
     parser.add_argument("--rec-batch", type=int, default=8, help="Recognition batch size")
     parser.add_argument("--fps", type=float, default=2.0, help="Frame sampling FPS (default: 2.0)")
-    parser.add_argument("--no-dedup", action="store_true", help="Disable frame dedup")
+    parser.add_argument("--dedup", action="store_true", help="Enable frame dedup (default: off)")
     args = parser.parse_args()
 
     workspace_root = Path.cwd()
@@ -458,7 +458,7 @@ def main() -> None:
         options={
             "device": args.device,
             "rec_batch_size": args.rec_batch,
-            "dedup": not args.no_dedup,
+            "dedup": bool(args.dedup),
         },
     )
     run_id = run_info["run_id"]
@@ -480,7 +480,7 @@ def main() -> None:
             tracker=args.tracker,
             device=args.device,
             rec_batch_size=args.rec_batch,
-            dedup=not args.no_dedup,
+            dedup=bool(args.dedup),
             fps=args.fps,
             engines=engines,
         )

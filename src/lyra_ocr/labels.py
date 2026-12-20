@@ -168,13 +168,11 @@ def export_label_batch_csv(
     tracks = [t for t in raw_tracks if isinstance(t, dict)] if isinstance(raw_tracks, list) else []
 
     video_id = "unknown_video"
-    config_hash = ""
     if manifest_path.exists():
         with open(manifest_path, "r", encoding="utf-8") as f:
             manifest_data = json.load(f)
         if isinstance(manifest_data, dict):
             video_id = manifest_data.get("video_id") or manifest_data.get("video_path", "unknown_video")
-            config_hash = manifest_data.get("config_hash", "")
 
     existing_labels = load_labels_jsonl(labels_jsonl_path) if labels_jsonl_path.exists() else {}
 
@@ -374,7 +372,8 @@ def get_label_status(artifacts_dir: str | Path) -> dict[str, Any]:
         valid_lbls = [l for l in lbls if l.get("human_label")]
         if valid_lbls:
             labeled_count += 1
-            hl = normalize_label(valid_lbls[0]["human_label"])
+            norm_lbls = [normalize_label(l["human_label"]) for l in valid_lbls]
+            hl = "lyric" if "lyric" in norm_lbls else norm_lbls[0]
             distribution[hl] = distribution.get(hl, 0) + 1
             if any(l.get("tracking_error") for l in valid_lbls):
                 tracking_error_count += 1
