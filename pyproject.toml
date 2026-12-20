@@ -84,3 +84,6 @@ ignore = ["E501"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+lyra_ocr = ["data/*.json.gz", "web/static/*", "web/static/*/*"]

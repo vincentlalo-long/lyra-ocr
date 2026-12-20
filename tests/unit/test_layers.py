@@ -266,3 +266,59 @@ def test_discover_layers_rescues_companion_multiline_band():
             assert t.features.get("layer_kind") == "lyric"
 
 
+def test_discover_layers_accepts_tightly_aligned_side_lyric_column():
+    # Right-aligned MV lyrics (e.g. cx≈0.743, std_cx≈0.001, 15 distinct lines) must be lyric, not overlay
+    lines = [
+        "Tsudzuku jikan no kakera",
+        "O atsumete iru tada",
+        "Sugiru noto no yohaku ni kaku",
+        "Kotae wa itsu darou",
+        "Honnori chiisana kanjou e",
+        "Ai o hitotsu mata ne mata ne",
+        "Yoru ni saku ondo to tomoru made",
+        "Kokyuu hitotsu ikiru ikiru",
+        "Yasashii hibi no yoko de",
+        "Chitchana kotoba chikuchiku shita",
+        "Kiri ga nai kedo sa",
+        "Sore o wasureta furi tsukareta",
+        "Yoru yo dakishimete",
+        "Kyou datte warau warau",
+        "Ienai koto wa ienaide ii",
+    ]
+    tracks = [
+        _make_track(
+            track_id=500 + i,
+            start_ms=i * 3500,
+            end_ms=i * 3500 + 3000,
+            text=txt,
+            cx=0.743,
+            cy=0.625,
+        )
+        for i, txt in enumerate(lines)
+    ]
+    layers = discover_layers(tracks)
+    assert len(layers) == 1
+    assert layers[0].kind == "lyric"
+    assert layers[0].lang == "ja-Latn"
+
+
+def test_discover_layers_marks_repetitive_ocr_jitter_watermark_as_overlay():
+    # Static watermark flickering across 16 tracks with 4 OCR jitter variants (ratio=0.25 < 0.30)
+    # must be classified as "overlay", NOT fall through to "sparse".
+    variants = ["PERSONA3", "PERSOWAR", "PERSONIER", "PS"]
+    tracks = [
+        _make_track(
+            track_id=600 + i,
+            start_ms=i * 4000,
+            end_ms=i * 4000 + 2000,
+            text=variants[i % len(variants)],
+            cx=0.67,
+            cy=0.18,
+        )
+        for i in range(16)
+    ]
+    layers = discover_layers(tracks)
+    assert len(layers) == 1
+    assert layers[0].kind == "overlay"
+
+

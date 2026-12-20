@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from typing import Any, Sequence
 
 from lyra_ocr.config import DEFAULT_LAYER_DISCOVERY_THRESHOLDS, LayerDiscoveryThresholds
-from lyra_ocr.lang import detect_line_lang, vote_layer_lang
+from lyra_ocr.lang import detect_line_lang, predict_layer_lang, vote_layer_lang
 from lyra_ocr.track import DetectionOccurrence, TextSegment, TextTrack, string_similarity
 
 
@@ -89,6 +89,8 @@ def discover_layers(
                 dom_text = ""
 
         line_lang = detect_line_lang(dom_text)
+        if tr.features is None:
+            tr.features = {}
         tr.features["line_lang"] = line_lang
         track_info.append({"track": tr, "cx": cx, "cy": cy, "text": dom_text, "line_lang": line_lang})
 
@@ -136,12 +138,24 @@ def discover_layers(
         n_distinct = _count_distinct_texts(texts, sim_threshold=cfg.text_similarity_threshold)
         total_tracks = len(cl)
 
-        # Off-center check: lyrics are horizontally centered (center_cx_min <= avg_cx <= center_cx_max)
-        # Left-aligned anime staff credits have avg_cx < center_cx_min; right credits have avg_cx > center_cx_max.
-        # Scattered HUD overlays have wide spread (std_cx > max_cx_stddev).
+        # Off-center check: centered lyrics sit in [center_cx_min, center_cx_max].
+        # Left/right anime staff credits are sparse/colon-formatted; however, a laser-aligned
+        # side lyric column (e.g. MV lyrics right-aligned at cx≈0.74, std_cx≈0.001, >=12 lines)
+        # is a genuine dynamic lyric stream and must not be hard-rejected.
+        n_credit_like = sum(
+            1
+            for t in texts
+            if ":" in t or bool(re.search(r"\b(?:by|staff|director|produced|music)\b", t, re.IGNORECASE))
+        )
+        is_aligned_side_lyric = (
+            cfg.side_lyric_cx_min <= avg_cx <= cfg.side_lyric_cx_max
+            and std_cx <= cfg.side_lyric_max_cx_stddev
+            and total_tracks >= cfg.side_lyric_min_tracks
+            and n_distinct >= cfg.side_lyric_min_distinct_texts
+            and (n_credit_like / max(1, len(texts))) < cfg.side_lyric_max_credit_ratio
+        )
         is_off_center = (
-            avg_cx < cfg.center_cx_min
-            or avg_cx > cfg.center_cx_max
+            (not is_aligned_side_lyric and (avg_cx < cfg.center_cx_min or avg_cx > cfg.center_cx_max))
             or std_cx > cfg.max_cx_stddev
         )
 
@@ -166,6 +180,10 @@ def discover_layers(
             kind = "lyric"
         elif total_tracks >= cfg.overlay_min_tracks and (
             n_distinct <= cfg.overlay_max_distinct_texts
+            or (
+                total_tracks >= cfg.lyric_min_tracks
+                and (n_distinct / max(1, total_tracks)) < cfg.lyric_min_distinct_ratio
+            )
             or is_off_center
             or is_code_dominated
             or med_dur < cfg.lyric_min_median_dur_ms
@@ -174,7 +192,13 @@ def discover_layers(
         else:
             kind = "sparse"
 
-        layer_lang = vote_layer_lang([item["line_lang"] for item in cl])
+        layer_pred = predict_layer_lang(texts) if texts else None
+        layer_lang = (
+            layer_pred.lang
+            if layer_pred is not None
+            else vote_layer_lang([item["line_lang"] for item in cl])
+        )
+        layer_allow_symspell = layer_pred.allow_symspell if layer_pred is not None else False
 
         layer = TextLayer(
             layer_id=layer_id,
@@ -201,6 +225,7 @@ def discover_layers(
             t.features["layer_id"] = layer_id
             t.features["layer_kind"] = kind
             t.features["lang"] = layer_lang
+            t.features["allow_symspell"] = layer_allow_symspell
 
     # 4. Rescue sparse companion multi-line wrap bands adjacent to confirmed lyric layers
     lyric_metas = [m for m in cluster_meta if m["layer"].kind == "lyric"]
@@ -213,7 +238,11 @@ def discover_layers(
 
         for l_meta in lyric_metas:
             l_layer = l_meta["layer"]
-            if s_layer.lang != l_layer.lang and "und" not in (s_layer.lang, l_layer.lang):
+            if (
+                s_layer.lang != l_layer.lang
+                and s_layer.lang not in ("und", "und-Latn")
+                and l_layer.lang not in ("und", "und-Latn")
+            ):
                 continue
             y_dist = abs(s_meta["avg_cy"] - l_meta["avg_cy"])
             if not (cfg.companion_y_dist_min <= y_dist <= cfg.companion_y_dist_max):
@@ -233,11 +262,18 @@ def discover_layers(
 
             if has_overlap:
                 s_layer.kind = "lyric"
-                if s_layer.lang == "und" and l_layer.lang != "und":
+                if s_layer.lang in ("und", "und-Latn") and l_layer.lang not in ("und", "und-Latn"):
                     s_layer.lang = l_layer.lang
+                inherited_symspell = (
+                    l_meta["tracks"][0].features.get("allow_symspell", False)
+                    if l_meta["tracks"]
+                    else False
+                )
                 for t in s_meta["tracks"]:
                     t.features["layer_kind"] = "lyric"
                     t.features["lang"] = s_layer.lang
+                    if s_layer.lang == l_layer.lang:
+                        t.features["allow_symspell"] = inherited_symspell
                 break
 
     return layers
@@ -336,14 +372,27 @@ def refresh_dict_tracks_layers(
     eff_h = max(1, int(frame_h or 720))
     eff_dur = max(0, int(duration_ms or 0))
     all_have_layer_id = all(d["features"].get("layer_id") is not None for d, _ in valid_pairs)
-
-    discover_layers(
-        [proxy for _, proxy in valid_pairs],
-        frame_w=eff_w,
-        frame_h=eff_h,
-        video_duration_ms=eff_dur,
-        thresholds=thresholds,
+    needs_layer_discovery = (not all_have_layer_id) or any(
+        d["features"].get("layer_kind") in (None, "sparse") for d, _ in valid_pairs
     )
+
+    if needs_layer_discovery:
+        discover_layers(
+            [proxy for _, proxy in valid_pairs],
+            frame_w=eff_w,
+            frame_h=eff_h,
+            video_duration_ms=eff_dur,
+            thresholds=thresholds,
+        )
+    else:
+        for _, proxy in valid_pairs:
+            dom_text = (proxy.features or {}).get("dominant_text", "")
+            if not dom_text:
+                if proxy.segments and proxy.segments[0].text:
+                    dom_text = proxy.segments[0].text
+                elif proxy.occurrences and proxy.occurrences[0].text_norm:
+                    dom_text = proxy.occurrences[0].text_norm
+            proxy.features["line_lang"] = detect_line_lang(dom_text)
 
     if not all_have_layer_id:
         for d, proxy in valid_pairs:
@@ -364,6 +413,22 @@ def refresh_dict_tracks_layers(
         by_layer[feat["layer_id"]].append((d, proxy))
 
     for items in by_layer.values():
-        voted_lang = vote_layer_lang([d["features"]["line_lang"] for d, _ in items])
+        layer_texts: list[str] = []
+        for d, proxy in items:
+            txt = d["features"].get("dominant_text") or ""
+            if not txt and proxy.segments:
+                txt = proxy.segments[0].text
+            if not txt and proxy.occurrences:
+                txt = proxy.occurrences[0].text_norm or ""
+            if txt and txt.strip():
+                layer_texts.append(txt)
+        layer_pred = predict_layer_lang(layer_texts) if layer_texts else None
+        voted_lang = (
+            layer_pred.lang
+            if layer_pred is not None
+            else vote_layer_lang([d["features"]["line_lang"] for d, _ in items])
+        )
+        voted_allow_symspell = layer_pred.allow_symspell if layer_pred is not None else False
         for d, _ in items:
             d["features"]["lang"] = voted_lang
+            d["features"]["allow_symspell"] = voted_allow_symspell

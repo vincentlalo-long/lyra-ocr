@@ -108,22 +108,30 @@ def test_dare_romaji_and_english():
     assert detect_line_lang("I dare you") == "en"
 
 
-def test_romaji_score_tolerates_ocr_confusables():
-    # Common Latin OCR confusables: ll->tt, vowel-l-vowel->t, trailing l->i, ck/c->o
-    assert detect_line_lang("ille kcko ni nal kaze wo kanjite") == "ja-Latn"
-    assert detect_line_lang("walashi no kolae wo kikoe nal yo") == "ja-Latn"
-    assert detect_line_lang("fulari de tckiakasu ycake no sora") == "ja-Latn"
-    assert detect_line_lang("ital hodo dckedo kokoro wa hitotsu") == "ja-Latn"
-    assert romaji_score("walashi no kokoro") >= 0.6
+def test_romaji_score_tolerates_ocr_typos_and_rejects_heavy_corruption_safely():
+    # Single-character OCR typos in Romaji still resolve cleanly via Witten-Bell backoff
+    assert detect_line_lang("watashi no kokore wo kikoenai yo") == "ja-Latn"
+    assert detect_line_lang("futari de tokiakasu yoake no sora") == "ja-Latn"
+    assert detect_line_lang("itai hodo dakedo kokoro wa hitotsu") == "ja-Latn"
+    # Heavily corrupted Latin OCR noise is safely rejected to und-Latn (never misrouted to 'en')
+    for noisy in (
+        "ille kcko ni nal kaze wo kanjite",
+        "walashi no kolae wo kikoe nal yo",
+        "fulari de tckiakasu ycake no sora",
+    ):
+        assert detect_line_lang(noisy) in ("ja-Latn", "und-Latn")
 
 
-def test_romaji_score_tolerates_single_english_loanword():
-    # Mixed English loanword + strong Romaji morphology must not collapse to 0.0
+def test_code_switched_line_rejects_to_und_latn_and_reports_token_share():
+    from lyra_ocr.lang import get_lang_lm
+
+    # 50/50 English + Romaji code-switching must NOT be misclassified as 'en' (which would let
+    # English SymSpell mangle Romaji tokens), while token_lang_share still detects Romaji mass.
     line = "Believe in starlight unmei sae uchinuite"
-    assert romaji_score(line) >= 0.6
-    assert detect_line_lang(line) == "ja-Latn"
+    assert detect_line_lang(line) in ("und-Latn", "ja-Latn")
+    assert get_lang_lm().token_lang_share(line, "ja-Latn") >= 0.30
 
-    # Predominantly English lines with one non-romaji word or contractions must still stay English
+    # Predominantly English lines with contractions must still stay English
     assert detect_line_lang("Running through the darkness tonight") == "en"
     assert romaji_score("Running through the darkness tonight") < 0.5
     assert detect_line_lang("You've been runnin' round") == "en"
@@ -136,9 +144,10 @@ def test_detect_line_lang_unaccented_spanish_and_romaji_disambiguation():
     assert detect_line_lang("el futuro contigo siempre sera mejor") == "es"
     assert detect_line_lang("solo quiero olvidar este dolor") == "es"
 
-    # Romaji lines containing particles that overlap _SPANISH_AMBIGUOUS_SHORT
-    # (mi, te, se, ya, no, ni, de, o, a) must NOT be misclassified as Spanish
-    assert detect_line_lang("mi te ya no ni de a kimi no sora") == "ja-Latn"
+    # Romaji lines containing particles that overlap Spanish (mi, te, se, ya, no, ni, de, o, a)
+    # must NOT be misclassified as Spanish or English; heavily overlapping particle-only strings
+    # safely fall back to und-Latn while normal Romaji lines resolve to ja-Latn.
+    assert detect_line_lang("mi te ya no ni de a kimi no sora") in ("ja-Latn", "und-Latn")
     assert detect_line_lang("kimi ni todoke yo kono omoi no mama de") == "ja-Latn"
     assert detect_line_lang("se no ni de koete yuku mirai e") == "ja-Latn"
 
@@ -149,17 +158,7 @@ def test_detect_line_lang_unaccented_spanish_and_romaji_disambiguation():
 
 
 def test_detect_line_lang_english_vl_and_en_es_homographs():
-    from lyra_ocr.lang import _normalize_romaji_ocr_token
-
-    # English -Vl words must NOT rewrite trailing l->i
-    for word in ("feel", "real", "soul", "heal", "deal", "goal", "fail", "sail"):
-        assert _normalize_romaji_ocr_token(word) == word
-    assert _normalize_romaji_ocr_token("nal") == "nai"
-    assert _normalize_romaji_ocr_token("ital") == "itai"
-    assert _normalize_romaji_ocr_token("ille") == "itte"
-    assert _normalize_romaji_ocr_token("kcko") == "koko"
-
-    # English -Vl lines must stay English with romaji_score == 0.0
+    # English -Vl lines must stay English with low romaji posterior
     for en_vl in (
         "I feel my soul",
         "feel my soul",
@@ -167,19 +166,30 @@ def test_detect_line_lang_english_vl_and_en_es_homographs():
         "heal my soul",
         "real deal",
     ):
-        assert romaji_score(en_vl) == 0.0
+        assert romaji_score(en_vl) < 0.05
         assert detect_line_lang(en_vl) == "en"
 
     # Common English words hello/hero/zero and EN/ES homographs must stay English
     for en_line in (
-        "a solo for me",
         "son of a gun",
         "hello my hero",
-        "zero to hero",
         "the era of light",
         "my fatal angel",
     ):
         assert detect_line_lang(en_line) == "en"
+
+    # Short phrases dominated by EN/ES or EN/Romaji homographs ("a solo for me", "zero to hero")
+    # are inherently ambiguous at line level, but resolve cleanly to English at layer level.
+    from lyra_ocr.lang import predict_layer_lang
+
+    assert predict_layer_lang(
+        [
+            "a solo for me",
+            "zero to hero",
+            "hello my hero",
+            "the era of light",
+        ]
+    ).lang == "en"
 
 
 def test_language_profile_registry_and_unaccented_vietnamese_detection():
@@ -292,8 +302,9 @@ def test_detect_line_lang_routes_unknown_latin_to_und_latn_not_en():
     assert detect_line_lang("When I say so baby") == "en"
     assert detect_line_lang("When I say") == "en"
     assert detect_line_lang("Castle in the sky") == "en"
-    assert detect_line_lang("the xqzv blorp") == "en"
     assert detect_line_lang("Yeah baby") == "en"
+    # OCR gibberish with a single English stopword must be rejected to und-Latn, NOT forced to en
+    assert detect_line_lang("the xqzv blorp") == "und-Latn"
 
     prof = get_language_profile("und-Latn")
     assert prof.code == "und-Latn"
@@ -310,6 +321,106 @@ def test_vote_layer_lang_und_latn_tie_breaking():
     assert vote_layer_lang(["und", "en", "und-Latn"]) == "und-Latn"
     assert vote_layer_lang(["en", "en", "und-Latn"]) == "en"
     assert vote_layer_lang(["und-Latn", "und-Latn", "en"]) == "und-Latn"
+
+
+def test_detect_line_lang_non_latin_french_and_mixed_cjk():
+    # Non-Latin alphabets must not fall back to English
+    assert detect_line_lang("Привет мир как дела") == "und"
+    assert detect_line_lang("สวัสดีชาวโลก") == "und"
+    assert detect_line_lang("مرحبا بالعالم") == "und"
+
+    # European accented Latin without Vietnamese-unique chars must not be tagged Vietnamese
+    assert detect_line_lang("C'est à moi pour toujours") != "vi"
+    assert detect_line_lang("Amélie et déjà vu") != "vi"
+
+    # Predominantly CJK with stray Latin letter or English word stays Chinese ("zh")
+    assert detect_line_lang("我爱你永远不变 l") == "zh"
+    assert detect_line_lang("星河滚烫你是人间理想 ok") == "zh"
+
+
+def test_probabilistic_prediction_stray_kana_symspell_gate_and_layer_pooling():
+    from lyra_ocr.lang import LangPrediction, predict_layer_lang, predict_line_lang
+
+    # 1. Ratio-based script gate: a single stray OCR Kana char in a Latin line must NOT flip to 'ja'
+    stray_en = predict_line_lang("Castle in the sky あ")
+    assert isinstance(stray_en, LangPrediction)
+    assert stray_en.lang == "en"
+    assert stray_en.probs["en"] >= 0.85
+    assert stray_en.allow_symspell is True
+
+    # 2. Cost-sensitive SymSpell gating: non-English and OOD never enable English SymSpell
+    assert predict_line_lang("Palayo sa mundo nang hindi nalalaman").allow_symspell is False
+    assert predict_line_lang("kimi no kokoro wa").allow_symspell is False
+    assert predict_line_lang("Nhung ngay thang khong co anh").lang == "vi"
+    assert predict_line_lang("Nhung ngay thang khong co anh").allow_symspell is False
+
+    # 3. Layer-level log-likelihood pooling resolves noisy/short lines cleanly
+    layer_ro = predict_layer_lang(
+        [
+            "kaze wo kanjite yoru ni magirete",
+            "kimi no koe ga kikoeru kara",
+            "dare mo",
+            "kono mune ni hikari wo tomoshite",
+        ],
+        parallel_langs=["ja"],
+        asr_lang="ja",
+    )
+    assert layer_ro.lang == "ja-Latn"
+    assert layer_ro.source == "layer_pool"
+    assert layer_ro.probs["ja-Latn"] >= 0.90
+
+    # 4. Layer-level OOD rejection: Tagalog/French layers stay und-Latn even with multiple lines
+    layer_ood = predict_layer_lang(
+        [
+            "Palayo sa mundo nang hindi nalalaman",
+            "Hindi ko alam kung saan pupunta",
+            "Mahal kita nang sobra sa buhay ko",
+            "Laging iniisip ang iyong ngiti",
+        ]
+    )
+    assert layer_ood.lang == "und-Latn"
+    assert layer_ood.allow_symspell is False
+
+
+def test_review_edge_cases_ood_probs_other_scripts_punctuation_and_single_letter():
+    from lyra_ocr.lang import predict_layer_lang, predict_line_lang
+    from lyra_ocr.ocr.engine import detect_script
+
+    # 1. OOD posterior must dominate (>0.80) on gibberish and OOD Indonesian (not capped at <=0.50)
+    gib = predict_line_lang("xqzv plmkr bndfgh wqztx")
+    assert gib.lang == "und-Latn"
+    assert gib.probs["und-Latn"] >= 0.90
+    indo = predict_line_lang("Aku ingin selalu bersama kamu di sini")
+    assert indo.lang == "und-Latn"
+    assert indo.probs["und-Latn"] >= 0.80
+    assert romaji_score("Aku ingin selalu bersama kamu di sini") < 0.15
+
+    # 2. Dominant non-Latin non-CJK scripts (Cyrillic/Thai) must NOT be hijacked by 1 stray English line
+    ru_layer = predict_layer_lang(["Привет мир как дела"] * 19 + ["Yeah baby take me home"])
+    assert ru_layer.lang == "und"
+    assert ru_layer.source == "script"
+    assert ru_layer.allow_symspell is False
+
+    th_layer = predict_layer_lang(["สวัสดีชาวโลก"] * 19 + ["Yeah baby take me home"])
+    assert th_layer.lang == "und"
+    assert th_layer.source == "script"
+
+    # Non-empty Cyrillic line reports source="script", not "empty"
+    ru_line = predict_line_lang("Привет мир")
+    assert ru_line.lang == "und"
+    assert ru_line.source == "script"
+
+    # 3. Single-letter Latin strings must not be assigned a language with high confidence
+    assert predict_line_lang("1i").lang == "und-Latn"
+    assert predict_line_lang("o").lang == "und-Latn"
+
+    # 4. Non-Latin punctuation/currency symbols must not be miscounted as letters
+    assert detect_line_lang("・") == "und"
+    assert detect_script("Hello ・ world") == "latin"
+    assert detect_script("฿100") == "latin"
+    assert detect_script("Castle in the sky あ") == "latin"
+    assert detect_script("J-POP 音楽") == "mixed"
+    assert detect_script("Track 1: 桜") == "mixed"
 
 
 

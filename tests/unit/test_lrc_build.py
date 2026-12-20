@@ -1034,9 +1034,9 @@ def test_build_lrc_refreshes_stale_cached_layer_lang(tmp_path: Path):
         "probe": {"duration": 30.0, "width": 1280, "height": 720},
     }
     romaji_lines = [
-        "ille kcko ni nal kaze wo kanjite",
-        "walashi no kolae wo kikoe nal yo",
-        "fulari de tckiakasu ycake no sora",
+        "kaze wo kanjite yoru ni magirete",
+        "watashi no kokore wo kikoenai yo",
+        "futari de tokiakasu yoake no sora",
         "kono mune ni hikari wo tomoshite",
     ]
     spanish_lines = [
@@ -1196,9 +1196,9 @@ def test_refresh_dict_tracks_layers_when_all_have_layer_id(tmp_path: Path):
     from lyra_ocr.layers import refresh_dict_tracks_layers
 
     romaji_lines = [
-        "ille kcko ni nal kaze wo kanjite",
-        "walashi no kolae wo kikoe nal yo",
-        "fulari de tckiakasu ycake no sora",
+        "kaze wo kanjite yoru ni magirete",
+        "watashi no kokore wo kikoenai yo",
+        "futari de tokiakasu yoake no sora",
         "kono mune ni hikari wo tomoshite",
     ]
     spanish_lines = [

@@ -3,18 +3,15 @@
 from __future__ import annotations
 
 import re
-import unicodedata
 from collections import Counter, defaultdict
 from dataclasses import replace
 from typing import Any
 
 from lyra_ocr.config import DEFAULT_GROUPING_THRESHOLDS, GroupingThresholds
 from lyra_ocr.lang import (
-    _SPANISH_ACCENTED_VOWEL_RE,
-    _SPANISH_CHARS_RE,
-    _SPANISH_UNAMBIGUOUS_WORDS,
-    _VIETNAMESE_UNIQUE_RE,
     detect_line_lang,
+    get_lang_lm,
+    predict_layer_lang,
     romaji_score,
     vote_layer_lang,
 )
@@ -123,7 +120,11 @@ def merge_duplicate_layers(
             pa, pb = profiles[a], profiles[b]
             if not pa["texts"] or not pb["texts"]:
                 continue
-            if pa["lang"] != pb["lang"] and "und" not in (pa["lang"], pb["lang"]):
+            if (
+                pa["lang"] != pb["lang"]
+                and pa["lang"] not in ("und", "und-Latn")
+                and pb["lang"] not in ("und", "und-Latn")
+            ):
                 continue
             if abs(pa["y"] - pb["y"]) > eff_max_y_gap:
                 continue
@@ -163,23 +164,17 @@ def merge_duplicate_layers(
     return [c for c in cues if id(c) not in dropped] if dropped else cues
 
 
-def _layer_spanish_rate(lcues: list[LyricCue]) -> float:
-    """Estimate Spanish lexical/orthographic signal rate across a layer's cues."""
+def _layer_token_share(lcues: list[LyricCue], target_lang: str) -> float:
+    """Estimate mean per-token language share across a layer via the char n-gram LM."""
     if not lcues:
         return 0.0
-    es_hits = 0
-    total_words = 0
-    accent_hits = 0
-    for cue in lcues:
-        norm = unicodedata.normalize("NFC", (cue.text or "").strip())
-        words = re.findall(r"[\w]+", norm.lower())
-        total_words += len(words)
-        es_hits += sum(1 for w in words if w in _SPANISH_UNAMBIGUOUS_WORDS)
-        if _SPANISH_CHARS_RE.search(norm) or (
-            _SPANISH_ACCENTED_VOWEL_RE.search(norm) and not _VIETNAMESE_UNIQUE_RE.search(norm)
-        ):
-            accent_hits += 1
-    return max(es_hits / max(1, total_words), accent_hits / len(lcues))
+    lm = get_lang_lm()
+    return sum(lm.token_lang_share(cue.text, target_lang) for cue in lcues) / len(lcues)
+
+
+def _layer_spanish_rate(lcues: list[LyricCue]) -> float:
+    """Estimate Spanish lexical share across a layer's cues via the char n-gram LM."""
+    return _layer_token_share(lcues, "es")
 
 
 def _detect_parallel_bilingual_langs(
@@ -205,8 +200,14 @@ def _detect_parallel_bilingual_langs(
     ):
         return None
 
-    dom_ro = sum(romaji_score(c.text) for c in dom_cues) / len(dom_cues)
-    sec_ro = sum(romaji_score(c.text) for c in sec_cues) / len(sec_cues)
+    dom_ro = max(
+        sum(romaji_score(c.text) for c in dom_cues) / len(dom_cues),
+        _layer_token_share(dom_cues, "ja-Latn"),
+    )
+    sec_ro = max(
+        sum(romaji_score(c.text) for c in sec_cues) / len(sec_cues),
+        _layer_token_share(sec_cues, "ja-Latn"),
+    )
     dom_es = _layer_spanish_rate(dom_cues)
     sec_es = _layer_spanish_rate(sec_cues)
     ratio = thresholds.bilingual_dominant_ratio
@@ -231,13 +232,28 @@ def _revote_layer_languages(by_layer: dict[Any, list[LyricCue]]) -> dict[str, li
     layers_by_lang: dict[str, list[Any]] = defaultdict(list)
     for lid, lcues in by_layer.items():
         stored_lang = _layer_lang(lcues)
-        fresh_lang = vote_layer_lang([detect_line_lang(c.text) for c in lcues])
+        texts = [c.text for c in lcues if c.text and c.text.strip()]
+        pred = predict_layer_lang(texts) if texts else None
+        fresh_lang = (
+            pred.lang
+            if pred is not None
+            else vote_layer_lang([detect_line_lang(c.text) for c in lcues])
+        )
         if fresh_lang == "und":
             lang = stored_lang
         elif fresh_lang == "zh" and stored_lang == "ja":
             lang = "ja"
         elif fresh_lang in ("en", "und-Latn") and stored_lang not in ("und", "en", "und-Latn"):
             # 'en' and 'und-Latn' are generic Latin fallbacks; preserve already-classified non-English layers.
+            lang = stored_lang
+        elif (
+            fresh_lang == "und-Latn"
+            and stored_lang == "en"
+            and pred is not None
+            and pred.probs.get("und-Latn", 1.0) < 0.25
+            and pred.probs.get("en", 0.0) >= 0.25
+        ):
+            # In-domain low-margin ambiguity (not true OOD): keep stored 'en' to avoid splitting layers.
             lang = stored_lang
         else:
             lang = fresh_lang

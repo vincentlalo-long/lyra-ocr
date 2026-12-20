@@ -363,7 +363,12 @@ def correct_text(
     if not cleaned_final:
         cleaned_final = medoid
 
-    if config.enable_nlp and get_language_profile(track_lang).allow_symspell_repair and not _is_cjk(cleaned_final):
+    track_feats = track.get("features") if isinstance(track.get("features"), dict) else {}
+    symspell_allowed = get_language_profile(track_lang).allow_symspell_repair
+    if symspell_allowed and track_lang == "en" and "allow_symspell" in track_feats:
+        symspell_allowed = bool(track_feats["allow_symspell"])
+
+    if config.enable_nlp and symspell_allowed and not _is_cjk(cleaned_final):
         repaired = repair_text(
             cleaned_final,
             config=RepairConfig(
