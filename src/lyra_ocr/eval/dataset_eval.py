@@ -117,7 +117,7 @@ def evaluate_run(
         raise ValueError("Dataset has no ground truth segments. Promote a labeled run first.")
     predictions = load_run_predictions(dataset_dir, run_id)
     ds_dir = Path(dataset_dir)
-    run_path = ds_dir / "runs" / f"{run_id}.json"
+    run_path = _run_file(ds_dir, run_id)
     expected_video_ids: set[str] = set()
     if run_path.is_file():
         try:
@@ -143,7 +143,7 @@ def evaluate_all_runs(
     dataset_dir: str | Path,
     run_ids: list[str] | None = None,
     *,
-    gate_min_coverage: float = 0.0,
+    gate_min_coverage: float = 1.0,
 ) -> list[dict[str, Any]]:
     """Evaluate every (or selected) run against the same ground truth."""
     ds_dir = Path(dataset_dir)

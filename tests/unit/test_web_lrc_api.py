@@ -312,3 +312,66 @@ def test_web_generate_lrc_forwards_enhanced_flag(tmp_path: Path):
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_web_security_path_traversal_cors_and_file_type_guards(tmp_path: Path):
+    import threading
+    import urllib.error
+
+    server = create_server("127.0.0.1", 0, workspace_root=tmp_path)
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    try:
+        host, port = server.server_address
+        base_url = f"http://{host}:{port}"
+
+        outside = tmp_path.parent / f"lyra_escape_{tmp_path.name}.lrc"
+        if outside.exists():
+            outside.unlink()
+
+        # 1. Path traversal in POST /api/lrc/save must be rejected with 400 and never write outside root
+        with pytest.raises(urllib.error.HTTPError) as exc:
+            http_request(
+                f"{base_url}/api/lrc/save",
+                data={"out_lrc": str(outside), "lrc_text": "[00:01.00]pwned"},
+                method="POST",
+            )
+        assert exc.value.code == 400
+        assert not outside.exists()
+
+        # 2. CORS must NOT return wildcard '*' for untrusted origins, and MUST reflect local loopback
+        evil_req = urllib.request.Request(
+            f"{base_url}/api/artifacts",
+            headers={"Origin": "https://evil.example"},
+        )
+        with urllib.request.urlopen(evil_req) as resp:
+            assert resp.headers.get("Access-Control-Allow-Origin") is None
+
+        local_req = urllib.request.Request(
+            f"{base_url}/api/artifacts",
+            headers={"Origin": f"http://127.0.0.1:{port}"},
+        )
+        with urllib.request.urlopen(local_req) as resp:
+            assert resp.headers.get("Access-Control-Allow-Origin") == f"http://127.0.0.1:{port}"
+
+        # 3. Non-media / non-image files (.env) must be rejected on /api/media and /api/frame
+        (tmp_path / ".env").write_text("SECRET=123\n", encoding="utf-8")
+        with pytest.raises(urllib.error.HTTPError) as exc_media:
+            urllib.request.urlopen(f"{base_url}/api/media?path=.env")
+        assert exc_media.value.code == 403
+
+        with pytest.raises(urllib.error.HTTPError) as exc_frame:
+            urllib.request.urlopen(f"{base_url}/api/frame?dir=.&file=.env")
+        assert exc_frame.value.code == 403
+
+        # 4. index.html #lrcCorrectSelect must send backend-supported values only
+        with urllib.request.urlopen(f"{base_url}/") as resp:
+            html = resp.read().decode("utf-8")
+        assert 'value="dictionary"' in html
+        assert 'value="consensus"' in html
+        assert 'value="none"' in html
+        assert 'value="frequency"' not in html
+        assert 'value="levenshtein"' not in html
+    finally:
+        server.shutdown()
+        server.server_close()

@@ -165,3 +165,67 @@ def test_promote_skips_unlabeled_tracks(workspace):
     result = ground_truth.promote_run(ds_dir, registry.get_run(ws, "demo", "partial-run"))
     assert result["promoted"] == {"vid1": 1}
     assert len(ground_truth.load_segments(ds_dir, "vid1")) == 1
+
+
+def test_sync_entry_preserves_video_metadata_and_partial_run_eval_scopes_videos(workspace):
+    ws, ds_dir = workspace
+    # Verify sync_entry does not wipe video_path / source / duration registered by upsert_video
+    updated = registry.upsert_video(
+        ws,
+        "demo",
+        video_id="vid1",
+        video_path="videos/vid1.mp4",
+        source={"kind": "youtube", "url": "https://youtu.be/abc"},
+        duration=123.0,
+    )
+    assert updated["video_path"] == "videos/vid1.mp4"
+
+    synced = registry.sync_entry(
+        ws,
+        "demo",
+        video_id="vid1",
+        artifact_dir="artifacts/vid1",
+    )
+    assert synced["video_path"] == "videos/vid1.mp4"
+    assert synced["source"] == {"kind": "youtube", "url": "https://youtu.be/abc"}
+    assert synced["duration"] == 123.0
+
+    # Add GT for a second video vid2, while candidate run only processes vid1
+    registry.upsert_video(ws, "demo", video_id="vid2", video_path="videos/vid2.mp4")
+    ground_truth.promote_run(ds_dir, registry.get_run(ws, "demo", "label-run"))
+    ground_truth.write_segments(
+        ds_dir,
+        "vid2",
+        [
+            ground_truth.GroundTruthSegment(
+                segment_id="gt_1",
+                video_id="vid2",
+                start_ms=1000,
+                end_ms=4000,
+                bbox=[10, 10, 200, 40],
+                text="second song line",
+                human_label="lyric",
+                annotator="tester",
+                reviewed_at="2026-11-05T00:00:00Z",
+                source_run_id="label-run",
+            )
+        ],
+    )
+
+    _make_run(
+        ws,
+        ds_dir,
+        "vid1-only-run",
+        [
+            _track("1", "lyric", 1000, 5000, "hello world"),
+            _track("2", "non_lyric", 6000, 9000, "channel logo"),
+        ],
+        [],
+    )
+    report, paired = evaluate_run(ds_dir, "vid1-only-run")
+    # Must read runs/vid1-only-run/run.json so vid2 is NOT penalized as tracking_miss / false_drop
+    assert report.tracking_miss_tracks == 0
+    assert report.false_drop.count == 0
+    assert report.evaluated_tracks == 2
+    assert report.gate_passed
+    assert {item.pred.video_id for item in paired} == {"vid1"}

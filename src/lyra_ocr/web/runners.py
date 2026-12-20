@@ -63,9 +63,21 @@ def _make_default_runner(workspace_root: Path, engines: PipelineEngines) -> Pipe
             if existing:
                 video_path = existing[-1]
             else:
+                raw_mh = rec.options.get("max_height")
+                max_height = int(raw_mh) if raw_mh not in (None, "") else 720
+                dl_meta: dict[str, Any] = {}
                 video_path = _download_with_retry(
-                    src.url, videos_dir, progress, max_height=int(rec.options.get("max_height", 720))
+                    src.url,
+                    videos_dir,
+                    progress,
+                    max_height=max_height,
+                    cancel_event=cancel_event,
+                    meta_out=dl_meta,
                 )
+                if not title and dl_meta.get("title"):
+                    title = str(dl_meta["title"])
+                if src.duration is None and dl_meta.get("duration") is not None:
+                    src.duration = dl_meta["duration"]
             rec.video_path = str(video_path)
             src.title = src.title or title
             src.channel = src.channel or channel
@@ -121,12 +133,21 @@ def _make_ingest_runner(workspace_root: Path) -> PipelineRunner:
             if existing:
                 video_path = existing[-1]
             else:
+                raw_mh = rec.options.get("max_height")
+                max_height = int(raw_mh) if raw_mh not in (None, "") else 720
+                dl_meta = {}
                 video_path = _download_with_retry(
                     src.url,
                     videos_dir,
                     progress,
-                    max_height=int(rec.options.get("max_height", 720)),
+                    max_height=max_height,
+                    cancel_event=cancel_event,
+                    meta_out=dl_meta,
                 )
+                if not src.title and dl_meta.get("title"):
+                    src.title = str(dl_meta["title"])
+                if src.duration is None and dl_meta.get("duration") is not None:
+                    src.duration = dl_meta["duration"]
         elif src.kind == "local":
             source_path = Path(src.path)
             if not source_path.is_file():
@@ -236,14 +257,24 @@ def _download_with_retry(
     progress: Callable[[str, float, str], None],
     max_height: int,
     attempts: int = 3,
+    *,
+    cancel_event: Optional[threading.Event] = None,
+    meta_out: Optional[dict[str, Any]] = None,
 ) -> Path:
     from lyra_ocr.video.downloader import download_video
 
     backoffs = [0, 5, 15]
     last_err: Optional[Exception] = None
     for i in range(attempts):
+        if cancel_event is not None and cancel_event.is_set():
+            raise PipelineCancelled("cancelled during download")
         if i:
-            time.sleep(backoffs[min(i, len(backoffs) - 1)])
+            delay = backoffs[min(i, len(backoffs) - 1)]
+            if cancel_event is not None:
+                if cancel_event.wait(delay):
+                    raise PipelineCancelled("cancelled during download backoff")
+            else:
+                time.sleep(delay)
         try:
             progress("download", 0.0, f"downloading (attempt {i + 1}/{attempts})")
 
@@ -254,7 +285,11 @@ def _download_with_retry(
                     progress("download", 20.0, str(evt.get("message", evt.get("stage", ""))))
 
             info = download_video(url, str(videos_dir), progress=dl_hook, max_height=max_height)
+            if meta_out is not None and isinstance(info, dict):
+                meta_out.update(info)
             return Path(info["video_path"])
+        except (ValueError, PipelineCancelled):
+            raise
         except Exception as exc:  # noqa: BLE001
             last_err = exc
     raise RuntimeError(f"download failed after {attempts} attempts: {last_err}")

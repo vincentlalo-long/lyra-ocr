@@ -461,12 +461,17 @@ def main(argv: list[str] | None = None) -> int:
             default="./smoke_output",
             help="Output directory (default: ./smoke_output)",
         )
+        default_sample_frames = 5 if cmd_name == "smoke" else 0
         p.add_argument(
             "--sample-frames",
             "-n",
             type=int,
-            default=5,
-            help="Number of frames to sample (default: 5)",
+            default=default_sample_frames,
+            help=(
+                "Number of frames to sample (default: 5; 0 = all)"
+                if cmd_name == "smoke"
+                else "Number of frames to sample (default: 0 = all)"
+            ),
         )
         p.add_argument(
             "--start-sec",

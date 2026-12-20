@@ -139,9 +139,18 @@ class AlignmentResult:
         return self.replaced_count
 
     def __eq__(self, other: Any) -> bool:
+        if isinstance(other, bool):
+            return False
         if isinstance(other, int):
             return self.replaced_count == other
-        return super().__eq__(other)
+        if isinstance(other, AlignmentResult):
+            return (
+                self.matched_count == other.matched_count
+                and self.replaced_count == other.replaced_count
+                and self.review_count == other.review_count
+                and self.matched_pairs == other.matched_pairs
+            )
+        return NotImplemented
 
 
 def reference_cache_dir(artifacts_dir: str | Path) -> Path:

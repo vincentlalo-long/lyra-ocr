@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import tempfile
 import threading
 import time
 import uuid
@@ -113,10 +114,17 @@ class JobQueue:
         jp = self._jobs_path(dataset)
         try:
             jp.parent.mkdir(parents=True, exist_ok=True)
-            tmp = jp.with_suffix(".json.tmp")
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(rows, f, ensure_ascii=False)
-            os.replace(tmp, jp)
+            fd, tmp_name = tempfile.mkstemp(dir=jp.parent, prefix=f".{jp.name}.", suffix=".tmp")
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    json.dump(rows, f, ensure_ascii=False)
+                os.replace(tmp_name, jp)
+            except BaseException:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+                raise
         except OSError:
             pass
 
@@ -127,9 +135,9 @@ class JobQueue:
     def enqueue(self, dataset: str, sources: list[VideoSource], options: Optional[dict[str, Any]] = None) -> list[JobRecord]:
         registry.get_dataset(self.workspace_root, dataset)  # raises if dataset missing
         created: list[JobRecord] = []
-        existing_ids = {j.video_id for j in self._jobs.values() if j.dataset == dataset and j.state not in ("failed", "cancelled")}
         now = int(time.time())
         with self._lock:
+            existing_ids = {j.video_id for j in self._jobs.values() if j.dataset == dataset and j.state not in ("failed", "cancelled")}
             for src in sources:
                 vid = registry.derive_video_id(src)
                 if vid in existing_ids:
@@ -164,13 +172,13 @@ class JobQueue:
         """Queue download/copy jobs only; no OCR or tracking is performed."""
         registry.get_dataset(self.workspace_root, dataset)
         created: list[JobRecord] = []
-        existing_ids = {
-            j.video_id
-            for j in self._jobs.values()
-            if j.dataset == dataset and j.kind == "ingest" and j.state not in ("failed", "cancelled")
-        }
         now = int(time.time())
         with self._lock:
+            existing_ids = {
+                j.video_id
+                for j in self._jobs.values()
+                if j.dataset == dataset and j.kind == "ingest" and j.state not in ("failed", "cancelled")
+            }
             for src in sources:
                 vid = registry.derive_video_id(src)
                 if vid in existing_ids:
@@ -207,14 +215,14 @@ class JobQueue:
         run = registry.get_run(self.workspace_root, dataset, run_id)
         data = registry.get_dataset(self.workspace_root, dataset)
         selected = set(video_ids) if video_ids else None
-        existing = {
-            (j.run_id, j.video_id)
-            for j in self._jobs.values()
-            if j.dataset == dataset and j.kind == "run" and j.state not in ("failed", "cancelled")
-        }
         created: list[JobRecord] = []
         now = int(time.time())
         with self._lock:
+            existing = {
+                (j.run_id, j.video_id)
+                for j in self._jobs.values()
+                if j.dataset == dataset and j.kind == "run" and j.state not in ("failed", "cancelled")
+            }
             for video in data.get("videos", []):
                 vid = str(video.get("video_id", ""))
                 if not vid or (selected is not None and vid not in selected):
@@ -381,13 +389,15 @@ class JobQueue:
         return removed
 
     def get(self, job_id: str) -> Optional[JobRecord]:
-        return self._jobs.get(job_id)
+        with self._lock:
+            return self._jobs.get(job_id)
 
     def list(self, dataset: Optional[str] = None) -> list[JobRecord]:
-        recs = [self._jobs[jid] for jid in self._order if jid in self._jobs]
-        if dataset:
-            recs = [r for r in recs if r.dataset == dataset]
-        return recs
+        with self._lock:
+            recs = [self._jobs[jid] for jid in self._order if jid in self._jobs]
+            if dataset:
+                recs = [r for r in recs if r.dataset == dataset]
+            return recs
 
     def stats(self, dataset: Optional[str] = None) -> dict[str, int]:
         counts: dict[str, int] = {}
@@ -432,7 +442,7 @@ class JobQueue:
                 rec.stage = stage
                 rec.percent = round(max(0.0, min(100.0, percent)), 1)
                 rec.updated_at = int(time.time())
-            self._persist_dataset(rec.dataset)
+                self._persist_dataset(rec.dataset)
 
         try:
             if cancel_event.is_set():
@@ -475,7 +485,7 @@ class JobQueue:
                     if rec.job_id in self._order:
                         self._order.remove(rec.job_id)
                     self._cancel_events.pop(rec.job_id, None)
-            self._persist_dataset(rec.dataset, force=True)
+                self._persist_dataset(rec.dataset, force=True)
 
     def _sync_manifest(self, rec: JobRecord, result: dict[str, Any]) -> None:
         if not rec.artifact_dir:

@@ -112,7 +112,7 @@ class LyraReviewHandler(ReviewAPIMixin, DatasetAPIMixin, EvalAPIMixin, LrcAPIMix
 
     def do_GET(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
-        path = parsed.path
+        path = urllib.parse.unquote(parsed.path)
         query = urllib.parse.parse_qs(parsed.query)
 
         try:
@@ -137,9 +137,16 @@ class LyraReviewHandler(ReviewAPIMixin, DatasetAPIMixin, EvalAPIMixin, LrcAPIMix
 
     def do_POST(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
-        path = parsed.path
+        path = urllib.parse.unquote(parsed.path)
 
-        length = int(self.headers.get("Content-Length", 0) or 0)
+        try:
+            length = int(self.headers.get("Content-Length", 0) or 0)
+        except (TypeError, ValueError):
+            self._send_error("Invalid Content-Length header", 400)
+            return
+        if length < 0:
+            self._send_error("Invalid Content-Length header", 400)
+            return
         if length > MAX_BODY_BYTES:
             self._send_error(
                 f"Request body too large (max {MAX_BODY_BYTES} bytes)",
@@ -167,7 +174,7 @@ class LyraReviewHandler(ReviewAPIMixin, DatasetAPIMixin, EvalAPIMixin, LrcAPIMix
 
     def do_DELETE(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
-        path = parsed.path
+        path = urllib.parse.unquote(parsed.path)
         query = urllib.parse.parse_qs(parsed.query)
         try:
             if path == "/api/artifacts":

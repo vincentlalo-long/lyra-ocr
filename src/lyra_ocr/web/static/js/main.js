@@ -18,10 +18,12 @@ registerTab("eval", { activate: initEvalTab });
 setReviewDeeplinkHandler(openReviewTarget);
 bindTabButtons();
 
+const defaultTab = document.getElementById("view-lrc") ? "lrc" : "review";
+
 async function applyInitialHashRoute() {
   const hl = parseHash();
   if (!hl) {
-    switchTab("lrc");
+    switchTab(defaultTab);
     return;
   }
   if (hl.tab && hl.tab !== "review") {
@@ -36,7 +38,11 @@ async function applyInitialHashRoute() {
     switchTab("review");
     return;
   }
-  switchTab("lrc");
+  switchTab(defaultTab);
 }
 
-initLrcStudio().then(applyInitialHashRoute);
+if (defaultTab === "lrc") {
+  initLrcStudio().then(applyInitialHashRoute);
+} else {
+  applyInitialHashRoute();
+}

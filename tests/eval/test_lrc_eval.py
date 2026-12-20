@@ -98,3 +98,22 @@ def test_evaluate_synced_reference():
     # Estimated offset should be around 1000ms, scale ~ 1.0
     assert abs(res["offset_ms"] - 1000) < 50
     assert abs(res["scale"] - 1.0) < 0.05
+
+
+def test_evaluate_synced_reference_ignores_symbol_only_cues_and_alignment_result_eq():
+    from lyra_ocr.lyric.ref_models import AlignmentResult
+
+    cues = [
+        LyricCue(start_ms=1000, end_ms=2000, text="♪"),
+        LyricCue(start_ms=3000, end_ms=4000, text="..."),
+    ]
+    ref_lrc = [(50000, "♪"), (90000, "...")]
+    res = evaluate_synced_reference(cues, ref_lrc)
+    assert res["scorable"] is False
+    assert res["status"] == "empty"
+
+    a = AlignmentResult(matched_count=2, replaced_count=1, review_count=0, matched_pairs=[(0, 0)])
+    b = AlignmentResult(matched_count=2, replaced_count=1, review_count=0, matched_pairs=[(0, 0)])
+    assert a == b
+    assert a == 1
+    assert (a == True) is False  # noqa: E712

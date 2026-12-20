@@ -56,7 +56,7 @@ def refine_timings(
             frame_index = {}
     except Exception as e:
         logger.warning("Failed to read frame_index.json: %s", e)
-        return cues
+        return (cues, set()) if return_meta else cues
 
     tracks_by_id: dict[int, dict[str, Any]] = {}
     tracks_path = art_path / "tracks.json"

@@ -18,6 +18,27 @@ from lyra_ocr.web.base import _safe_resolve
 
 logger = logging.getLogger(__name__)
 
+_ALLOWED_MEDIA_SUFFIXES = frozenset({
+    ".mp4", ".mkv", ".webm", ".mov", ".avi", ".m4v",
+    ".mp3", ".wav", ".m4a", ".aac", ".flac", ".ogg", ".opus",
+})
+
+
+def _safe_layer_lrc_text(raw_path: str, root: Path) -> tuple[str, str]:
+    """Resolve layer path inside workspace before reading LRC text."""
+    if not raw_path:
+        return "", ""
+    resolved = _safe_resolve(raw_path, root)
+    if resolved is None:
+        return "", ""
+    l_text = ""
+    if resolved.is_file():
+        try:
+            l_text = resolved.read_text(encoding="utf-8")
+        except Exception:
+            l_text = ""
+    return str(resolved), l_text
+
 
 def _resolve_cues_json_for_lrc(target: Path) -> Path:
     direct = target.with_suffix(".cues.json")
@@ -93,7 +114,10 @@ class LrcAPIMixin:
                 if not out_lrc_str:
                     out_lrc = resolved_art / f"{resolved_art.name}.lrc"
                 else:
-                    out_lrc = _safe_resolve(out_lrc_str, root) or (root / out_lrc_str)
+                    out_lrc = _safe_resolve(out_lrc_str, root)
+                    if out_lrc is None:
+                        self._send_error(f"Invalid output path outside workspace: {out_lrc_str}", 400)
+                        return
 
                 result = build_lrc_from_artifacts(
                     resolved_art,
@@ -137,7 +161,10 @@ class LrcAPIMixin:
                     out_dir.mkdir(parents=True, exist_ok=True)
                     out_lrc = out_dir / f"{resolved_vid.stem}.lrc"
                 else:
-                    out_lrc = _safe_resolve(out_lrc_str, root) or (root / out_lrc_str)
+                    out_lrc = _safe_resolve(out_lrc_str, root)
+                    if out_lrc is None:
+                        self._send_error(f"Invalid output path outside workspace: {out_lrc_str}", 400)
+                        return
 
                 result = build_lrc_from_video(
                     resolved_vid,
@@ -172,17 +199,11 @@ class LrcAPIMixin:
             primary_lang = cues_data.get("primary_lang") or result.get("primary_lang", "")
             layers_with_text: list[dict[str, Any]] = []
             for l in raw_layers:
-                l_path = Path(l.get("path", ""))
-                l_text = ""
-                if l_path.is_file():
-                    try:
-                        l_text = l_path.read_text(encoding="utf-8")
-                    except Exception:
-                        l_text = ""
+                l_path_str, l_text = _safe_layer_lrc_text(str(l.get("path", "")), root)
                 layers_with_text.append({
                     "layer_id": l.get("layer_id"),
                     "lang": l.get("lang", "und"),
-                    "path": str(l_path),
+                    "path": l_path_str,
                     "n_cues": l.get("n_cues", 0),
                     "lrc_text": l_text,
                 })
@@ -229,19 +250,17 @@ class LrcAPIMixin:
             layers_with_text = []
             selected_layer_id = None
             for l in raw_layers:
-                l_path = Path(l.get("path", ""))
-                l_text = ""
-                if l_path.is_file():
-                    try:
-                        l_text = l_path.read_text(encoding="utf-8")
-                    except Exception:
-                        l_text = ""
-                if target.name == l_path.name or (target.is_file() and l_path.is_file() and target.resolve() == l_path.resolve()):
+                l_path_str, l_text = _safe_layer_lrc_text(str(l.get("path", "")), root)
+                l_path = Path(l_path_str) if l_path_str else None
+                if l_path is not None and (
+                    target.name == l_path.name
+                    or (target.is_file() and l_path.is_file() and target.resolve() == l_path.resolve())
+                ):
                     selected_layer_id = l.get("layer_id")
                 layers_with_text.append({
                     "layer_id": l.get("layer_id"),
                     "lang": l.get("lang", "und"),
-                    "path": str(l_path),
+                    "path": l_path_str,
                     "n_cues": l.get("n_cues", 0),
                     "lrc_text": l_text,
                 })
@@ -263,17 +282,11 @@ class LrcAPIMixin:
             primary_lang = cues_data.get("primary_lang", "")
             layers_with_text = []
             for l in raw_layers:
-                l_path = Path(l.get("path", ""))
-                l_text = ""
-                if l_path.is_file():
-                    try:
-                        l_text = l_path.read_text(encoding="utf-8")
-                    except Exception:
-                        l_text = ""
+                l_path_str, l_text = _safe_layer_lrc_text(str(l.get("path", "")), root)
                 layers_with_text.append({
                     "layer_id": l.get("layer_id"),
                     "lang": l.get("lang", "und"),
-                    "path": str(l_path),
+                    "path": l_path_str,
                     "n_cues": l.get("n_cues", 0),
                     "lrc_text": l_text,
                 })
@@ -297,11 +310,22 @@ class LrcAPIMixin:
         if not target or not target.is_file():
             self._send_error(f"Media not found: {path_str}", 404)
             return
+        if target.suffix.lower() not in _ALLOWED_MEDIA_SUFFIXES:
+            self._send_error(f"Forbidden media type: {target.suffix}", 403)
+            return
 
         mime_type, _ = mimetypes.guess_type(str(target))
         mime_type = mime_type or "application/octet-stream"
         size = target.stat().st_size
-        start, end = 0, max(0, size - 1)
+        if size == 0:
+            self.send_response(200)
+            self.send_header("Content-Type", mime_type)
+            self.send_header("Content-Length", "0")
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            return
+        start, end = 0, size - 1
         status = 200
 
         range_match = re.match(r"bytes=(\d*)-(\d*)$", self.headers.get("Range", "").strip())
@@ -365,7 +389,10 @@ class LrcAPIMixin:
             return
 
         root = self._workspace_root()
-        out_lrc = _safe_resolve(lrc_path_str, root) or (root / lrc_path_str)
+        out_lrc = _safe_resolve(lrc_path_str, root)
+        if out_lrc is None:
+            self._send_error(f"Invalid output path outside workspace: {lrc_path_str}", 400)
+            return
         lrc_text = payload.get("lrc_text")
         raw_cues = payload.get("cues")
         # "all"/None means the edit applies to the merged view, not to a single layer file.
@@ -441,7 +468,9 @@ class LrcAPIMixin:
                     if layer_id is not None:
                         for layer in layers_meta:
                             if str(layer.get("layer_id")) == str(layer_id):
-                                target_lrc = Path(str(layer.get("path", out_lrc)))
+                                resolved_layer = _safe_resolve(str(layer.get("path", "")), root)
+                                if resolved_layer is not None:
+                                    target_lrc = resolved_layer
                                 break
                     target_lrc.parent.mkdir(parents=True, exist_ok=True)
                     target_lrc.write_text(str(lrc_text), encoding="utf-8")

@@ -226,8 +226,11 @@ class ReviewAPIMixin:
             self._send_error("Invalid artifact directory", 400)
             return
 
-        # Sanitize filename (no path components)
+        # Sanitize filename (no path components) and restrict to image extensions
         clean_name = Path(filename).name
+        if Path(clean_name).suffix.lower() not in {".jpg", ".jpeg", ".png", ".webp"}:
+            self._send_error("Forbidden frame file type", 403)
+            return
         frame_path = art_path / "frames" / clean_name
         if not frame_path.exists():
             # Check directly in art_path

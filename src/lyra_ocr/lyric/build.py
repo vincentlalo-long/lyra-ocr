@@ -779,6 +779,13 @@ def build_lrc_from_artifacts(
             reference_lines = [l.text for l in ref_bundle.lines]
             reference_source = ref_bundle.source or ("lrclib" if reference_lines else "")
 
+    cfg_meta = manifest.get("config") if isinstance(manifest.get("config"), dict) else {}
+    try:
+        sample_fps = float(cfg_meta.get("sample_fps") or 0.0)
+    except (TypeError, ValueError):
+        sample_fps = 0.0
+    sample_interval_ms = int(1000 / max(0.1, sample_fps)) if sample_fps > 0 else 1000
+
     cues, skipped = select_cues(
         tracks,
         human_labels,
@@ -787,6 +794,7 @@ def build_lrc_from_artifacts(
         correct_method=correct_method,
         frame_width=frame_width,
         frame_height=frame_height,
+        sample_interval_ms=sample_interval_ms,
         config=correction_cfg,
         reference_lines=reference_lines or None,
         reference_bundle=ref_bundle,
@@ -1169,6 +1177,6 @@ def build_lrc_from_video(
         title=eff_title or None,
         artist=eff_artist or None,
         source_url=source_url,
-        force=True,
+        force=effective_force,
         **build_kwargs,
     )

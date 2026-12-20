@@ -171,8 +171,16 @@ def evaluate_synced_reference(
     if not cues or not reference_lrc:
         return {"scorable": False, "status": "empty"}
 
-    norm_cues = [(c.start_ms, normalize_text_for_eval(c.text)) for c in cues if c.text.strip()]
-    norm_refs = [(t, normalize_text_for_eval(s)) for t, s in reference_lrc if s.strip()]
+    norm_cues = [
+        (c.start_ms, n)
+        for c in cues
+        if (n := normalize_text_for_eval(c.text))
+    ]
+    norm_refs = [
+        (t, n)
+        for t, s in reference_lrc
+        if (n := normalize_text_for_eval(s))
+    ]
 
     if not norm_cues or not norm_refs:
         return {"scorable": False, "status": "empty"}

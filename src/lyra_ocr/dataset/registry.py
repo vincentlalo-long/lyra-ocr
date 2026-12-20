@@ -193,17 +193,25 @@ def sync_entry(
             "config_hash": "",
         }
         videos = data.get("videos", [])
+        result_entry = entry
         for i, v in enumerate(videos):
             if v.get("video_id") == video_id:
-                entry["split"] = v.get("split", split)
-                entry["language"] = v.get("language", language)
-                videos[i] = entry
+                merged = {
+                    **v,
+                    **entry,
+                    "split": v.get("split", split),
+                    "language": v.get("language", language),
+                    "title": title or v.get("title", ""),
+                    "channel": channel or v.get("channel", ""),
+                }
+                videos[i] = merged
+                result_entry = merged
                 break
         else:
             videos.append(entry)
         data["videos"] = videos
         _write_manifest(manifest, data)
-    return entry
+    return result_entry
 
 
 def upsert_video(
@@ -235,15 +243,18 @@ def upsert_video(
             "split": existing.get("split", split),
             "duration": duration if duration is not None else existing.get("duration"),
         }
+        result_entry = entry
         for i, v in enumerate(videos):
             if v.get("video_id") == video_id:
-                videos[i] = {**v, **entry}
+                merged = {**v, **entry}
+                videos[i] = merged
+                result_entry = merged
                 break
         else:
             videos.append(entry)
         data["videos"] = videos
         _write_manifest(manifest, data)
-    return entry
+    return result_entry
 
 
 def get_video(workspace_root: Path, name: str, video_id: str) -> dict[str, Any]:

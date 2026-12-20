@@ -5,12 +5,29 @@ from __future__ import annotations
 import json
 import mimetypes
 import sys
+import urllib.parse
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from typing import Any, Optional
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
+
+
+def _allowed_cors_origin(origin: str, server_address: tuple[Any, ...] | None) -> Optional[str]:
+    """Allow CORS only for loopback origins matching the local review server."""
+    if not origin:
+        return None
+    try:
+        parsed = urllib.parse.urlparse(origin)
+    except ValueError:
+        return None
+    if parsed.scheme != "http" or parsed.hostname not in ("127.0.0.1", "localhost", "::1"):
+        return None
+    if server_address and len(server_address) >= 2 and isinstance(server_address[1], int):
+        if parsed.port not in (None, server_address[1]):
+            return None
+    return origin
 
 
 def _safe_resolve(path_str: str, base_dir: Path | None = None) -> Optional[Path]:
@@ -33,14 +50,21 @@ class ReviewHandlerBase(BaseHTTPRequestHandler):
 
     server_version = "LyraReviewServer/1.0"
 
+    def _send_cors_headers(self) -> None:
+        origin = self.headers.get("Origin", "").strip()
+        allowed = _allowed_cors_origin(origin, getattr(self.server, "server_address", None))
+        if allowed:
+            self.send_header("Access-Control-Allow-Origin", allowed)
+            self.send_header("Vary", "Origin")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+
     def _send_json(self, data: Any, status: int = 200) -> None:
         payload = json.dumps(data, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(payload)))
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self._send_cors_headers()
         self.end_headers()
         self.wfile.write(payload)
 
@@ -49,9 +73,7 @@ class ReviewHandlerBase(BaseHTTPRequestHandler):
 
     def do_OPTIONS(self) -> None:
         self.send_response(HTTPStatus.NO_CONTENT)
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self._send_cors_headers()
         self.end_headers()
 
     def _workspace_root(self) -> Path:
@@ -61,13 +83,19 @@ class ReviewHandlerBase(BaseHTTPRequestHandler):
         return getattr(self.server, "job_queue", None)
 
     def _read_json_body(self) -> Optional[dict[str, Any]]:
-        length = int(self.headers.get("Content-Length", 0))
+        try:
+            length = int(self.headers.get("Content-Length", 0))
+        except (TypeError, ValueError):
+            return None
+        if length < 0:
+            return None
         if length == 0:
             return {}
         try:
-            return json.loads(self.rfile.read(length).decode("utf-8"))
-        except json.JSONDecodeError:
+            parsed = json.loads(self.rfile.read(length).decode("utf-8"))
+        except (json.JSONDecodeError, UnicodeDecodeError):
             return None
+        return parsed if isinstance(parsed, dict) else None
 
     def _handle_static_file(self, req_path: str) -> None:
         """Serve static files from STATIC_DIR."""

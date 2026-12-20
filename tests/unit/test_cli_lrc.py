@@ -161,3 +161,35 @@ def test_cli_lrc_requires_video_or_artifacts(capsys: pytest.CaptureFixture[str])
     err = capsys.readouterr().err
     assert "Either a video positional argument or --artifacts must be provided." in err
 
+
+def test_cli_identify_defaults_to_all_frames_and_build_lrc_from_video_respects_force_false(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from unittest.mock import MagicMock
+    from lyra_ocr.lyric.build import build_lrc_from_video
+
+    captured = {}
+
+    def fake_run_smoke(args):
+        captured["sample_frames"] = args.sample_frames
+        return 0
+
+    monkeypatch.setattr("lyra_ocr.cli.run_smoke", fake_run_smoke)
+    assert main(["identify", str(tmp_path / "song.mp4")]) == 0
+    assert captured["sample_frames"] == 0
+    assert main(["smoke", str(tmp_path / "song.mp4")]) == 0
+    assert captured["sample_frames"] == 5
+
+    # build_lrc_from_video(..., force=False) must NOT override effective_force with force=True
+    vid = tmp_path / "song.mp4"
+    vid.write_bytes(b"fake")
+    art = tmp_path / "art"
+    art.mkdir()
+    (art / "tracks.json").write_text("{}", encoding="utf-8")
+    (art / "manifest.json").write_text("{}", encoding="utf-8")
+    mock_from_art = MagicMock(return_value={"ok": True})
+    monkeypatch.setattr("lyra_ocr.lyric.build.build_lrc_from_artifacts", mock_from_art)
+
+    build_lrc_from_video(vid, tmp_path / "song.lrc", artifacts_dir=art, force=False)
+    assert mock_from_art.call_args.kwargs["force"] is False
+
