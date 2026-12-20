@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -9,7 +10,10 @@ from typing import Any
 import cv2
 import numpy as np
 
-from .runtime import RuntimeConfig, rapidocr_params, resolve_runtime
+from .runtime import RuntimeConfig, cpu_fallback_runtime, rapidocr_params, resolve_runtime
+
+logger = logging.getLogger(__name__)
+_MULTILINE_SPLIT_MIN_HEIGHT_PX = 52.0
 
 
 @dataclass
@@ -119,13 +123,13 @@ def split_multiline_crop_quads(
             continue
 
         w, h = _quad_dimensions(pts)
-        if h < 52.0 or h <= 0.0 or (w / h) >= 12.0:
+        if h < _MULTILINE_SPLIT_MIN_HEIGHT_PX or h <= 0.0 or (w / h) >= 12.0:
             out_quads.append(quad)
             out_scores.append(score)
             continue
 
         crop = crop_quad(frame, pts.tolist())
-        if crop is None or crop.size == 0 or crop.shape[0] < 52 or crop.shape[1] < 4:
+        if crop is None or crop.size == 0 or crop.shape[0] < int(_MULTILINE_SPLIT_MIN_HEIGHT_PX) or crop.shape[1] < 4:
             out_quads.append(quad)
             out_scores.append(score)
             continue
@@ -183,11 +187,20 @@ class TextDetector:
             raise ImportError("rapidocr>=3.0 is required. Install via pip install rapidocr") from exc
 
         self._runtime = runtime or resolve_runtime()
+        extra_params = dict(kwargs.pop("params")) if "params" in kwargs else {}
         params: dict[str, Any] = rapidocr_params(self._runtime, use_det=True, use_rec=False)
-        if "params" in kwargs:
-            params.update(kwargs.pop("params"))
+        params.update(extra_params)
 
-        self._engine = RapidOCR(params=params, **kwargs)
+        try:
+            self._engine = RapidOCR(params=params, **kwargs)
+        except Exception as exc:
+            if not self._runtime.use_cuda:
+                raise
+            logger.warning("CUDA TextDetector init failed (%s); falling back to CPU", exc)
+            self._runtime = cpu_fallback_runtime(self._runtime)
+            cpu_params = rapidocr_params(self._runtime, use_det=True, use_rec=False)
+            cpu_params.update(extra_params)
+            self._engine = RapidOCR(params=cpu_params, **kwargs)
 
     def runtime_info(self) -> dict[str, Any]:
         """Effective execution providers reported by the ONNX sessions.
@@ -225,12 +238,17 @@ class TextDetector:
             return []
 
         quads = [np.asarray(pts, dtype=np.float32) for pts in boxes]
+        has_scores = scores is not None and len(scores) > 0
         score_list = [
-            round(float(scores[i]), 4) if scores and i < len(scores) else 1.0
+            round(float(scores[i]), 4) if has_scores and i < len(scores) else 1.0
             for i in range(len(quads))
         ]
 
-        has_tall = any(_quad_dimensions(q)[1] >= 52.0 for q in quads if q.shape == (4, 2))
+        has_tall = any(
+            _quad_dimensions(q)[1] >= _MULTILINE_SPLIT_MIN_HEIGHT_PX
+            for q in quads
+            if q.shape == (4, 2)
+        )
         if has_tall:
             frame_bgr = image if isinstance(image, np.ndarray) else cv2.imread(str(image))
             if frame_bgr is not None:

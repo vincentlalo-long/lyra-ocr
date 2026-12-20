@@ -156,22 +156,29 @@ def test_process_detections_hangul_does_not_call_latin_fallback_or_visual_spacin
     det = Detection(polygon=[[10, 10], [190, 10], [190, 50], [10, 50]], bbox=[10, 10, 190, 50], score=0.95)
     lines = engine.process_detections(frame, [det])
     assert lines[0].script == "hangul"
-    assert "korean_PP-OCRv5_rec_mobile" in requested_models
+    assert requested_models == [OCREngine.DEFAULT_MODEL]
     assert "latin_PP-OCRv5_rec_mobile" not in requested_models
     assert spacing_called is False
 
 
 @pytest.mark.parametrize(
-    ("text", "expected_script", "expected_model"),
+    ("text", "expected_script"),
     [
-        ("สวัสดีครับ", "thai", "th_PP-OCRv5_rec_mobile"),
-        ("Привет мир", "cyrillic", "cyrillic_PP-OCRv5_rec_mobile"),
-        ("مرحبا بالعالم", "arabic", "arabic_PP-OCRv5_rec_mobile"),
+        ("สวัสดีครับ", "thai"),
+        ("Привет мир", "cyrillic"),
+        ("مرحبا بالعالم", "arabic"),
     ],
 )
-def test_process_detections_non_latin_routes_to_script_fallback(monkeypatch, text, expected_script, expected_model):
+def test_process_detections_non_latin_keeps_single_model_and_skips_visual_spacing(
+    monkeypatch, text, expected_script
+):
     requested_models = []
-    monkeypatch.setattr("lyra_ocr.ocr.engine.reconstruct_visual_word_spaces", lambda crop, txt, thresholds=None: (_ for _ in ()).throw(AssertionError("visual spacing must not run for non-Latin")))
+    monkeypatch.setattr(
+        "lyra_ocr.ocr.engine.reconstruct_visual_word_spaces",
+        lambda crop, txt, thresholds=None: (_ for _ in ()).throw(
+            AssertionError("visual spacing must not run for non-Latin")
+        ),
+    )
 
     engine = OCREngine.__new__(OCREngine)
     engine._default_model = OCREngine.DEFAULT_MODEL
@@ -188,8 +195,64 @@ def test_process_detections_non_latin_routes_to_script_fallback(monkeypatch, tex
     det = Detection(polygon=[[10, 10], [190, 10], [190, 50], [10, 50]], bbox=[10, 10, 190, 50], score=0.95)
     lines = engine.process_detections(frame, [det])
     assert lines[0].script == expected_script
-    assert lines[0].model_id == expected_model
-    assert requested_models == [expected_model]
+    assert lines[0].model_id == OCREngine.DEFAULT_MODEL
+    # Only the single unified model is used (Soft B&W retry), no secondary fallback models
+    assert requested_models == [OCREngine.DEFAULT_MODEL]
+
+
+def test_numpy_array_scores_and_txts_handled_without_value_error():
+    from lyra_ocr.ocr.detect import TextDetector
+
+    class _ArrayRecOut:
+        txts = np.array(["hello", "world"])
+        scores = np.array([0.91, 0.88])
+
+    engine = _make_engine()
+    stub = engine._models[OCREngine.DEFAULT_MODEL]
+    stub.recognize_txt = lambda crops: _ArrayRecOut()
+    engine._models[OCREngine.DEFAULT_MODEL] = lambda crop: _ArrayRecOut()
+
+    crop = np.full((24, 80, 3), 200, dtype=np.uint8)
+    txt, score, _ = engine.recognize_crop(crop)
+    assert txt == "hello"
+    assert score == 0.91
+
+    # Also verify TextDetector.detect with numpy array scores
+    det = TextDetector.__new__(TextDetector)
+    class _ArrayDetOut:
+        boxes = np.array([[[10, 10], [100, 10], [100, 40], [10, 40]], [[10, 50], [100, 50], [100, 80], [10, 80]]])
+        scores = np.array([0.95, 0.87])
+    det._engine = lambda img: _ArrayDetOut()
+    dets = det.detect(np.zeros((100, 120, 3), dtype=np.uint8))
+    assert len(dets) == 2
+    assert [d.score for d in dets] == [0.95, 0.87]
+
+
+def test_cuda_init_failure_falls_back_to_cpu(monkeypatch):
+    from unittest.mock import MagicMock
+    from lyra_ocr.ocr.detect import TextDetector
+    from lyra_ocr.ocr.runtime import RuntimeConfig
+
+    cuda_rt = RuntimeConfig(request="cuda", device="cuda", use_cuda=True, providers=("CUDAExecutionProvider", "CPUExecutionProvider"))
+    calls = []
+
+    def fake_rapidocr(params=None, **kwargs):
+        calls.append(bool((params or {}).get("EngineConfig.onnxruntime.use_cuda")))
+        if (params or {}).get("EngineConfig.onnxruntime.use_cuda"):
+            raise RuntimeError("cuDNN init failed")
+        return MagicMock()
+
+    monkeypatch.setattr("rapidocr.RapidOCR", fake_rapidocr)
+    det = TextDetector(runtime=cuda_rt)
+    assert det._runtime.use_cuda is False
+    assert det._runtime.device == "cpu"
+    assert calls == [True, False]
+
+    calls.clear()
+    eng = OCREngine(runtime=cuda_rt)
+    assert eng._runtime.use_cuda is False
+    assert eng._runtime.device == "cpu"
+    assert calls == [True, False]
 
 
 def test_recognize_crop_and_crops_report_default_model_on_fallback():

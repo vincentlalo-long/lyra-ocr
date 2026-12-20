@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import logging
+import time
 import unicodedata
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -11,9 +13,13 @@ import cv2
 import numpy as np
 
 from lyra_ocr.config import DEFAULT_OCR_PREPROCESS_THRESHOLDS, OcrPreprocessThresholds
+from lyra_ocr.lang_lm import detect_coarse_script
 
 from .detect import Detection, crop_quad
-from .runtime import RuntimeConfig, rapidocr_params, resolve_runtime
+from .runtime import RuntimeConfig, cpu_fallback_runtime, rapidocr_params, resolve_runtime
+
+logger = logging.getLogger(__name__)
+_MODEL_FAIL_COOLDOWN_SEC = 60.0
 
 
 @dataclass
@@ -83,67 +89,8 @@ def normalize_text(text: str, form: str = "NFC") -> str:
 
 
 def detect_script(text: str) -> str:
-    """Classify the dominant script of a text string."""
-    if not text or not text.strip():
-        return "empty"
-
-    has_kana = False
-    has_hangul = False
-    has_thai = False
-    has_cyrillic = False
-    has_arabic = False
-    has_devanagari = False
-    has_greek = False
-    has_cjk = False
-    has_latin = False
-
-    for ch in text:
-        code = ord(ch)
-        # Hiragana: 0x3040-0x309F, Katakana: 0x30A0-0x30FF
-        if (0x3040 <= code <= 0x309F) or (0x30A0 <= code <= 0x30FF):
-            has_kana = True
-        # Hangul Syllables & Jamo: 0xAC00-0xD7AF, 0x1100-0x11FF, 0x3130-0x318F
-        elif (0xAC00 <= code <= 0xD7AF) or (0x1100 <= code <= 0x11FF) or (0x3130 <= code <= 0x318F):
-            has_hangul = True
-        # Thai: 0x0E00-0x0E7F
-        elif 0x0E00 <= code <= 0x0E7F:
-            has_thai = True
-        # Cyrillic: 0x0400-0x04FF
-        elif 0x0400 <= code <= 0x04FF:
-            has_cyrillic = True
-        # Arabic: 0x0600-0x06FF
-        elif 0x0600 <= code <= 0x06FF:
-            has_arabic = True
-        # Devanagari: 0x0900-0x097F
-        elif 0x0900 <= code <= 0x097F:
-            has_devanagari = True
-        # Greek: 0x0370-0x03FF
-        elif 0x0370 <= code <= 0x03FF:
-            has_greek = True
-        # CJK Unified Ideographs: 0x4E00-0x9FFF, Extension A: 0x3400-0x4DBF
-        elif (0x4E00 <= code <= 0x9FFF) or (0x3400 <= code <= 0x4DBF):
-            has_cjk = True
-        # Latin (Basic + Latin-1/Extended-A/B + Extended Additional)
-        elif ((0x0041 <= code <= 0x024F) or (0x1E00 <= code <= 0x1EFF)) and ch.isalpha():
-            has_latin = True
-
-    if has_kana or (has_cjk and not has_latin):
-        return "japan"
-    if has_hangul:
-        return "hangul"
-    if has_thai:
-        return "thai"
-    if has_cyrillic:
-        return "cyrillic"
-    if has_arabic:
-        return "arabic"
-    if has_devanagari:
-        return "devanagari"
-    if has_greek:
-        return "greek"
-    if has_cjk and has_latin:
-        return "mixed"
-    return "latin"
+    """Classify the dominant script of a text string via shared script classifier."""
+    return detect_coarse_script(text)
 
 
 def _compute_border_fg_distance(
@@ -478,16 +425,9 @@ SUPPORTED_REC_MODELS: dict[str, tuple[str, str, str]] = {
     "arabic_PP-OCRv5_rec_mobile": ("PPOCRV5", "ARABIC", "MOBILE"),
 }
 
-SCRIPT_FALLBACK_MODELS: dict[str, str] = {
-    "hangul": "korean_PP-OCRv5_rec_mobile",
-    "thai": "th_PP-OCRv5_rec_mobile",
-    "cyrillic": "cyrillic_PP-OCRv5_rec_mobile",
-    "arabic": "arabic_PP-OCRv5_rec_mobile",
-}
-
 
 class OCREngine:
-    """Text recognition engine supporting multiple REC models and script routing."""
+    """Text recognition engine using a single unified REC model with an explicit model registry."""
 
     DEFAULT_MODEL = "PP-OCRv6_rec_small"
 
@@ -508,9 +448,19 @@ class OCREngine:
         self._preprocess_thresholds = preprocess_thresholds or DEFAULT_OCR_PREPROCESS_THRESHOLDS
         # Registry mapping model_id -> RapidOCR instance
         self._models: dict[str, Any] = {}
+        # Cooldown map (model_id -> monotonic timestamp of last load failure) to avoid
+        # permanently poisoning _models on transient errors while preventing per-box retries.
+        self._failed_models: dict[str, float] = {}
 
-        # Pre-initialize default unified model
-        self._models[self.DEFAULT_MODEL] = RapidOCR(params=self._rec_params())
+        # Pre-initialize default unified model (with CPU fallback if CUDA init fails)
+        try:
+            self._models[self.DEFAULT_MODEL] = RapidOCR(params=self._rec_params())
+        except Exception as exc:
+            if not self._runtime.use_cuda:
+                raise
+            logger.warning("CUDA OCREngine init failed (%s); falling back to CPU", exc)
+            self._runtime = cpu_fallback_runtime(self._runtime)
+            self._models[self.DEFAULT_MODEL] = RapidOCR(params=self._rec_params())
 
     def _rec_params(self) -> dict[str, Any]:
         """Recognition-only RapidOCR params with batching and runtime settings."""
@@ -539,6 +489,13 @@ class OCREngine:
         if spec is None:
             return self._models[self.DEFAULT_MODEL]
 
+        failed_map = getattr(self, "_failed_models", None)
+        now = time.monotonic()
+        if failed_map is not None:
+            last_fail = failed_map.get(model_id)
+            if last_fail is not None and (now - last_fail) < _MODEL_FAIL_COOLDOWN_SEC:
+                return self._models[self.DEFAULT_MODEL]
+
         from rapidocr import LangRec, ModelType, OCRVersion, RapidOCR
 
         ocr_ver_attr, lang_attr, model_type_attr = spec
@@ -553,11 +510,14 @@ class OCREngine:
         try:
             engine = RapidOCR(params=params)
             self._models[model_id] = engine
+            if failed_map is not None:
+                failed_map.pop(model_id, None)
             return engine
-        except Exception:
-            fallback = self._models[self.DEFAULT_MODEL]
-            self._models[model_id] = fallback
-            return fallback
+        except Exception as exc:
+            logger.warning("Failed to load OCR model '%s' (%s); falling back to default", model_id, exc)
+            if failed_map is not None:
+                failed_map[model_id] = now
+            return self._models[self.DEFAULT_MODEL]
 
     def _resolve_actual_model_id(self, chosen_model: str, engine: Any) -> str:
         """Return DEFAULT_MODEL when _get_model fell back to the cached default instance."""
@@ -605,11 +565,11 @@ class OCREngine:
         txts = getattr(out, "txts", None)
         scores = getattr(out, "scores", None)
 
-        if not txts or len(txts) == 0:
+        if txts is None or len(txts) == 0:
             return "", 0.0, actual_model
 
         text_raw = str(txts[0])
-        score = round(float(scores[0]), 4) if scores and len(scores) > 0 else 0.0
+        score = round(float(scores[0]), 4) if scores is not None and len(scores) > 0 else 0.0
         return text_raw, score, actual_model
 
     def recognize_crop_with_char_confs(
@@ -640,11 +600,11 @@ class OCREngine:
 
         txts = getattr(out, "txts", None)
         scores = getattr(out, "scores", None)
-        if not txts or len(txts) == 0:
+        if txts is None or len(txts) == 0:
             return "", 0.0, [], actual_model
 
         text_raw = str(txts[0])
-        score = round(float(scores[0]), 4) if scores and len(scores) > 0 else 0.0
+        score = round(float(scores[0]), 4) if scores is not None and len(scores) > 0 else 0.0
         char_confs: list[tuple[str, float]] = []
         word_results = getattr(out, "word_results", None)
         if word_results and len(word_results) > 0:
@@ -691,8 +651,10 @@ class OCREngine:
             return results
 
         out = engine.recognize_txt([crop for _, crop in valid])
-        txts = getattr(out, "txts", None) or ()
-        scores = getattr(out, "scores", None) or ()
+        raw_txts = getattr(out, "txts", None)
+        raw_scores = getattr(out, "scores", None)
+        txts = () if raw_txts is None else raw_txts
+        scores = () if raw_scores is None else raw_scores
 
         for pos, (original_idx, _crop) in enumerate(valid):
             text = str(txts[pos]) if pos < len(txts) else ""
@@ -733,43 +695,6 @@ class OCREngine:
             text_norm = normalize_text(text_raw, form="NFC")
             script = detect_script(text_norm)
 
-            if script == "latin":
-                needs_alt = (
-                    len(text_norm) >= cfg.latin_alt_min_unspaced_len and " " not in text_norm
-                ) or (conf < cfg.fallback_min_confidence)
-                if needs_alt and used_model != "latin_PP-OCRv5_rec_mobile":
-                    try:
-                        alt_raw, alt_conf, alt_model = self.recognize_crop(
-                            crop,
-                            model_id="latin_PP-OCRv5_rec_mobile",
-                        )
-                        if alt_raw and alt_model == "latin_PP-OCRv5_rec_mobile":
-                            alt_norm = normalize_text(alt_raw, form="NFC")
-                            if (" " not in text_norm and " " in alt_norm) or (alt_conf > conf):
-                                text_raw = alt_raw
-                                text_norm = alt_norm
-                                conf = alt_conf
-                                used_model = alt_model
-                                script = detect_script(text_norm)
-                    except Exception:
-                        pass
-            elif script in SCRIPT_FALLBACK_MODELS and conf < cfg.fallback_min_confidence:
-                alt_model_id = SCRIPT_FALLBACK_MODELS[script]
-                if used_model != alt_model_id:
-                    try:
-                        alt_raw, alt_conf, alt_model = self.recognize_crop(
-                            crop,
-                            model_id=alt_model_id,
-                        )
-                        if alt_raw and alt_model == alt_model_id and alt_conf > conf:
-                            text_raw = alt_raw
-                            text_norm = normalize_text(alt_raw, form="NFC")
-                            conf = alt_conf
-                            used_model = alt_model
-                            script = detect_script(text_norm)
-                    except Exception:
-                        pass
-
             has_crop = crop is not None and getattr(crop, "size", 0) > 0
             is_multicolor = has_crop and has_multicolor_strokes(crop, thresholds=cfg)
             if has_crop and (conf < cfg.fallback_min_confidence or is_multicolor):
@@ -793,8 +718,8 @@ class OCREngine:
                         conf = bw_conf
                         used_model = bw_model
                         script = detect_script(text_norm)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.debug("Soft B&W retry failed for crop: %s", exc)
 
             if script == "latin":
                 spaced = reconstruct_visual_word_spaces(crop, text_norm, thresholds=cfg)

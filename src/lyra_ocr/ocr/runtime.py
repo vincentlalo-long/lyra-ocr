@@ -10,7 +10,8 @@ from __future__ import annotations
 
 import logging
 import os
-from dataclasses import dataclass
+import threading
+from dataclasses import dataclass, replace
 
 logger = logging.getLogger(__name__)
 
@@ -20,6 +21,7 @@ DEFAULT_REC_BATCH_SIZE = 8
 DEFAULT_CUDNN_CONV_ALGO_SEARCH = "HEURISTIC"
 
 _preload_attempted = False
+_preload_lock = threading.Lock()
 
 
 @dataclass(frozen=True)
@@ -54,20 +56,24 @@ def _preload_dlls(ort) -> None:
     global _preload_attempted
     if _preload_attempted:
         return
-    _preload_attempted = True
-
-    preload = getattr(ort, "preload_dlls", None)
-    if preload is None:
-        return
-    try:
-        preload(cuda=True, cudnn=True)
-    except TypeError:
+    with _preload_lock:
+        if _preload_attempted:
+            return
         try:
-            preload()
-        except Exception as exc:  # noqa: BLE001 - accelerator is optional
-            logger.debug("onnxruntime.preload_dlls() failed: %s", exc)
-    except Exception as exc:  # noqa: BLE001 - accelerator is optional
-        logger.debug("onnxruntime.preload_dlls(cuda=True, cudnn=True) failed: %s", exc)
+            preload = getattr(ort, "preload_dlls", None)
+            if preload is None:
+                return
+            try:
+                preload(cuda=True, cudnn=True)
+            except TypeError:
+                try:
+                    preload()
+                except Exception as exc:  # noqa: BLE001 - accelerator is optional
+                    logger.debug("onnxruntime.preload_dlls() failed: %s", exc)
+            except Exception as exc:  # noqa: BLE001 - accelerator is optional
+                logger.debug("onnxruntime.preload_dlls(cuda=True, cudnn=True) failed: %s", exc)
+        finally:
+            _preload_attempted = True
 
 
 def available_providers() -> list[str]:
@@ -160,6 +166,16 @@ def rapidocr_params(runtime: RuntimeConfig, *, use_det: bool, use_rec: bool) -> 
         ),
         "Rec.rec_batch_num": runtime.rec_batch_size,
     }
+
+
+def cpu_fallback_runtime(runtime: RuntimeConfig) -> RuntimeConfig:
+    """Return a CPU-only copy of ``runtime`` for graceful fallback on CUDA init failure."""
+    return replace(
+        runtime,
+        device="cpu",
+        use_cuda=False,
+        providers=tuple(p for p in runtime.providers if p != "CUDAExecutionProvider"),
+    )
 
 
 def runtime_report(runtime: RuntimeConfig, providers: list[str] | None = None) -> dict:

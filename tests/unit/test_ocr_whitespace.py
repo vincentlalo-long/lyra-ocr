@@ -77,7 +77,7 @@ def test_reconstruct_visual_word_spaces_skips_cjk():
     assert reconstructed == "千本桜夜ニ紛レ"
 
 
-def test_process_detections_dual_recognizer_fallback_and_whitespace():
+def test_process_detections_single_model_no_latin_fallback_and_keeps_high_conf():
     engine = OCREngine(default_model="PP-OCRv6_rec_small")
     img = np.zeros((100, 300, 3), dtype=np.uint8)
     det = Detection(
@@ -86,41 +86,46 @@ def test_process_detections_dual_recognizer_fallback_and_whitespace():
         score=0.9,
     )
 
-    # Mock recognize_crops to return collapsed latin text
+    # High-confidence unspaced Latin word must stay on the single default model
+    # without invoking any secondary recognizer.
     with patch.object(
         engine,
         "recognize_crops",
-        return_value=[("sonokodouwa", 0.85, "PP-OCRv6_rec_small")],
-    ), patch.object(
-        engine,
-        "recognize_crop",
-        return_value=("sono kodou wa", 0.94, "latin_PP-OCRv5_rec_mobile"),
-    ) as mock_rec_crop:
+        return_value=[("Senbonzakura", 0.98, "PP-OCRv6_rec_small")],
+    ), patch.object(engine, "recognize_crop") as mock_rec_crop:
         lines = engine.process_detections(img, [det])
 
         assert len(lines) == 1
         line = lines[0]
-        # Verified fallback occurred
-        assert mock_rec_crop.called
-        assert "sono kodou wa" in line.text_norm
-        assert line.confidence == 0.94
-        assert line.model_id == "latin_PP-OCRv5_rec_mobile"
+        assert not mock_rec_crop.called
+        assert line.text_norm == "Senbonzakura"
+        assert line.confidence == 0.98
+        assert line.model_id == "PP-OCRv6_rec_small"
 
 
-def test_get_model_offline_fallback_cached_once():
+def test_get_model_offline_fallback_cooldown_does_not_poison_cache():
     engine = OCREngine(default_model="PP-OCRv6_rec_small")
-    # latin_PP-OCRv5_rec_mobile not yet in _models
     assert "latin_PP-OCRv5_rec_mobile" not in engine._models
 
     with patch("rapidocr.RapidOCR", side_effect=RuntimeError("weights unavailable")) as mock_rapid:
         model1 = engine._get_model("latin_PP-OCRv5_rec_mobile")
         assert model1 is engine._models[engine.DEFAULT_MODEL]
         assert mock_rapid.call_count == 1
+        # Must NOT poison self._models permanently
+        assert "latin_PP-OCRv5_rec_mobile" not in engine._models
 
-        # Second call must reuse cached fallback without invoking RapidOCR constructor again
+        # Second immediate call within cooldown reuses fallback without retrying RapidOCR
         model2 = engine._get_model("latin_PP-OCRv5_rec_mobile")
         assert model2 is engine._models[engine.DEFAULT_MODEL]
         assert mock_rapid.call_count == 1
+
+    # Once cooldown expires, a subsequent call can load the model cleanly
+    engine._failed_models["latin_PP-OCRv5_rec_mobile"] = 0.0
+    sentinel = object()
+    with patch("rapidocr.RapidOCR", return_value=sentinel) as mock_rapid_ok:
+        model3 = engine._get_model("latin_PP-OCRv5_rec_mobile")
+        assert model3 is sentinel
+        assert mock_rapid_ok.call_count == 1
 
 
 def test_reconstruct_visual_word_spaces_splits_one_letter_boundary_word():
@@ -229,16 +234,16 @@ def test_process_detections_retries_soft_bw_when_conf_below_threshold():
         score=0.95,
     )
 
-    # Case 1: Latin line where mobile fallback still has conf < 0.88 -> Soft B&W retry wins
+    # Case 1: Low-conf Latin line -> single Soft B&W retry with same default model wins
     seen_crops: list[np.ndarray] = []
     seen_skip_flags: list[bool] = []
+    seen_models: list[str | None] = []
 
     def fake_rec_crop(crop, model_id=None, *, skip_preprocess: bool = False):
         seen_crops.append(crop)
         seen_skip_flags.append(skip_preprocess)
-        if len(seen_crops) == 1:
-            return ("mobarak", 0.72, "latin_PP-OCRv5_rec_mobile")
-        return ("mabataki", 0.93, "latin_PP-OCRv5_rec_mobile")
+        seen_models.append(model_id)
+        return ("mabataki", 0.93, "PP-OCRv6_rec_small")
 
     with patch.object(
         engine,
@@ -248,11 +253,12 @@ def test_process_detections_retries_soft_bw_when_conf_below_threshold():
         lines = engine.process_detections(img, [det])
 
     assert len(lines) == 1
-    assert len(seen_crops) == 2
-    assert seen_skip_flags == [False, True]
-    # Second call received the 3-channel soft B&W crop (upscaled/padded, dark bg)
-    assert seen_crops[1].shape[2] == 3
-    assert int(seen_crops[1][0, 0, 0]) <= 5
+    assert len(seen_crops) == 1
+    assert seen_skip_flags == [True]
+    assert seen_models == ["PP-OCRv6_rec_small"]
+    # Soft B&W call received the 3-channel soft B&W crop (upscaled/padded, dark bg)
+    assert seen_crops[0].shape[2] == 3
+    assert int(seen_crops[0][0, 0, 0]) <= 5
     assert lines[0].text_norm == "mabataki"
     assert lines[0].confidence == 0.93
 

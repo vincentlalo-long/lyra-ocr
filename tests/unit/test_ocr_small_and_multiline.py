@@ -109,7 +109,6 @@ def test_soft_bw_retry_skips_double_preprocessing(monkeypatch):
     engine._preprocess_thresholds = OcrPreprocessThresholds(soft_bw_skip_repreprocess=True)
     engine._models = {
         OCREngine.DEFAULT_MODEL: lambda img: _StubRec("hikan", 0.70),
-        "latin_PP-OCRv5_rec_mobile": lambda img: _StubRec("hikan", 0.70),
     }
     engine.recognize_crops = lambda crops, model_id=None: [("hikan", 0.70, OCREngine.DEFAULT_MODEL)]
 
@@ -117,11 +116,11 @@ def test_soft_bw_retry_skips_double_preprocessing(monkeypatch):
     frame[15:45, 20:180] = 240
     det = Detection(polygon=[[10, 10], [190, 10], [190, 50], [10, 50]], bbox=[10, 10, 190, 50], score=0.95)
     engine.process_detections(frame, [det])
-    # Latin fallback calls preprocess once; soft B&W retry must skip preprocess (still 1 call)
-    assert len(calls) == 1
+    # Single unified model: soft B&W retry skips preprocess (0 calls)
+    assert len(calls) == 0
 
-    # A/B toggle soft_bw_skip_repreprocess=False restores old behavior (2 calls)
+    # A/B toggle soft_bw_skip_repreprocess=False runs preprocess on the soft B&W retry (1 call)
     calls.clear()
     engine._preprocess_thresholds = OcrPreprocessThresholds(soft_bw_skip_repreprocess=False)
     engine.process_detections(frame, [det])
-    assert len(calls) == 2
+    assert len(calls) == 1
