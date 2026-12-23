@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import ctypes
 import hashlib
 import json
 import logging
+import os
 import re
+import sys
 import threading
 import unicodedata
 from collections import Counter
@@ -208,6 +211,46 @@ def is_asr_compatible_layer(layer_lang: str, vocal_lang: str | None) -> bool:
         and not norm_vocal.endswith("-latn")
         and _normalize_whisper_lang(norm_vocal) is not None
     )
+
+
+_CUDA_PRELOAD_LOCK = threading.Lock()
+_cuda_libs_preloaded = False
+
+
+def _preload_ctranslate2_cuda_libs() -> None:
+    """Preload pip-installed CUDA 12/cuDNN 9 shared libraries for CTranslate2 on Linux.
+
+    When PyTorch installs CUDA 13 wheels alongside faster-whisper (which links
+    against CUDA 12 ``libcublas.so.12``), pip's ``nvidia/*/lib`` directories are
+    not on ``LD_LIBRARY_PATH`` by default. Loading them with ``RTLD_GLOBAL``
+    lets CTranslate2 resolve ``libcublas.so.12`` without manual env vars.
+    """
+    global _cuda_libs_preloaded
+    if _cuda_libs_preloaded or sys.platform != "linux":
+        return
+    with _CUDA_PRELOAD_LOCK:
+        if _cuda_libs_preloaded:
+            return
+        _cuda_libs_preloaded = True
+        lib_names = (
+            ("cublas", "libcublasLt.so.12"),
+            ("cublas", "libcublas.so.12"),
+            ("cudnn", "libcudnn_ops.so.9"),
+            ("cudnn", "libcudnn_cnn.so.9"),
+        )
+        rtld_global = getattr(os, "RTLD_GLOBAL", ctypes.RTLD_GLOBAL)
+        for sp in sys.path:
+            nvidia_dir = Path(sp) / "nvidia"
+            if not nvidia_dir.is_dir():
+                continue
+            for subdir, filename in lib_names:
+                candidate = nvidia_dir / subdir / "lib" / filename
+                if candidate.is_file():
+                    try:
+                        ctypes.CDLL(str(candidate), mode=rtld_global)
+                    except OSError:
+                        pass
+            break
 
 
 def _get_lang_detect_model(whisper_cls: type) -> Any:
@@ -616,6 +659,7 @@ def transcribe_audio_words(
                 return retry_segs, (retry_lang or detected_lang)
         return segments, detected_lang
 
+    _preload_ctranslate2_cuda_libs()
     try:
         model = WhisperModel(model_size, device="auto", compute_type="default")
         segments, detected_lang = _transcribe_with_music_fallback(model)
