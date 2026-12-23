@@ -22,7 +22,7 @@ from lyra_ocr.lyric.layer_consolidation import (
     merge_duplicate_layers,
     share_solitary_cross_layer_cues,
 )
-from lyra_ocr.lyric.models import LyricCue
+from lyra_ocr.lyric.models import LyricCue, _word_timing_fits_span
 from lyra_ocr.track import string_similarity
 
 __all__ = [
@@ -398,12 +398,25 @@ def resolve_simultaneous_multiline_cues(
                 total_w = sum(weights)
                 delta_eff = max(max(0, t_end - t_start), len(grp) * eff_stagger_gap)
                 cum_w = 0
-                for cue, w in zip(grp, weights):
-                    cue.start_ms = t_start + int((delta_eff * cum_w) // total_w)
-                    cum_w += w
-                    cue.end_ms = t_start + int((delta_eff * cum_w) // total_w)
-                    if "multiline_staggered" not in cue.qa_flags:
-                        cue.qa_flags = list(cue.qa_flags) + ["multiline_staggered"]
+                timings: list[tuple[int, int]] = []
+                start_ms = t_start
+                for weight in weights:
+                    cum_w += weight
+                    end_ms = t_start + (delta_eff * cum_w) // total_w
+                    timings.append((start_ms, end_ms))
+                    start_ms = end_ms
+
+                # Stagger only if every cue can keep its existing word timings.
+                if all(
+                    _word_timing_fits_span(word, start_ms, end_ms)
+                    for cue, (start_ms, end_ms) in zip(grp, timings)
+                    for word in cue.words
+                ):
+                    for cue, (start_ms, end_ms) in zip(grp, timings):
+                        cue.start_ms = start_ms
+                        cue.end_ms = end_ms
+                        if "multiline_staggered" not in cue.qa_flags:
+                            cue.qa_flags = list(cue.qa_flags) + ["multiline_staggered"]
 
             resolved.extend(grp)
 
@@ -485,6 +498,8 @@ def _should_merge_duplicate_cue(
         and min_dur <= cfg.fade_max_dur_ms
         and _fade_text_matches(existing.text, cue.text, sim, cfg)
     )
+    # The onset comparison spans both cues and needs a common explicit language.
+    cue_lang = cue.lang if cue.lang == existing.lang else ""
     if fade_transition_match and asr_transcript is not None and gap_ms > 0:
         from lyra_ocr.audio.asr import asr_has_new_prefix_onset
 
@@ -492,6 +507,7 @@ def _should_merge_duplicate_cue(
             cue.text,
             cue.start_ms,
             asr_transcript,
+            cue_lang=cue_lang,
             first_start_ms=existing.start_ms,
         ):
             fade_transition_match = False
@@ -528,6 +544,7 @@ def _should_merge_duplicate_cue(
         cue.text,
         cue.start_ms,
         asr_transcript,
+        cue_lang=cue_lang,
         first_start_ms=existing.start_ms,
     )
 
@@ -629,6 +646,12 @@ def dedupe_and_group(
         for idx in range(len(lcues_sorted) - 1):
             curr, next_cue = lcues_sorted[idx], lcues_sorted[idx + 1]
             if next_cue.start_ms > curr.start_ms and curr.end_ms > next_cue.start_ms:
-                curr.end_ms = next_cue.start_ms
+                end_ms = next_cue.start_ms
+                if curr.words and not all(
+                    _word_timing_fits_span(word, curr.start_ms, end_ms) for word in curr.words
+                ):
+                    curr.words = []
+                    curr.qa_flags = [flag for flag in curr.qa_flags if flag not in {"asr_aligned", "asr_word_aligned"}]
+                curr.end_ms = end_ms
 
     return sorted(merged, key=_cue_sort_key)

@@ -2,27 +2,38 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import re
 import unicodedata
 from collections import Counter
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field
 from difflib import SequenceMatcher
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
 from lyra_ocr.audio.forced_align import _tokenize_words
+from lyra_ocr.audio.vad import compute_vocal_activity_profile
 from lyra_ocr.config import ASRAlignmentThresholds, DEFAULT_ASR_ALIGNMENT_THRESHOLDS
 from lyra_ocr.lang import LANGUAGE_PROFILES, get_language_profile
+from lyra_ocr.lyric.models import _word_timing_fits_span
 
 if TYPE_CHECKING:
     from lyra_ocr.lyric.models import LyricCue
     from lyra_ocr.lyric.reference import ReferenceBundle
 
 logger = logging.getLogger(__name__)
+
+_ASR_CACHE_VERSION = 2
+_AUDIO_SAMPLE_RATE = 16000
+_VAD_HOP_MS = 50
+_LANGUAGE_WINDOW_SECONDS = 10
+_LANGUAGE_MIN_PROBABILITY = 0.80
 
 _CJK_RE = re.compile(r"[\u3040-\u30ff\u4e00-\u9fff]+")
 _HALLUCINATION_TRIM_RE = re.compile(
@@ -87,11 +98,21 @@ class ASRTranscript:
     segments: list[ASRSegment] = field(default_factory=list)
     language: str = ""
     model_size: str = "small"
+    audio_hash: str = ""
+    audio_source: str = ""
+    cache_version: int = _ASR_CACHE_VERSION
+    requested_language: str | None = None
+    transcription_settings: dict[str, float | int] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "language": self.language,
             "model_size": self.model_size,
+            "audio_hash": self.audio_hash,
+            "audio_source": self.audio_source,
+            "cache_version": self.cache_version,
+            "requested_language": self.requested_language,
+            "transcription_settings": self.transcription_settings,
             "segments": [s.to_dict() for s in self.segments],
         }
 
@@ -101,13 +122,26 @@ class ASRTranscript:
             language=str(d.get("language", "")),
             model_size=str(d.get("model_size", "small")),
             segments=[ASRSegment.from_dict(s) for s in d.get("segments", [])],
+            audio_hash=str(d.get("audio_hash", "")),
+            audio_source=str(d.get("audio_source", "")),
+            cache_version=int(d.get("cache_version", 1)),
+            requested_language=d.get("requested_language"),
+            transcription_settings=dict(d.get("transcription_settings") or {}),
         )
 
 
 def save_asr_transcript(transcript: ASRTranscript, path: str | Path) -> Path:
     out = Path(path)
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps(transcript.to_dict(), indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    payload = json.dumps(transcript.to_dict(), indent=2, ensure_ascii=False) + "\n"
+    tmp = NamedTemporaryFile(mode="w", encoding="utf-8", dir=out.parent, delete=False)
+    pending = Path(tmp.name)
+    try:
+        with tmp:
+            tmp.write(payload)
+        pending.replace(out)
+    finally:
+        pending.unlink(missing_ok=True)
     return out
 
 
@@ -139,9 +173,105 @@ def _asr_cache_matches_language(cached: ASRTranscript, language: str | None) -> 
     """Return True if a cached ASR transcript's language is compatible with the requested language."""
     whisper_lang = _normalize_whisper_lang(language)
     cached_lang = _normalize_whisper_lang(cached.language) if cached.language else None
-    if whisper_lang is not None and cached_lang is not None and cached_lang != whisper_lang:
-        return False
-    return True
+    return whisper_lang is None or cached_lang == whisper_lang
+
+
+def is_asr_compatible_layer(layer_lang: str, vocal_lang: str | None) -> bool:
+    """Use ASR text only for an explicitly matching native sung-language tag."""
+    return (
+        vocal_lang is not None
+        and layer_lang == vocal_lang
+        and vocal_lang.strip().lower() != "ja-latn"
+        and _normalize_whisper_lang(vocal_lang) is not None
+    )
+
+
+def _detect_peak_vocal_language(
+    audio_16k: np.ndarray,
+    vocal_profile: np.ndarray | None,
+) -> str | None:
+    audio = np.asarray(audio_16k, dtype=np.float32).reshape(-1)
+    hop_samples = _AUDIO_SAMPLE_RATE * _VAD_HOP_MS // 1000
+    if audio.size < hop_samples:
+        return None
+    if vocal_profile is None:
+        vocal_profile = compute_vocal_activity_profile(audio, hop_ms=_VAD_HOP_MS)
+    profile = np.asarray(vocal_profile, dtype=float).reshape(-1)[:audio.size // hop_samples]
+    window_frames = min(profile.size, _LANGUAGE_WINDOW_SECONDS * 1000 // _VAD_HOP_MS)
+    if not window_frames:
+        return None
+    cumulative = np.concatenate(([0.0], np.cumsum(np.where(np.isfinite(profile), profile, 0.0))))
+    window_scores = cumulative[window_frames:] - cumulative[:-window_frames]
+    start_frame = int(np.argmax(window_scores))
+    if window_scores[start_frame] <= 0:
+        return None
+    window = audio[start_frame * hop_samples:(start_frame + window_frames) * hop_samples]
+    if not np.all(np.isfinite(window)) or not np.any(window):
+        return None
+
+    try:
+        from faster_whisper import WhisperModel
+
+        model = WhisperModel("tiny", device="cpu", compute_type="int8")
+        if hasattr(model, "detect_language"):
+            language, probability, _ = model.detect_language(audio=window)
+        else:
+            _, info = model.transcribe(window, language=None, vad_filter=False)
+            language, probability = info.language, info.language_probability
+    except Exception as exc:
+        logger.debug("Whisper language detection unavailable: %s", exc)
+        return None
+    if probability >= _LANGUAGE_MIN_PROBABILITY:
+        return _normalize_whisper_lang(language)
+    return None
+
+
+def resolve_vocal_language(
+    cues: Sequence[LyricCue] | Sequence[str],
+    *,
+    explicit_lang: str = "auto",
+    audio_16k: np.ndarray | None = None,
+    vocal_profile: np.ndarray | None = None,
+    metadata: dict[str, Any] | None = None,
+) -> str | None:
+    """Resolve a Whisper language from cue votes, peak vocal audio, and language metadata.
+
+    The vocal profile uses 50 ms frames aligned to the supplied 16 kHz audio.
+    Romaji and undetermined scripts do not cast native-language votes.
+    """
+    if explicit_lang.strip().lower() != "auto":
+        return _normalize_whisper_lang(explicit_lang)
+
+    counts: Counter[str] = Counter()
+    for cue in cues:
+        lang = cue if isinstance(cue, str) else cue.lang
+        whisper_lang = _normalize_whisper_lang(lang)
+        if whisper_lang is not None and lang.strip().lower() != "ja-latn":
+            counts[whisper_lang] += 1
+
+    if len(counts) == 1:
+        return next(iter(counts))
+
+    dominant_lang = None
+    if counts:
+        leader, votes = counts.most_common(1)[0]
+        if votes * 3 >= sum(counts.values()) * 2:
+            dominant_lang = leader
+
+    metadata_lang = None
+    for key in ("vocal_lang", "vocal_language", "language", "lang"):
+        value = (metadata or {}).get(key)
+        if isinstance(value, str) and (metadata_lang := _normalize_whisper_lang(value)) is not None:
+            break
+
+    audio_lang = _detect_peak_vocal_language(audio_16k, vocal_profile) if audio_16k is not None else None
+    if audio_lang is not None:
+        if metadata_lang is not None:
+            return audio_lang if metadata_lang == audio_lang else None
+        if dominant_lang is not None:
+            return audio_lang if dominant_lang == audio_lang else None
+        return audio_lang if not counts or audio_lang in counts else None
+    return dominant_lang or (metadata_lang if metadata_lang in counts else None)
 
 
 def infer_vocal_language_from_cues(
@@ -149,7 +279,7 @@ def infer_vocal_language_from_cues(
     *,
     thresholds: ASRAlignmentThresholds | None = None,
 ) -> str | None:
-    """Infer the dominant sung vocal language from lyric cues for Whisper ASR routing."""
+    """Keep the legacy build's cue-only Whisper routing until it adopts the resolver."""
     if not cues:
         return None
     if any(get_language_profile((c.lang or "").strip()).whisper_lang == "ja" for c in cues):
@@ -265,17 +395,25 @@ def transcribe_audio_words(
     language: str | None = None,
     model_size: str = "small",
     thresholds: ASRAlignmentThresholds | None = None,
+    audio_source_label: str = "",
+    force: bool = False,
 ) -> ASRTranscript | None:
     """Transcribe audio into word-level timestamps using faster-whisper, with disk caching."""
     cfg = thresholds or DEFAULT_ASR_ALIGNMENT_THRESHOLDS
     whisper_lang = _normalize_whisper_lang(language)
+    transcription_settings = {
+        "whisper_no_speech_prob_max": cfg.whisper_no_speech_prob_max,
+        "whisper_fallback_min_segments": cfg.whisper_fallback_min_segments,
+        "whisper_fallback_min_words": cfg.whisper_fallback_min_words,
+        "whisper_fallback_min_duration_sec": cfg.whisper_fallback_min_duration_sec,
+    }
 
     audio_dur_sec: float | None = None
     if isinstance(audio_source, np.ndarray):
-        audio_input: str | np.ndarray = np.asarray(audio_source, dtype=np.float32).reshape(-1)
+        audio_input: str | np.ndarray = np.ascontiguousarray(audio_source, dtype=np.float32).reshape(-1)
         if audio_input.size == 0:
             return None
-        audio_dur_sec = float(audio_input.size) / 16000.0
+        audio_dur_sec = float(audio_input.size) / _AUDIO_SAMPLE_RATE
     else:
         p = Path(audio_source)
         if not p.is_file():
@@ -284,29 +422,39 @@ def transcribe_audio_words(
         audio_input = str(p)
 
     cache_file = Path(cache_dir) / "asr_transcript.json" if cache_dir else None
-    if cache_file is not None and cache_file.is_file():
-        cached = load_asr_transcript(cache_file)
-        if cached is not None:
-            if not _asr_cache_matches_language(cached, language):
-                logger.info(
-                    "Ignoring stale ASR cache %s (cached language=%r != requested=%r)",
-                    cache_file,
-                    cached.language,
-                    whisper_lang,
-                )
-            elif (
-                audio_dur_sec is not None
-                and audio_dur_sec >= cfg.whisper_cache_long_audio_min_sec
-                and len(cached.segments) <= cfg.whisper_cache_min_segments_long_audio
+    audio_hash = ""
+    if cache_file is not None:
+        if isinstance(audio_input, np.ndarray):
+            digest = hashlib.sha256(b"pcm-f32\x00")
+            digest.update(audio_input)
+        else:
+            with Path(audio_input).open("rb") as source:
+                digest = hashlib.file_digest(source, lambda: hashlib.sha256(b"file\x00"))
+        audio_hash = digest.hexdigest()
+
+        cached = None if force else load_asr_transcript(cache_file)
+        if (
+            cached is not None
+            and cached.cache_version == _ASR_CACHE_VERSION
+            and cached.audio_hash == audio_hash
+            and cached.audio_source == audio_source_label
+            and cached.model_size == model_size
+            and cached.requested_language == whisper_lang
+            and cached.transcription_settings == transcription_settings
+            and _asr_cache_matches_language(cached, whisper_lang)
+        ):
+            if (
+                audio_dur_sec is None
+                or audio_dur_sec < cfg.whisper_cache_long_audio_min_sec
+                or len(cached.segments) > cfg.whisper_cache_min_segments_long_audio
             ):
-                logger.info(
-                    "Invalidating starved ASR cache %s (%d segments on %.1fs audio)",
-                    cache_file,
-                    len(cached.segments),
-                    audio_dur_sec,
-                )
-            else:
                 return cached
+            logger.info(
+                "Invalidating starved ASR cache %s (%d segments on %.1fs audio)",
+                cache_file,
+                len(cached.segments),
+                audio_dur_sec,
+            )
 
     try:
         from faster_whisper import WhisperModel
@@ -359,125 +507,49 @@ def transcribe_audio_words(
             logger.warning("ASR transcription unavailable: %s", exc_cpu)
             return None
 
-    transcript = ASRTranscript(segments=segments, language=detected_lang, model_size=model_size)
+    transcript = ASRTranscript(
+        segments=segments,
+        language=detected_lang,
+        model_size=model_size,
+        audio_hash=audio_hash,
+        audio_source=audio_source_label,
+        requested_language=whisper_lang,
+        transcription_settings=transcription_settings,
+    )
     if cache_file is not None:
         save_asr_transcript(transcript, cache_file)
     return transcript
-
-
-_kakasi_instance: Any | None = None
-
-
-def _get_kakasi() -> Any | None:
-    """Return a cached pykakasi instance or None if pykakasi is unavailable."""
-    global _kakasi_instance
-    if _kakasi_instance is None:
-        try:
-            import pykakasi
-
-            _kakasi_instance = pykakasi.kakasi()
-        except ImportError:
-            return None
-    return _kakasi_instance
-
-
-def _romanize_ja_text(text: str) -> str:
-    """Convert Japanese Kanji/Kana text to Hepburn Romaji with particle normalization."""
-    if not text or not text.strip():
-        return ""
-    kks = _get_kakasi()
-    if kks is None:
-        return text
-
-    try:
-        import jaconv
-        text_norm = jaconv.kata2hira(text)
-    except ImportError:
-        text_norm = text
-
-    items = kks.convert(text_norm)
-    tokens: list[str] = []
-    for idx, item in enumerate(items):
-        orig = str(item.get("orig", ""))
-        hira = str(item.get("hira", ""))
-        hep = str(item.get("hepburn", "")).strip()
-        if orig == "は" or (hira == "は" and idx > 0 and orig == "は"):
-            hep = "wa"
-        elif orig == "へ":
-            hep = "e"
-        elif orig == "を":
-            hep = "o"
-        if hep:
-            cleaned = _CJK_RE.sub("", hep).strip()
-            if cleaned:
-                tokens.append(cleaned)
-
-    out = " ".join(tokens).strip()
-    out = _CJK_RE.sub("", out).strip()
-    return re.sub(r"\s+", " ", out) if out else ""
 
 
 def asr_to_reference_bundle(
     transcript: ASRTranscript | None,
     target_lang: str = "",
 ) -> ReferenceBundle | None:
-    """Convert an ASRTranscript into a ReferenceBundle, optionally romanizing ja -> ja-Latn."""
-    if not transcript or not transcript.segments:
+    """Expose ASR reference text only to an explicitly compatible target layer."""
+    if not transcript or not is_asr_compatible_layer(target_lang, transcript.language):
         return None
 
-    from lyra_ocr.lyric.reference import ReferenceBundle, ReferenceLine, romanize_bundle
+    from lyra_ocr.lyric.reference import ReferenceBundle, ReferenceLine
 
-    ref_lines: list[ReferenceLine] = []
-    for seg in transcript.segments:
-        txt = (seg.text or "").strip()
-        if not txt:
-            continue
-        ref_lines.append(
-            ReferenceLine(
-                text=txt,
-                start_ms=int(seg.start_ms),
-                end_ms=int(seg.end_ms),
-                source="asr_whisper",
-                language=transcript.language or seg.language or "und",
-            )
+    ref_lines = [
+        ReferenceLine(
+            text=seg.text.strip(),
+            start_ms=seg.start_ms,
+            end_ms=seg.end_ms,
+            source="asr_whisper",
+            language=transcript.language,
         )
-
+        for seg in transcript.segments
+        if seg.text.strip()
+    ]
     if not ref_lines:
         return None
-
-    bundle = ReferenceBundle(
+    return ReferenceBundle(
         lines=ref_lines,
         source="asr_whisper",
         provider="faster_whisper",
-        language=transcript.language or "und",
+        language=transcript.language,
     )
-
-    if target_lang == "ja-Latn" and (transcript.language == "ja" or any(_CJK_RE.search(l.text) for l in ref_lines)):
-        rom_bundle = romanize_bundle(bundle)
-        if rom_bundle is not None:
-            rom_lines = []
-            for orig_line, rom_line in zip(ref_lines, rom_bundle.lines):
-                # Ensure particle normalization and strict zero-CJK safety
-                norm_text = _romanize_ja_text(orig_line.text) or _CJK_RE.sub("", rom_line.text).strip()
-                if norm_text:
-                    rom_lines.append(
-                        ReferenceLine(
-                            text=norm_text,
-                            start_ms=orig_line.start_ms,
-                            end_ms=orig_line.end_ms,
-                            source="asr_romanized",
-                            language="ja-Latn",
-                        )
-                    )
-            if rom_lines:
-                return ReferenceBundle(
-                    lines=rom_lines,
-                    source="asr_romanized",
-                    provider="faster_whisper",
-                    language="ja-Latn",
-                )
-
-    return bundle
 
 
 def _clean_match_str(text: str) -> str:
@@ -492,26 +564,23 @@ def align_multiline_cues_with_asr(
     if not cues_group or not transcript or not transcript.segments:
         return False
 
+    if not all(is_asr_compatible_layer(cue.lang, transcript.language) for cue in cues_group):
+        return False
+
     t_start = min(c.start_ms for c in cues_group)
     t_end = max(c.end_ms for c in cues_group)
     win_start = t_start - 500
     win_end = t_end + 500
 
-    need_romanize = (cues_group[0].lang == "ja-Latn") and (transcript.language == "ja")
     words_in_win: list[ASRWord] = []
 
     for seg in transcript.segments:
         if seg.end_ms < win_start or seg.start_ms > win_end:
             continue
-        if seg.words:
-            for w in seg.words:
-                if w.end_ms >= win_start and w.start_ms <= win_end and w.word.strip():
-                    w_txt = _romanize_ja_text(w.word) if need_romanize else w.word.strip()
-                    if not w_txt:
-                        w_txt = w.word.strip()
-                    words_in_win.append(
-                        ASRWord(word=w_txt, start_ms=int(w.start_ms), end_ms=int(w.end_ms), probability=w.probability)
-                    )
+        words_in_win.extend(
+            word for word in seg.words
+            if word.end_ms >= win_start and word.start_ms <= win_end and word.word.strip()
+        )
 
     words_in_win.sort(key=lambda w: (w.start_ms, w.end_ms))
     k = len(cues_group)
@@ -591,20 +660,24 @@ def align_multiline_cues_with_asr(
         curr_e = s
     spans.reverse()
 
-    for cue, (s, e) in zip(cues_group, spans):
+    timings: list[tuple[int, int]] = []
+    for cue_idx, (s, e) in enumerate(spans):
         span_words = words_in_win[s:e]
-        if not span_words:
+        if not span_words or span_score(cue_idx, s, e) < 0.50:
             return False
-        cue.start_ms = int(span_words[0].start_ms)
-        cue.end_ms = int(span_words[-1].end_ms)
-        cue.words = [
-            {
-                "word": w.word,
-                "start_ms": int(w.start_ms),
-                "end_ms": int(w.end_ms),
-            }
-            for w in span_words
-        ]
+        start_ms = span_words[0].start_ms
+        end_ms = max(word.end_ms for word in span_words)
+        if start_ms < 0 or any(word.start_ms >= word.end_ms for word in span_words):
+            return False
+        if timings and start_ms < timings[-1][1]:
+            return False
+        if not all(_word_timing_fits_span(word, start_ms, end_ms) for word in cues_group[cue_idx].words):
+            return False
+        timings.append((start_ms, end_ms))
+
+    for cue, (start_ms, end_ms) in zip(cues_group, timings):
+        cue.start_ms = start_ms
+        cue.end_ms = end_ms
         if "asr_aligned" not in cue.qa_flags:
             cue.qa_flags = list(cue.qa_flags) + ["asr_aligned"]
 
@@ -661,12 +734,16 @@ def asr_has_new_prefix_onset(
     second_start_ms: int,
     transcript: ASRTranscript | None,
     *,
+    cue_lang: str = "",
     first_start_ms: int | None = None,
     window_before_ms: int = 450,
     window_after_ms: int = 1100,
 ) -> bool:
-    """Quickly check whether ASR confirms a new vocal onset for cue_text prefix at second_start_ms."""
+    """Check for a new prefix onset when the caller supplies a matching cue language."""
     if not cue_text or not cue_text.strip() or transcript is None or not transcript.segments:
+        return False
+
+    if not is_asr_compatible_layer(cue_lang, transcript.language):
         return False
 
     win_start = second_start_ms - window_before_ms
@@ -677,25 +754,17 @@ def asr_has_new_prefix_onset(
     if win_start > win_end:
         return False
 
-    need_romanize = (transcript.language == "ja") and not bool(_CJK_RE.search(cue_text))
-
     words_in_win: list[ASRWord] = []
     for seg in transcript.segments:
         if seg.end_ms < win_start or seg.start_ms > win_end:
             continue
         if seg.words:
-            for w in seg.words:
-                if win_start <= w.start_ms <= win_end and w.word.strip():
-                    w_txt = _romanize_ja_text(w.word) if need_romanize else w.word.strip()
-                    if not w_txt:
-                        w_txt = w.word.strip()
-                    words_in_win.append(
-                        ASRWord(word=w_txt, start_ms=int(w.start_ms), end_ms=int(w.end_ms), probability=w.probability)
-                    )
-        elif win_start <= seg.start_ms <= win_end and seg.text.strip():
-            for sw in seg.text.strip().split():
-                sw_txt = _romanize_ja_text(sw) if need_romanize else sw
-                words_in_win.append(ASRWord(word=sw_txt or sw, start_ms=int(seg.start_ms), end_ms=int(seg.end_ms)))
+            words_in_win.extend(
+                word for word in seg.words
+                if win_start <= word.start_ms <= win_end and word.start_ms < word.end_ms and word.word.strip()
+            )
+        elif win_start <= seg.start_ms <= win_end and seg.start_ms < seg.end_ms:
+            words_in_win.extend(ASRWord(word, seg.start_ms, seg.end_ms) for word in seg.text.split())
 
     if not words_in_win:
         return False
@@ -779,16 +848,6 @@ def asr_has_new_prefix_onset(
                 cue_prefixes.append(f"{c_words[0]} {c_words[1]}")
                 cue_prefixes.append(f"{c_words[0]}{c_words[1]}")
                 _append_word_continuations(c_words, min_single_len=2, include_joined=True)
-        # Also support romanized Japanese prefix and continuation if available
-        kks_text = _romanize_ja_text(cue_clean)
-        if kks_text:
-            kks_clean = _clean_match_str(kks_text)
-            kks_words = kks_clean.split()
-            if kks_words:
-                cue_prefixes.append(kks_words[0])
-                if len(kks_words) >= 2:
-                    cue_prefixes.append(f"{kks_words[0]} {kks_words[1]}")
-                    _append_word_continuations(kks_words)
     else:
         cue_words = cue_clean.split()
         if cue_words:
@@ -824,19 +883,12 @@ def _norm_word_token(tok: str) -> str:
     return re.sub(r"[\W_]+", "", norm)
 
 
-def _split_asr_word_tokens(
-    w: ASRWord,
-    *,
-    need_romanize: bool,
-) -> list[tuple[str, int, int]]:
+def _split_asr_word_tokens(w: ASRWord) -> list[tuple[str, int, int]]:
     """Expand an ASRWord into token-level (text, start_ms, end_ms) tuples."""
     raw = (w.word or "").strip()
-    if not raw:
+    if not raw or w.start_ms >= w.end_ms:
         return []
-    if need_romanize:
-        rom = _romanize_ja_text(raw)
-        sub_tokens = rom.split() if rom else [raw]
-    elif _CJK_RE.search(raw):
+    if _CJK_RE.search(raw):
         sub_tokens = _tokenize_words(raw)
     else:
         sub_tokens = raw.split()
@@ -861,6 +913,11 @@ def _split_asr_word_tokens(
     return out
 
 
+def _clear_asr_word_alignment(cue: LyricCue) -> None:
+    cue.words = []
+    cue.qa_flags = [flag for flag in cue.qa_flags if flag != "asr_word_aligned"]
+
+
 def align_cues_words_with_asr(
     cues: list[LyricCue],
     transcript: ASRTranscript | None,
@@ -872,19 +929,26 @@ def align_cues_words_with_asr(
         return 0
 
     cfg = thresholds or DEFAULT_ASR_ALIGNMENT_THRESHOLDS
-    transcript_lang = _normalize_whisper_lang(transcript.language)
     aligned_count = 0
 
     for cue in cues:
-        if "asr_aligned" in cue.qa_flags:
+        if not is_asr_compatible_layer(cue.lang, transcript.language):
             continue
         cue_tokens = _tokenize_words(cue.text, lang=cue.lang or "und")
         if not cue_tokens:
             continue
+        cue_start = int(cue.start_ms)
+        cue_end = int(cue.end_ms)
+        if cue_end - cue_start < len(cue_tokens):
+            _clear_asr_word_alignment(cue)
+            continue
+        if not all(_word_timing_fits_span(word, cue_start, cue_end) for word in cue.words):
+            _clear_asr_word_alignment(cue)
+        if "asr_aligned" in cue.qa_flags and cue.words:
+            continue
 
-        win_start = int(cue.start_ms) - cfg.word_window_pad_ms
-        win_end = int(cue.end_ms) + cfg.word_window_pad_ms
-        need_romanize = (cue.lang == "ja-Latn") and (transcript_lang == "ja")
+        win_start = cue_start - cfg.word_window_pad_ms
+        win_end = cue_end + cfg.word_window_pad_ms
 
         asr_tokens: list[tuple[str, int, int]] = []
         for seg in transcript.segments:
@@ -892,7 +956,7 @@ def align_cues_words_with_asr(
                 continue
             for w in seg.words or ():
                 if w.end_ms >= win_start and w.start_ms <= win_end and w.word.strip():
-                    asr_tokens.extend(_split_asr_word_tokens(w, need_romanize=need_romanize))
+                    asr_tokens.extend(_split_asr_word_tokens(w))
 
         if not asr_tokens:
             continue
@@ -930,21 +994,21 @@ def align_cues_words_with_asr(
         str_sim = SequenceMatcher(None, cue_str, asr_str).ratio() if (cue_str and asr_str) else 0.0
         total_sim = max(matcher.ratio(), str_sim)
 
-        if match_ratio < cfg.word_match_ratio_min and total_sim < cfg.total_similarity_min:
+        if not n_matched or (match_ratio < cfg.word_match_ratio_min and total_sim < cfg.total_similarity_min):
             continue
 
-        cue_start = int(cue.start_ms)
-        cue_end = max(cue_start, int(cue.end_ms))
-
-        # Clamp matched spans into [cue_start, cue_end]
+        # Words heard wholly outside the cue can match its text but cannot anchor its timing.
         clamped_spans: list[tuple[int, int] | None] = []
         for span in matched_spans:
             if span is None:
                 clamped_spans.append(None)
             else:
-                cs = max(cue_start, min(cue_end, int(span[0])))
-                ce = min(cue_end, max(cs, int(span[1])))
-                clamped_spans.append((cs, ce))
+                cs = max(cue_start, span[0])
+                ce = min(cue_end, span[1])
+                clamped_spans.append((cs, ce) if cs < ce else None)
+        if all(span is None for span in clamped_spans):
+            _clear_asr_word_alignment(cue)
+            continue
 
         # Normalize matched spans monotonically before interpolating gaps
         prev_matched_idx: int | None = None
@@ -958,7 +1022,8 @@ def align_cues_words_with_asr(
                     if cs >= ps:
                         mid = (cs + min(pe, ce)) // 2
                         clamped_spans[prev_matched_idx] = (ps, mid)
-                        cs = mid
+                        # Leave at least 1 ms per intervening token when splitting overlaps.
+                        cs = min(ce, mid + i - prev_matched_idx - 1)
                     else:
                         cs = pe
                         ce = max(cs, ce)
@@ -1002,6 +1067,10 @@ def align_cues_words_with_asr(
             ce = min(cue_end, max(cs, span[1]))
             clamped_spans[i] = (cs, ce)
             prev_end = ce
+
+        if any(span is None or span[0] >= span[1] for span in clamped_spans):
+            _clear_asr_word_alignment(cue)
+            continue
 
         cue.words = [
             {

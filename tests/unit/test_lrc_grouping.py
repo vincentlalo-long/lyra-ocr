@@ -422,6 +422,76 @@ def test_resolve_simultaneous_multiline_cues_staggers_three_line_stanza():
     assert all("multiline_staggered" in c.qa_flags for c in resolved)
 
 
+@pytest.mark.parametrize(("word_start", "word_end", "should_stagger"), [
+    (0, 100, False), (400, 400, False), (350, 390, True),
+])
+def test_multiline_fallback_validates_retained_words_before_staggering(word_start, word_end, should_stagger):
+    from lyra_ocr.audio.asr import ASRSegment, ASRTranscript, ASRWord
+    from lyra_ocr.lyric.grouping import resolve_simultaneous_multiline_cues
+
+    cues = [
+        LyricCue(0, 700, "hello", lang="en", layer_id=1, y_center=0.72, qa_flags=["review"]),
+        LyricCue(0, 700, "world", lang="en", layer_id=1, y_center=0.80, qa_flags=["asr_aligned"],
+                 words=[{"word": "world", "start_ms": word_start, "end_ms": word_end}]),
+    ]
+    transcript = ASRTranscript(language="en", segments=[
+        ASRSegment("hello world", 200, 700, [ASRWord("hello", 200, 350), ASRWord("world", 400, 700)])
+    ])
+    before = [cue.to_dict() for cue in cues]
+
+    resolved = resolve_simultaneous_multiline_cues(cues, asr_transcript=transcript, short_wrap_max_words=1)
+
+    if should_stagger:
+        assert [(cue.start_ms, cue.end_ms) for cue in resolved] == [(0, 350), (350, 700)]
+        assert all("multiline_staggered" in cue.qa_flags for cue in resolved)
+        assert resolved[1].words == before[1]["words"]
+    else:
+        assert [cue.to_dict() for cue in resolved] == before
+        assert [cue.to_dict() for cue in cues] == before
+
+
+def test_multiline_fallback_rejects_null_word_from_legacy_cue():
+    from lyra_ocr.lyric.grouping import resolve_simultaneous_multiline_cues
+
+    cues = [
+        LyricCue(0, 700, "Hello.", lang="en", layer_id=1, y_center=0.72),
+        LyricCue.from_dict({
+            "start_ms": 0, "end_ms": 700, "text": "World.", "lang": "en",
+            "layer_id": 1, "y_center": 0.80, "words": [None],
+        }),
+    ]
+    before = [cue.to_dict() for cue in cues]
+
+    resolved = resolve_simultaneous_multiline_cues(cues, short_wrap_max_words=1)
+
+    assert [cue.to_dict() for cue in resolved] == before
+
+
+@pytest.mark.parametrize(("keep_valid", "include_invalid"), [(False, True), (True, True), (True, False)])
+def test_dedupe_overlap_trim_after_rejected_stagger_drops_all_words_on_invalidation(keep_valid, include_invalid):
+    from lyra_ocr.config import GroupingThresholds
+
+    valid_word = {"word": "Hello", "start_ms": 20, "end_ms": 70}
+    outside_word = {"word": "again", "start_ms": 200, "end_ms": 250}
+    asr_flags = ["asr_aligned", "asr_word_aligned"]
+    words = ([valid_word] if keep_valid else []) + ([outside_word] if include_invalid else [])
+    expected_words = [] if include_invalid else [valid_word]
+    first = LyricCue(0, 700, "Hello.", lang="en", layer_id=1, y_center=0.72,
+                    words=words,
+                    qa_flags=["review", *asr_flags])
+    # This word rules out the 350–700 ms proportional span for the second cue.
+    second = LyricCue(100, 700, "World.", lang="en", layer_id=1, y_center=0.80,
+                     words=[{"word": "World", "start_ms": 100, "end_ms": 150}])
+    second_before = second.to_dict()
+
+    resolved = dedupe_and_group([first, second], thresholds=GroupingThresholds(short_wrap_max_words=1))
+
+    assert [(cue.start_ms, cue.end_ms) for cue in resolved] == [(0, 100), (100, 700)]
+    assert resolved[0].words == expected_words
+    assert resolved[0].qa_flags == (["review"] if include_invalid else ["review", *asr_flags])
+    assert resolved[1].to_dict() == second_before
+
+
 def test_share_solitary_cross_layer_cues_inherits_english_bridge():
     from lyra_ocr.lyric.grouping import share_solitary_cross_layer_cues
 
@@ -535,6 +605,7 @@ def test_dedupe_keeps_genuine_repeated_line_confirmed_by_asr():
         y_center=0.8,
         bbox=[100, 600, 600, 650],
         layer_id=1,
+        lang="en",
     )
     cue2 = LyricCue(
         start_ms=13000,
@@ -545,6 +616,7 @@ def test_dedupe_keeps_genuine_repeated_line_confirmed_by_asr():
         y_center=0.8,
         bbox=[100, 600, 600, 650],
         layer_id=1,
+        lang="en",
     )
     transcript = ASRTranscript(
         language="en",
@@ -1119,9 +1191,7 @@ def test_grouping_thresholds_govern_dedupe_and_layer_consolidation():
     )
 
 
-def test_dedupe_merges_same_track_long_gap_when_asr_shows_continuation():
-    from lyra_ocr.audio.asr import ASRSegment, ASRTranscript, ASRWord
-
+def test_dedupe_merges_same_track_long_gap_without_asr_for_romaji():
     line_text = "Zankoku ni sugi yuku toki no naka de sagashi motomete ita"
     cue1 = LyricCue(
         start_ms=30400,
@@ -1145,22 +1215,7 @@ def test_dedupe_merges_same_track_long_gap_when_asr_shows_continuation():
         layer_id=1,
         lang="ja-Latn",
     )
-    transcript = ASRTranscript(
-        language="ja",
-        segments=[
-            ASRSegment(
-                text="sagashi motomete ita",
-                start_ms=36440,
-                end_ms=39000,
-                words=[
-                    ASRWord("sagashi", 36500, 37200),
-                    ASRWord("motomete", 37200, 38100),
-                    ASRWord("ita", 38100, 38900),
-                ],
-            )
-        ],
-    )
-    result = dedupe_and_group([cue1, cue2], asr_transcript=transcript)
+    result = dedupe_and_group([cue1, cue2])
     assert len(result) == 1
     assert result[0].start_ms == 30400
     assert result[0].end_ms == 39760
@@ -1170,7 +1225,7 @@ def test_dedupe_merges_same_track_long_gap_when_asr_shows_continuation():
 def test_dedupe_blocks_same_track_long_gap_on_intervening_cue_or_asr_restart():
     from lyra_ocr.audio.asr import ASRSegment, ASRTranscript, ASRWord
 
-    line_text = "Zankoku ni sugi yuku toki no naka de sagashi motomete ita"
+    line_text = "残酷に過ぎゆく時の中で探し求めていた"
     cue1 = LyricCue(
         start_ms=30400,
         end_ms=31300,
@@ -1180,7 +1235,7 @@ def test_dedupe_blocks_same_track_long_gap_on_intervening_cue_or_asr_restart():
         y_center=0.85,
         bbox=[100, 600, 900, 650],
         layer_id=1,
-        lang="ja-Latn",
+        lang="ja",
     )
     intervening_same_layer = LyricCue(
         start_ms=32000,
@@ -1191,7 +1246,7 @@ def test_dedupe_blocks_same_track_long_gap_on_intervening_cue_or_asr_restart():
         y_center=0.85,
         bbox=[100, 600, 900, 650],
         layer_id=1,
-        lang="ja-Latn",
+        lang="ja",
     )
     cue2 = LyricCue(
         start_ms=36440,
@@ -1202,19 +1257,19 @@ def test_dedupe_blocks_same_track_long_gap_on_intervening_cue_or_asr_restart():
         y_center=0.85,
         bbox=[100, 600, 900, 650],
         layer_id=1,
-        lang="ja-Latn",
+        lang="ja",
     )
     cont_transcript = ASRTranscript(
         language="ja",
         segments=[
             ASRSegment(
-                text="sagashi motomete ita",
+                text="探し求めていた",
                 start_ms=36440,
                 end_ms=39000,
                 words=[
-                    ASRWord("sagashi", 36500, 37200),
-                    ASRWord("motomete", 37200, 38100),
-                    ASRWord("ita", 38100, 38900),
+                    ASRWord("探し", 36500, 37200),
+                    ASRWord("求めて", 37200, 38100),
+                    ASRWord("いた", 38100, 38900),
                 ],
             )
         ],
@@ -1242,9 +1297,9 @@ def test_dedupe_blocks_same_track_long_gap_on_intervening_cue_or_asr_restart():
     )
     res_diff_layer = dedupe_and_group(
         [
-            LyricCue(start_ms=30400, end_ms=31300, text=line_text, source_track_ids=[5], confidence=0.92, y_center=0.85, bbox=[100, 600, 900, 650], layer_id=1, lang="ja-Latn"),
+            LyricCue(start_ms=30400, end_ms=31300, text=line_text, source_track_ids=[5], confidence=0.92, y_center=0.85, bbox=[100, 600, 900, 650], layer_id=1, lang="ja"),
             intervening_other_layer,
-            LyricCue(start_ms=36440, end_ms=39760, text=line_text, source_track_ids=[5], confidence=0.95, y_center=0.85, bbox=[100, 600, 900, 650], layer_id=1, lang="ja-Latn"),
+            LyricCue(start_ms=36440, end_ms=39760, text=line_text, source_track_ids=[5], confidence=0.95, y_center=0.85, bbox=[100, 600, 900, 650], layer_id=1, lang="ja"),
         ],
         asr_transcript=cont_transcript,
     )
@@ -1254,29 +1309,49 @@ def test_dedupe_blocks_same_track_long_gap_on_intervening_cue_or_asr_restart():
 
     # 3. ASR prefix restart blocks the long-gap merge even with no intervening cue
     restart_transcript = ASRTranscript(
-        language="en",
+        language="ja",
         segments=[
             ASRSegment(
-                text="zankoku ni sugi",
+                text="残酷に過ぎ",
                 start_ms=36400,
                 end_ms=38000,
                 words=[
-                    ASRWord("zankoku", 36450, 37000),
-                    ASRWord("ni", 37000, 37300),
-                    ASRWord("sugi", 37300, 37800),
+                    ASRWord("残酷", 36450, 37000),
+                    ASRWord("に", 37000, 37300),
+                    ASRWord("過ぎ", 37300, 37800),
                 ],
             )
         ],
     )
     res_restart = dedupe_and_group(
         [
-            LyricCue(start_ms=30400, end_ms=31300, text=line_text, source_track_ids=[5], confidence=0.92, y_center=0.85, bbox=[100, 600, 900, 650], layer_id=1, lang="ja-Latn"),
-            LyricCue(start_ms=36440, end_ms=39760, text=line_text, source_track_ids=[5], confidence=0.95, y_center=0.85, bbox=[100, 600, 900, 650], layer_id=1, lang="ja-Latn"),
+            LyricCue(start_ms=30400, end_ms=31300, text=line_text, source_track_ids=[5], confidence=0.92, y_center=0.85, bbox=[100, 600, 900, 650], layer_id=1, lang="ja"),
+            LyricCue(start_ms=36440, end_ms=39760, text=line_text, source_track_ids=[5], confidence=0.95, y_center=0.85, bbox=[100, 600, 900, 650], layer_id=1, lang="ja"),
         ],
         asr_transcript=restart_transcript,
     )
     assert len(res_restart) == 2
     assert [c.start_ms for c in res_restart] == [30400, 36440]
+
+
+@pytest.mark.parametrize("first_lang, second_lang, vocal_lang, expected", [
+    ("en", "en", "en", 2), ("und", "en", "en", 1), ("en", "und", "en", 1),
+    ("und-Latn", "und-Latn", "en", 1), ("vi", "vi", "en", 1),
+    ("ja-Latn", "ja-Latn", "ja", 1),
+])
+@pytest.mark.parametrize("first_end", [2400, 2500])
+def test_dedupe_prefix_onset_requires_two_matching_cue_languages(first_lang, second_lang, vocal_lang, expected, first_end):
+    from lyra_ocr.audio.asr import ASRSegment, ASRTranscript, ASRWord
+
+    # The short and long first cues exercise the fade and ordinary duplicate paths.
+    cues = [
+        LyricCue(1000, first_end, "let it go", lang=first_lang, layer_id=1, y_center=0.8),
+        LyricCue(3000, 5000, "let it go", lang=second_lang, layer_id=1, y_center=0.8),
+    ]
+    transcript = ASRTranscript(language=vocal_lang, segments=[
+        ASRSegment("let it go", 3000, 4000, [ASRWord("let it go", 3000, 4000)])
+    ])
+    assert len(dedupe_and_group(cues, asr_transcript=transcript)) == expected
 
 
 def test_dedupe_does_not_delete_cue_across_overlapping_intervening_cue():

@@ -1,8 +1,23 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field
+from numbers import Integral
 from typing import Any
+
+
+def _word_timing_fits_span(word: object, start_ms: int, end_ms: int) -> bool:
+    """Check that a retained word has positive integer timing within a cue span."""
+    if not isinstance(word, Mapping):
+        return False
+    word_start = word.get("start_ms")
+    word_end = word.get("end_ms")
+    return (
+        isinstance(word_start, Integral)
+        and isinstance(word_end, Integral)
+        and start_ms <= word_start < word_end <= end_ms
+    )
 
 
 @dataclass

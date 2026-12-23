@@ -1364,7 +1364,7 @@ def test_refresh_dict_tracks_layers_when_all_have_layer_id(tmp_path: Path):
     assert cue_langs == {"ja-Latn", "es"}
 
 
-def test_build_lrc_routes_vocal_lang_to_asr_and_preserves_asr_words(tmp_path: Path):
+def test_build_lrc_routes_japanese_to_asr_without_using_it_for_romaji(tmp_path: Path):
     from unittest.mock import patch
     from lyra_ocr.audio.asr import ASRSegment, ASRTranscript, ASRWord
     from lyra_ocr.lyric.models import ReferenceConfig
@@ -1454,12 +1454,11 @@ def test_build_lrc_routes_vocal_lang_to_asr_and_preserves_asr_words(tmp_path: Pa
     cues_data = json.loads((tmp_path / "ja_words.cues.json").read_text(encoding="utf-8"))
     assert len(cues_data["cues"]) == 1
     cue = cues_data["cues"][0]
-    assert "asr_word_aligned" in cue["qa_flags"]
-    assert cue["words"] == [
-        {"word": "sono", "start_ms": 1050, "end_ms": 1300},
-        {"word": "kodou", "start_ms": 1350, "end_ms": 3200},
-        {"word": "wa", "start_ms": 3300, "end_ms": 3900},
-    ]
+    assert cue["lang"] == "ja-Latn"
+    assert cue["text"] == "sono kodou wa"
+    assert "asr_word_aligned" not in cue["qa_flags"]
+    assert "asr_aligned" not in cue["qa_flags"]
+    assert cue["timing_source"] == "ocr"
 
 
 def test_filter_boundary_unvoiced_and_distractor_cues_strips_silent_intro_outro_cues():

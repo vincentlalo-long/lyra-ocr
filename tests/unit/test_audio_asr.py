@@ -1,9 +1,16 @@
 """Unit tests for faster-whisper word-level ASR module and alignment helpers."""
 
+import json
+import sys
+from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
+import pytest
+
+from lyra_ocr.audio import asr
 
 from lyra_ocr.audio.asr import (
     ASRSegment,
@@ -20,6 +27,7 @@ from lyra_ocr.audio.asr import (
     save_asr_transcript,
     transcribe_audio_words,
 )
+from lyra_ocr.config import ASRAlignmentThresholds
 from lyra_ocr.lyric.models import LyricCue
 
 
@@ -85,6 +93,8 @@ def test_align_multiline_cues_with_asr_extracts_exact_spans():
         LyricCue(start_ms=10000, end_ms=19000, text="we fly higher", y_center=0.88, layer_id=1, lang="en"),
     ]
 
+    kept_words = [{"word": "In", "start_ms": 10100, "end_ms": 10300}]
+    cues[0].words = kept_words
     ok = align_multiline_cues_with_asr(cues, transcript)
 
     assert ok is True
@@ -94,27 +104,27 @@ def test_align_multiline_cues_with_asr_extracts_exact_spans():
     assert cues[1].end_ms == 15200
     assert cues[2].start_ms == 16000
     assert cues[2].end_ms == 18700
-    assert len(cues[0].words) == 3
-    assert cues[0].words[0]["word"] == "In"
-    assert len(cues[2].words) == 3
+    assert cues[0].words is kept_words
+    assert cues[1].words == cues[2].words == []
+    assert all("asr_aligned" in cue.qa_flags for cue in cues)
 
 
-def test_asr_to_reference_bundle_romanizes_ja_to_ja_latn():
+def test_asr_to_reference_bundle_requires_matching_target_language():
     transcript = ASRTranscript(
         language="ja",
-        segments=[
-            ASRSegment(text="その鼓動は", start_ms=1000, end_ms=3000, language="ja"),
-        ],
+        segments=[ASRSegment("その鼓動は", 1000, 3000)],
     )
-    bundle = asr_to_reference_bundle(transcript, target_lang="ja-Latn")
+    assert asr_to_reference_bundle(transcript) is None
+    for target_lang in ("ja-Latn", "vi", "und", "und-Latn"):
+        assert asr_to_reference_bundle(transcript, target_lang=target_lang) is None
 
+    bundle = asr_to_reference_bundle(transcript, target_lang="ja")
     assert bundle is not None
-    assert bundle.source == "asr_romanized"
-    assert bundle.language == "ja-Latn"
-    assert len(bundle.lines) == 1
-    assert "sono" in bundle.lines[0].text.lower()
-    assert "kodou" in bundle.lines[0].text.lower()
-    assert bundle.lines[0].text.lower().endswith("wa")
+    assert bundle.source == "asr_whisper"
+    assert bundle.language == "ja"
+    assert [(line.text, line.start_ms, line.end_ms) for line in bundle.lines] == [
+        ("その鼓動は", 1000, 3000)
+    ]
 
 
 def test_asr_vocal_gate_score_detects_active_vs_silent():
@@ -156,7 +166,7 @@ def test_asr_has_new_prefix_onset_repeated_line():
         ],
     )
     # Check second occurrence at 13000ms
-    has_onset = asr_has_new_prefix_onset("Let it go", second_start_ms=13000, transcript=transcript, first_start_ms=10000)
+    has_onset = asr_has_new_prefix_onset("Let it go", second_start_ms=13000, transcript=transcript, cue_lang="en", first_start_ms=10000)
     assert has_onset is True
 
 
@@ -183,6 +193,7 @@ def test_asr_has_new_prefix_onset_held_line_tail_only():
         "I will always love you",
         second_start_ms=14000,
         transcript=transcript,
+        cue_lang="en",
         first_start_ms=10000,
     )
     assert has_onset is False
@@ -210,7 +221,7 @@ def test_asr_has_new_prefix_onset_cjk():
             )
         ],
     )
-    assert asr_has_new_prefix_onset("その鼓動は時を超えて", 13000, transcript) is True
+    assert asr_has_new_prefix_onset("その鼓動は時を超えて", 13000, transcript, cue_lang="ja") is True
     # With only tail word "超えて"
     tail_transcript = ASRTranscript(
         language="ja",
@@ -223,7 +234,7 @@ def test_asr_has_new_prefix_onset_cjk():
             )
         ],
     )
-    assert asr_has_new_prefix_onset("その鼓動は時を超えて", 13000, tail_transcript) is False
+    assert asr_has_new_prefix_onset("その鼓動は時を超えて", 13000, tail_transcript, cue_lang="ja") is False
 
 
 def test_asr_has_new_prefix_onset_first_start_ms_guard():
@@ -240,7 +251,7 @@ def test_asr_has_new_prefix_onset_first_start_ms_guard():
     )
     # If second_start_ms is 1400 and first_start_ms is 1000, the onset of first cue at 1020ms
     # must NOT trigger as a new onset for second_start_ms!
-    assert asr_has_new_prefix_onset("Hello world", second_start_ms=1400, transcript=transcript, first_start_ms=1000) is False
+    assert asr_has_new_prefix_onset("Hello world", second_start_ms=1400, transcript=transcript, cue_lang="en", first_start_ms=1000) is False
 
 
 def test_asr_has_new_prefix_onset_pre_window_tail_word_masking():
@@ -267,6 +278,7 @@ def test_asr_has_new_prefix_onset_pre_window_tail_word_masking():
         "Let it go",
         second_start_ms=13000,
         transcript=transcript,
+        cue_lang="en",
         first_start_ms=10000,
     ) is True
 
@@ -297,6 +309,7 @@ def test_asr_has_new_prefix_onset_continuation_beats_partial_prefix():
             cue_romaji,
             second_start_ms=36440,
             transcript=cont_transcript,
+            cue_lang="en",
             first_start_ms=30400,
         )
         is False
@@ -323,6 +336,7 @@ def test_asr_has_new_prefix_onset_continuation_beats_partial_prefix():
             cue_romaji,
             second_start_ms=36440,
             transcript=restart_transcript,
+            cue_lang="en",
             first_start_ms=30400,
         )
         is True
@@ -349,6 +363,7 @@ def test_asr_has_new_prefix_onset_continuation_beats_partial_prefix():
             cue_cjk,
             second_start_ms=36440,
             transcript=cjk_cont_transcript,
+            cue_lang="ja",
             first_start_ms=30400,
         )
         is False
@@ -374,6 +389,7 @@ def test_asr_has_new_prefix_onset_continuation_beats_partial_prefix():
             cue_cjk,
             second_start_ms=36440,
             transcript=cjk_restart_transcript,
+            cue_lang="ja",
             first_start_ms=30400,
         )
         is True
@@ -416,8 +432,6 @@ def test_infer_vocal_language_from_cues_prefers_ja_when_romaji_or_ja_present():
 
 
 def test_normalize_whisper_lang_und_latn_returns_none_for_autodetect(tmp_path: Path):
-    from types import SimpleNamespace
-
     assert _normalize_whisper_lang("und") is None
     assert _normalize_whisper_lang("und-Latn") is None
     assert _normalize_whisper_lang("und-latn") is None
@@ -469,35 +483,6 @@ def test_normalize_whisper_lang_und_latn_returns_none_for_autodetect(tmp_path: P
     assert [s.text for s in transcript.segments] == ["Palayo sa mundo"]
 
 
-def test_transcribe_audio_words_invalidates_mismatched_cached_language(tmp_path: Path):
-    stale_transcript = ASRTranscript(
-        language="en",
-        model_size="small",
-        segments=[
-            ASRSegment(
-                text="stale english words",
-                start_ms=1000,
-                end_ms=2500,
-                language="en",
-                words=[ASRWord("stale", 1000, 1500), ASRWord("english", 1500, 2500)],
-            )
-        ],
-    )
-    save_asr_transcript(stale_transcript, tmp_path / "asr_transcript.json")
-    audio = np.zeros(16000, dtype=np.float32)
-
-    # Matching language returns cached transcript without invoking faster-whisper
-    with patch.dict("sys.modules", {"faster_whisper": None}):
-        cached_en = transcribe_audio_words(audio, cache_dir=tmp_path, language="en")
-        assert cached_en is not None
-        assert cached_en.language == "en"
-
-        # Mismatched language ("ja" vs cached "en") invalidates stale cache and returns None
-        # when faster-whisper is unavailable
-        invalidated = transcribe_audio_words(audio, cache_dir=tmp_path, language="ja")
-        assert invalidated is None
-
-
 def test_align_cues_words_with_asr_matches_and_interpolates():
     transcript = ASRTranscript(
         language="en",
@@ -520,6 +505,7 @@ def test_align_cues_words_with_asr_matches_and_interpolates():
         start_ms=5000,
         end_ms=7000,
         text="skip me",
+        lang="en",
         qa_flags=["asr_aligned"],
         words=[{"word": "skip", "start_ms": 5000, "end_ms": 6000}],
     )
@@ -538,32 +524,6 @@ def test_align_cues_words_with_asr_matches_and_interpolates():
     assert cue.words[1]["end_ms"] == 2600
     # Already asr_aligned cue was left untouched
     assert already_aligned.words == [{"word": "skip", "start_ms": 5000, "end_ms": 6000}]
-
-
-def test_align_cues_words_with_asr_romanizes_ja_for_ja_latn():
-    transcript = ASRTranscript(
-        language="ja",
-        segments=[
-            ASRSegment(
-                text="その鼓動は",
-                start_ms=1000,
-                end_ms=3200,
-                language="ja",
-                words=[
-                    ASRWord("その", 1050, 1400),
-                    ASRWord("鼓動", 1450, 2600),
-                    ASRWord("は", 2650, 3100),
-                ],
-            )
-        ],
-    )
-    cue = LyricCue(start_ms=1000, end_ms=3200, text="sono kodou wa", lang="ja-Latn")
-    n = align_cues_words_with_asr([cue], transcript)
-    assert n == 1
-    assert "asr_word_aligned" in cue.qa_flags
-    assert [w["word"] for w in cue.words] == ["sono", "kodou", "wa"]
-    assert cue.words[1]["start_ms"] == 1450
-    assert cue.words[1]["end_ms"] == 2600
 
 
 def test_align_cues_words_with_asr_overlapping_asr_words_stay_monotonic():
@@ -587,15 +547,13 @@ def test_align_cues_words_with_asr_overlapping_asr_words_stay_monotonic():
     assert n == 1
     assert [w["word"] for w in cue.words] == ["alpha", "foo", "gamma"]
     for i, w in enumerate(cue.words):
-        assert 1000 <= w["start_ms"] <= w["end_ms"] <= 3000
+        assert 1000 <= w["start_ms"] < w["end_ms"] <= 3000
         if i > 0:
             assert cue.words[i - 1]["start_ms"] <= w["start_ms"]
             assert cue.words[i - 1]["end_ms"] <= w["start_ms"]
 
 
 def test_transcribe_audio_words_retries_without_vad_when_silero_starves_on_music():
-    from types import SimpleNamespace
-
     calls: list[dict] = []
 
     def _make_seg(text: str, start: float, end: float, words_list: list[tuple[str, float, float]], no_speech_prob: float = 0.1):
@@ -640,23 +598,6 @@ def test_transcribe_audio_words_retries_without_vad_when_silero_starves_on_music
 
 
 def test_transcribe_audio_words_invalidates_starved_cache_on_long_audio(tmp_path: Path):
-    from types import SimpleNamespace
-
-    stale_transcript = ASRTranscript(
-        language="ja",
-        model_size="small",
-        segments=[
-            ASRSegment(
-                text="only one segment",
-                start_ms=1000,
-                end_ms=2500,
-                language="ja",
-                words=[ASRWord("only", 1000, 2500)],
-            )
-        ],
-    )
-    save_asr_transcript(stale_transcript, tmp_path / "asr_transcript.json")
-
     transcribe_calls = 0
 
     class _FakeWhisperModel:
@@ -685,17 +626,19 @@ def test_transcribe_audio_words_invalidates_starved_cache_on_long_audio(tmp_path
     audio_35s = np.zeros(16000 * 35, dtype=np.float32)
     fake_module = SimpleNamespace(WhisperModel=_FakeWhisperModel)
     with patch.dict("sys.modules", {"faster_whisper": fake_module}):
+        initial = transcribe_audio_words(audio_35s, cache_dir=tmp_path, language="ja")
+        assert initial is not None
+        initial.segments = initial.segments[:1]
+        save_asr_transcript(initial, tmp_path / "asr_transcript.json")
         transcript = transcribe_audio_words(audio_35s, cache_dir=tmp_path, language="ja")
 
-    assert transcribe_calls == 1
+    assert transcribe_calls == 2
     assert transcript is not None
     assert len(transcript.segments) == 3
     assert [s.text for s in transcript.segments] == ["line 0 here", "line 1 here", "line 2 here"]
 
 
 def test_transcribe_audio_words_filters_bracketed_and_punctuated_hallucinations(tmp_path: Path):
-    from types import SimpleNamespace
-
     class _FakeWhisperModel:
         def __init__(self, model_size, device="auto", compute_type="default"):
             pass
@@ -729,3 +672,266 @@ def test_transcribe_audio_words_filters_bracketed_and_punctuated_hallucinations(
 
     assert transcript is not None
     assert [s.text for s in transcript.segments] == ["We are the champions!"]
+
+
+@pytest.mark.parametrize(
+    ("layer", "vocal", "compatible"),
+    [("ja", "ja", True), ("ja-Latn", "ja", False), ("vi", "ja", False),
+     ("en", None, False), ("", "", False), ("und", "und", False),
+     ("und-Latn", "und-Latn", False), ("ja-Latn", "ja-Latn", False),
+     ("auto", "auto", False), ("en-US", "en", False)],
+)
+def test_is_asr_compatible_layer(layer, vocal, compatible):
+    assert asr.is_asr_compatible_layer(layer, vocal) is compatible
+
+
+def test_resolve_vocal_language_uses_dominance_and_explicit_override():
+    cues = [LyricCue(i * 1000, i * 1000 + 900, "hello", lang="en") for i in range(100)]
+    cues.append(LyricCue(101000, 102000, "あ", lang="ja"))
+    assert asr.resolve_vocal_language(cues, metadata={"language": "ja"}) == "en"
+    assert asr.resolve_vocal_language(cues, explicit_lang="ja") == "ja"
+    assert asr.resolve_vocal_language(["ja", "vi", "und-Latn"]) is None
+    assert asr.resolve_vocal_language(["ja-Latn", "und", ""]) is None
+    assert asr.resolve_vocal_language(["ja", "vi"], metadata={"language": "ja"}) == "ja"
+
+
+def test_resolve_vocal_language_uses_peak_vad_and_cross_checks_audio(monkeypatch):
+    audio = np.repeat(np.arange(30, dtype=np.float32), 16000)
+    profile = np.zeros(30 * 20)
+    profile[20 * 20:] = 1
+    seen = []
+    detection = ["ja", 0.95]
+
+    class FakeWhisper:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def detect_language(self, *, audio):
+            seen.append(audio.copy())
+            return *detection, []
+
+    monkeypatch.setitem(sys.modules, "faster_whisper", SimpleNamespace(WhisperModel=FakeWhisper))
+    assert asr.resolve_vocal_language(["ja", "vi"], audio_16k=audio, vocal_profile=profile) == "ja"
+    np.testing.assert_array_equal(seen[0], audio[20 * 16000:])
+    assert asr.resolve_vocal_language(["en"] * 100 + ["ja"], audio_16k=audio, vocal_profile=profile) is None
+    assert asr.resolve_vocal_language(["ja", "vi"], audio_16k=audio, vocal_profile=profile,
+                                      metadata={"language": "vi"}) is None
+    detection[1] = 0.55
+    assert asr.resolve_vocal_language(["ja", "vi"], audio_16k=audio, vocal_profile=profile) is None
+    assert asr.resolve_vocal_language(["ja", "vi"], audio_16k=audio, vocal_profile=np.zeros_like(profile)) is None
+    assert len(seen) == 4
+
+
+@pytest.mark.parametrize(("metadata_lang", "expected"), [("ja", "ja"), ("vi", None), (None, None)])
+def test_resolve_vocal_language_cross_checks_a_dominant_cue_vote(monkeypatch, metadata_lang, expected):
+    seen = []
+
+    class FakeWhisper:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def detect_language(self, *, audio):
+            seen.append(audio.size)
+            return "ja", 0.95, []
+
+    monkeypatch.setitem(sys.modules, "faster_whisper", SimpleNamespace(WhisperModel=FakeWhisper))
+    resolved = asr.resolve_vocal_language(
+        ["vi"] * 80 + ["ja"] * 20,
+        audio_16k=np.ones(16000, dtype=np.float32),
+        vocal_profile=np.ones(20),
+        metadata={"language": metadata_lang},
+    )
+    assert seen == [16000]
+    assert resolved == expected
+
+
+@pytest.mark.parametrize("layer", ["ja-Latn", "vi", "", "und", "und-Latn"])
+def test_asr_alignment_and_onset_skip_incompatible_cue_languages(layer):
+    # Matching content alone cannot make an unlabelled or translated cue eligible.
+    transcript = ASRTranscript(language="ja", segments=[ASRSegment(
+        "愛してる", 0, 1000, [ASRWord("愛してる", 0, 1000)]
+    )])
+    cue = LyricCue(0, 1000, "愛してる", lang=layer)
+    assert align_multiline_cues_with_asr([cue], transcript) is False
+    assert align_cues_words_with_asr([cue], transcript) == 0
+    assert asr_has_new_prefix_onset(cue.text, 0, transcript, cue_lang=layer) is False
+    assert asr_has_new_prefix_onset(cue.text, 0, transcript) is False
+    assert (cue.start_ms, cue.end_ms, cue.words, cue.qa_flags) == (0, 1000, [], [])
+
+
+@pytest.mark.parametrize(("second_lang", "second_start", "second_end"), [
+    ("vi", 200, 400), ("en", 200, 200), ("en", 150, 400),
+])
+def test_align_multiline_rejects_entire_group_when_later_span_is_invalid(second_lang, second_start, second_end):
+    transcript = ASRTranscript(language="en", segments=[ASRSegment(
+        "hello world", 100, 500, [ASRWord("hello", 100, 200), ASRWord("world", second_start, second_end)]
+    )])
+    cues = [LyricCue(0, 600, "hello", lang="en", qa_flags=["review"]),
+            LyricCue(0, 600, "world", lang=second_lang)]
+    before = [cue.to_dict() for cue in cues]
+    assert align_multiline_cues_with_asr(cues, transcript) is False
+    assert [cue.to_dict() for cue in cues] == before
+
+
+@pytest.mark.parametrize(("word_start", "word_end"), [(0, 100), (300, 500), (250, 250), (300, 250)])
+def test_align_multiline_rejects_entire_group_when_retained_word_would_be_invalid(word_start, word_end):
+    transcript = ASRTranscript(language="en", segments=[
+        ASRSegment("hello world", 100, 400, [ASRWord("hello", 100, 200), ASRWord("world", 200, 400)])
+    ])
+    cues = [
+        LyricCue(0, 600, "hello", lang="en", qa_flags=["review"]),
+        LyricCue(0, 600, "world", lang="en", words=[
+            {"word": "world", "start_ms": word_start, "end_ms": word_end}
+        ]),
+    ]
+    before = [cue.to_dict() for cue in cues]
+    assert align_multiline_cues_with_asr(cues, transcript) is False
+    assert [cue.to_dict() for cue in cues] == before
+
+
+def test_align_multiline_rejects_null_word_from_legacy_cue():
+    transcript = ASRTranscript(language="en", segments=[
+        ASRSegment("hello world", 100, 400, [ASRWord("hello", 100, 200), ASRWord("world", 200, 400)])
+    ])
+    cues = [
+        LyricCue(0, 600, "hello", lang="en"),
+        LyricCue.from_dict({"start_ms": 0, "end_ms": 600, "text": "world", "lang": "en", "words": [None]}),
+    ]
+    before = [cue.to_dict() for cue in cues]
+
+    assert align_multiline_cues_with_asr(cues, transcript) is False
+    assert [cue.to_dict() for cue in cues] == before
+
+
+def test_align_cues_words_replaces_null_word_with_matching_asr_timing():
+    transcript = ASRTranscript(language="en", segments=[
+        ASRSegment("hello", 100, 200, [ASRWord("hello", 100, 200)])
+    ])
+    cue = LyricCue.from_dict({
+        "start_ms": 0, "end_ms": 600, "text": "hello", "lang": "en",
+        "words": [None], "qa_flags": ["asr_aligned"],
+    })
+
+    assert align_cues_words_with_asr([cue], transcript) == 1
+    assert cue.words == [{"word": "hello", "start_ms": 100, "end_ms": 200}]
+
+
+@pytest.mark.parametrize(("start", "end", "word_start", "word_end"), [
+    (1000, 1000, 900, 1100), (1000, 1800, 1200, 1200), (1000, 1800, 1800, 1900),
+])
+def test_align_cues_words_rejects_zero_duration(start, end, word_start, word_end):
+    transcript = ASRTranscript(language="en", segments=[ASRSegment(
+        "hello", 800, 2000, [ASRWord("hello", word_start, word_end)]
+    )])
+    cue = LyricCue(start, end, "hello", lang="en")
+    assert align_cues_words_with_asr([cue], transcript) == 0
+    assert cue.words == []
+    assert "asr_word_aligned" not in cue.qa_flags
+
+
+def test_align_cues_words_rejects_too_short_token_run():
+    transcript = ASRTranscript(language="en", segments=[ASRSegment(
+        "hello world", 1000, 1002, [ASRWord("hello", 1000, 1001), ASRWord("world", 1001, 1002)]
+    )])
+    cue = LyricCue(1000, 1002, "hello brave world", lang="en",
+                   words=[{"word": "hello", "start_ms": 1000, "end_ms": 1001}])
+    assert align_cues_words_with_asr([cue], transcript) == 0
+    assert cue.words == []
+
+
+@pytest.fixture
+def whisper_calls(monkeypatch):
+    calls = []
+
+    class FakeWhisper:
+        def __init__(self, model_size, **kwargs):
+            self.model_size = model_size
+
+        def transcribe(self, audio_input, *, language, **kwargs):
+            calls.append((self.model_size, language))
+            segment = SimpleNamespace(text="hello", start=0.1, end=0.5, words=[], no_speech_prob=0.6)
+            return iter([segment]), SimpleNamespace(language=language or "en", duration=1.0)
+
+    monkeypatch.setitem(sys.modules, "faster_whisper", SimpleNamespace(WhisperModel=FakeWhisper))
+    return calls
+
+
+@pytest.mark.parametrize("changed", ["audio", "source", "model", "language", "force", "version", "legacy", "auto"])
+def test_transcribe_audio_words_cache_key(tmp_path, whisper_calls, changed):
+    audio = np.zeros(16000, dtype=np.float32)
+    kwargs = dict(cache_dir=tmp_path, language="en", audio_source_label="raw_mix")
+    if changed == "auto":
+        kwargs["language"] = None
+    initial = transcribe_audio_words(audio, **kwargs)
+    assert initial is not None
+    assert initial.cache_version == 2
+    assert initial.audio_hash
+    assert initial.audio_source == "raw_mix"
+    assert transcribe_audio_words(audio.copy(), **kwargs) == initial
+    assert len(whisper_calls) == 1
+
+    if changed == "audio":
+        audio[-1] = 0.1
+    elif changed == "source":
+        kwargs["audio_source_label"] = "demucs"
+    elif changed == "model":
+        kwargs["model_size"] = "base"
+    elif changed == "language":
+        kwargs["language"] = "ja"
+    elif changed == "auto":
+        kwargs["language"] = "en"
+    elif changed == "force":
+        kwargs["force"] = True
+    else:
+        path = tmp_path / "asr_transcript.json"
+        data = json.loads(path.read_text())
+        if changed == "version":
+            data["cache_version"] = 1
+        else:
+            del data["cache_version"]
+        path.write_text(json.dumps(data))
+
+    refreshed = transcribe_audio_words(audio, **kwargs)
+    assert refreshed is not None
+    assert len(whisper_calls) == 2
+    assert whisper_calls[-1] == (kwargs.get("model_size", "small"), kwargs["language"])
+    assert refreshed.audio_source == kwargs["audio_source_label"]
+    assert (refreshed.audio_hash != initial.audio_hash) is (changed == "audio")
+    assert refreshed.cache_version == 2
+
+
+def test_transcribe_audio_words_cache_hashes_file_contents(tmp_path, whisper_calls):
+    path = tmp_path / "song.wav"
+    path.write_bytes(b"audio A")
+    first = transcribe_audio_words(path, cache_dir=tmp_path)
+    assert first is not None
+    assert transcribe_audio_words(path, cache_dir=tmp_path) == first
+    path.write_bytes(b"audio B")
+    second = transcribe_audio_words(path, cache_dir=tmp_path)
+    assert second is not None
+    assert second.audio_hash != first.audio_hash
+    assert len(whisper_calls) == 2
+
+
+@pytest.mark.parametrize(("setting", "new_value", "expected_lines"), [
+    ("whisper_no_speech_prob_max", 0.5, []),
+    ("whisper_fallback_min_segments", 4, ["hello"]),
+    ("whisper_fallback_min_words", 6, ["hello"]),
+    ("whisper_fallback_min_duration_sec", 21.0, ["hello"]),
+])
+def test_transcribe_audio_words_invalidates_cache_on_transcription_threshold_change(
+    tmp_path, whisper_calls, setting, new_value, expected_lines,
+):
+    audio = np.zeros(16000, dtype=np.float32)
+    options = ASRAlignmentThresholds(whisper_no_speech_prob_max=0.6)
+    initial = transcribe_audio_words(audio, cache_dir=tmp_path, thresholds=options)
+    assert initial is not None
+    assert [segment.text for segment in initial.segments] == ["hello"]
+
+    updated_options = replace(options, **{setting: new_value})
+    refreshed = transcribe_audio_words(audio, cache_dir=tmp_path, thresholds=updated_options)
+    assert refreshed is not None
+    assert [segment.text for segment in refreshed.segments] == expected_lines
+    assert len(whisper_calls) == 2
+    assert transcribe_audio_words(audio, cache_dir=tmp_path, thresholds=updated_options) == refreshed
+    assert len(whisper_calls) == 2
