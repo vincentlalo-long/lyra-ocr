@@ -374,7 +374,13 @@ def consolidate_track_segments(
                     continue
                 overlap = _segments_text_overlap_score(seg_text, str(nb.get("text", "")))
                 if overlap <= 0.0:
-                    continue
+                    seg_conf = float(seg.get("confidence") or 0.0)
+                    nb_conf = float(nb.get("confidence") or 0.0)
+                    sim = string_similarity(seg_text, str(nb.get("text", "")))
+                    if seg_conf < nb_conf and sim >= DEFAULT_GROUPING_THRESHOLDS.fade_glitch_min_similarity:
+                        overlap = sim * seg_compact_len
+                    else:
+                        continue
                 cand = (overlap / seg_compact_len, -gap, nb_idx)
                 if best_candidate is None or cand > best_candidate:
                     best_candidate = cand
@@ -533,15 +539,12 @@ def merge_fragmented_tracks(
             # Single-frame boundary fade/crossfade OCR glitch adjacent to a higher-confidence
             # multi-frame track at the exact same subtitle box.
             is_fade_glitch = False
-            if gap >= 0 and iou >= 0.70 and text_sim >= 0.45:
+            if gap >= 0 and iou >= 0.70 and text_sim >= DEFAULT_GROUPING_THRESHOLDS.fade_glitch_min_similarity:
                 n_group = len(group.occurrences)
                 n_track = len(track.occurrences)
                 if (n_group == 1 and n_track >= 2) or (n_track == 1 and n_group >= 2):
                     single_tr, multi_tr = (group, track) if n_group == 1 else (track, group)
-                    if (
-                        _track_avg_confidence(single_tr) < _track_avg_confidence(multi_tr)
-                        and _segments_text_overlap_score(track_text, group_text) > 0.0
-                    ):
+                    if _track_avg_confidence(single_tr) < _track_avg_confidence(multi_tr):
                         is_fade_glitch = True
 
             if (spatial_match and (text_sim >= text_similarity_threshold or tiny_fragment)) or is_fade_glitch:

@@ -379,3 +379,35 @@ def test_merge_fragmented_tracks_does_not_absorb_distinct_single_frame_lyric():
         sample_interval_ms=1000,
     )
     assert len(merged) == 2
+
+
+def test_merge_fragmented_tracks_absorbs_interspersed_glyph_error_fade_into_single_segment():
+    from lyra_ocr.track import TextTrack, merge_fragmented_tracks
+
+    # Similarity ~0.50 with interspersed OCR errors (no >=3-char prefix/suffix match)
+    fade_in = TextTrack(
+        track_id=1,
+        start_ms=59000,
+        end_ms=59000,
+        bbox=[268, 0, 373, 16],
+        occurrences=[make_occurrence(59, 59000, "axbxcxd", bbox=[268, 0, 373, 16], confidence=0.78)],
+    )
+    main_tr = TextTrack(
+        track_id=2,
+        start_ms=60000,
+        end_ms=61000,
+        bbox=[268, 0, 372, 15],
+        occurrences=[
+            make_occurrence(60, 60000, "a1b2c3d4e", bbox=[268, 0, 372, 15], confidence=0.94),
+            make_occurrence(61, 61000, "a1b2c3d4e", bbox=[268, 0, 372, 15], confidence=0.92),
+        ],
+    )
+
+    merged = merge_fragmented_tracks(
+        [fade_in, main_tr],
+        video_duration_ms=120000,
+        sample_interval_ms=1000,
+    )
+    assert len(merged) == 1
+    assert len(merged[0].segments) == 1
+    assert merged[0].features["dominant_text"] == "a1b2c3d4e"

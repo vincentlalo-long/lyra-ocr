@@ -74,6 +74,7 @@ class GroupingThresholds:
     # Track segment jitter consolidation
     segment_cjk_min_similarity: float = 0.55
     segment_non_cjk_min_similarity: float = 0.72
+    fade_glitch_min_similarity: float = 0.45
 
     # Cross-layer coverage audit & gap recovery
     audit_major_layer_min_cues: int = 8
