@@ -7,6 +7,8 @@ from collections import Counter, defaultdict
 from dataclasses import replace
 from typing import Any
 
+from lyra_ocr.audio.vad import vocal_active_ratio
+from lyra_ocr.classify import is_boundary_distractor_text
 from lyra_ocr.config import DEFAULT_GROUPING_THRESHOLDS, GroupingThresholds
 from lyra_ocr.lang import (
     detect_line_lang,
@@ -408,8 +410,12 @@ def share_solitary_cross_layer_cues(
     min_gap_ms: int | None = None,
     min_cue_dur_ms: int | None = None,
     thresholds: GroupingThresholds | None = None,
+    vocal_profile: Any = None,
+    title: str = "",
+    artist: str = "",
+    channel: str = "",
 ) -> list[LyricCue]:
-    """Clone solitary English cues from one major layer into global silence gaps of other major layers."""
+    """Clone shared English cues into missing gaps of other major layers, preserving lang='en'."""
     if not cues:
         return []
 
@@ -430,9 +436,7 @@ def share_solitary_cross_layer_cues(
     if len(major_lids) < 2:
         return cues
 
-    layer_spans = {lid: (min(c.start_ms for c in by_layer[lid]), max(c.end_ms for c in by_layer[lid])) for lid in major_lids}
-    layer_langs = {lid: _layer_lang(by_layer[lid]) for lid in major_lids}
-    pad, margin, slack = cfg.share_solitary_pad_ms, cfg.share_span_margin_ms, cfg.share_neighbor_slack_ms
+    pad, slack = cfg.share_solitary_pad_ms, cfg.share_neighbor_slack_ms
     added: list[LyricCue] = []
 
     for src_lid in major_lids:
@@ -441,28 +445,60 @@ def share_solitary_cross_layer_cues(
                 continue
             if cue.lang != "en" or detect_line_lang(cue.text) != "en":
                 continue
-            # Strict global-frame solitary check across every other major layer
-            if any(_padded_overlap(oc, cue, pad) for lid in major_lids if lid != src_lid for oc in by_layer[lid]):
+
+            # Count major layers sharing an English cue at this timestamp;
+            # reject if any other major layer displays a non-English cue here.
+            present_layers = {src_lid}
+            has_non_en_overlap = False
+            for lid in major_lids:
+                if lid == src_lid:
+                    continue
+                for oc in by_layer[lid]:
+                    if _padded_overlap(oc, cue, pad):
+                        if oc.lang == "en" and detect_line_lang(oc.text) == "en":
+                            present_layers.add(lid)
+                        else:
+                            has_non_en_overlap = True
+                            break
+                if has_non_en_overlap:
+                    break
+            if has_non_en_overlap:
                 continue
+            n_present_layers = len(present_layers)
 
             for dst_lid in major_lids:
-                if dst_lid == src_lid:
+                if dst_lid in present_layers:
                     continue
-                span_min, span_max = layer_spans[dst_lid]
-                if cue.start_ms < span_min - margin or cue.end_ms > span_max + margin:
+                dst_cues = by_layer[dst_lid]
+                if any(_padded_overlap(dc, cue, pad) for dc in dst_cues):
                     continue
                 if any(ac.layer_id == dst_lid and _padded_overlap(ac, cue, pad) for ac in added):
                     continue
 
-                dst_cues = by_layer[dst_lid]
                 prev_ends = [dc.end_ms for dc in dst_cues if dc.end_ms <= cue.start_ms + slack]
                 next_starts = [dc.start_ms for dc in dst_cues if dc.start_ms >= cue.end_ms - slack]
-                left_bound = max(prev_ends) if prev_ends else (span_min - margin)
-                right_bound = min(next_starts) if next_starts else (span_max + margin)
-                if (right_bound - left_bound) < eff_min_gap_ms:
-                    continue
+                is_edge_gap = (not prev_ends) or (not next_starts)
+                if is_edge_gap:
+                    if len(major_lids) >= 3:
+                        if n_present_layers < 2:
+                            continue
+                    else:
+                        if is_boundary_distractor_text(
+                            cue.text,
+                            title=title,
+                            artist=artist,
+                            channel=channel,
+                            in_lyric_layer=True,
+                        ):
+                            continue
+                        if vocal_active_ratio(vocal_profile, cue.start_ms, cue.end_ms) < 0.30:
+                            continue
+                else:
+                    left_bound = max(prev_ends)
+                    right_bound = min(next_starts)
+                    if (right_bound - left_bound) < eff_min_gap_ms:
+                        continue
 
-                dst_lang = layer_langs[dst_lid]
                 added.append(
                     replace(
                         cue,
@@ -470,9 +506,10 @@ def share_solitary_cross_layer_cues(
                         source_segment_ids=list(cue.source_segment_ids),
                         bbox=list(cue.bbox),
                         qa_flags=list(cue.qa_flags) + ["cross_layer_inherited"],
+                        review_reasons=list(cue.review_reasons),
                         words=[dict(w) for w in cue.words],
                         layer_id=dst_lid,
-                        lang=dst_lang if dst_lang != "und" else cue.lang,
+                        lang="en",
                     )
                 )
 

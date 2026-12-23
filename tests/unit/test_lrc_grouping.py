@@ -523,8 +523,8 @@ def test_share_solitary_cross_layer_cues_inherits_english_bridge():
     ro_inherited = [c for c in result if c.layer_id == 2 and c.text == "Fly to the sky"]
     assert len(ja_inherited) == 1
     assert len(ro_inherited) == 1
-    assert ja_inherited[0].lang == "ja"
-    assert ro_inherited[0].lang == "ja-Latn"
+    assert ja_inherited[0].lang == "en"
+    assert ro_inherited[0].lang == "en"
     assert "cross_layer_inherited" in ja_inherited[0].qa_flags
     assert "cross_layer_inherited" in ro_inherited[0].qa_flags
     assert ja_inherited[0].start_ms == 31000
@@ -1898,3 +1898,145 @@ def test_revote_layer_languages_preserves_non_en_against_und_latn_and_keeps_gap_
     gap_cue = [c for c in consolidated if c.text == "Palayo sa mundo"][0]
     assert gap_cue.layer_id == 10
     assert gap_cue.lang == "es"
+
+
+def test_share_solitary_cross_layer_cues_3_layers_edge_preserves_en_lang():
+    from lyra_ocr.lyric.grouping import share_solitary_cross_layer_cues
+
+    cues: list[LyricCue] = []
+    # 3 major layers: ja (1), ja-Latn (2), vi (3); vi starts at 4000ms
+    for idx in range(8):
+        s = 4000 + idx * 4000
+        e = s + 2500
+        cues.append(LyricCue(start_ms=s, end_ms=e, text=f"日本語ライン{idx}", layer_id=1, lang="ja"))
+        cues.append(LyricCue(start_ms=s, end_ms=e, text=f"nihongo rain {idx}", layer_id=2, lang="ja-Latn"))
+        cues.append(LyricCue(start_ms=s, end_ms=e, text=f"Dong loi tieng Viet {idx}", layer_id=3, lang="vi"))
+
+    # Both ja and ja-Latn have an EN cue at the intro edge 0..2000ms (n_present_layers == 2)
+    cues.append(LyricCue(start_ms=0, end_ms=2000, text="Ready steady go", layer_id=1, lang="en"))
+    cues.append(LyricCue(start_ms=0, end_ms=2000, text="Ready steady go", layer_id=2, lang="en"))
+
+    # Only ja has an EN cue at the outro edge 40000..42000ms (n_present_layers == 1 < 2 -> must NOT copy)
+    cues.append(LyricCue(start_ms=40000, end_ms=42000, text="Single layer outro", layer_id=1, lang="en"))
+
+    result = share_solitary_cross_layer_cues(cues)
+    vi_copied = [c for c in result if c.layer_id == 3 and c.text == "Ready steady go"]
+    assert len(vi_copied) == 1
+    assert vi_copied[0].layer_id == 3
+    assert vi_copied[0].lang == "en"
+    assert "cross_layer_inherited" in vi_copied[0].qa_flags
+
+    # Single-layer edge cue on 3-layer video must NOT be copied to vi or ja-Latn
+    assert not any(c.layer_id in (2, 3) and c.text == "Single layer outro" for c in result)
+
+
+def test_share_solitary_cross_layer_cues_2_layers_edge_distractor_and_vocal_gate():
+    import numpy as np
+    from lyra_ocr.lyric.grouping import share_solitary_cross_layer_cues
+
+    def _base_two_layers() -> list[LyricCue]:
+        out: list[LyricCue] = []
+        for idx in range(8):
+            s = 5000 + idx * 4000
+            e = s + 2500
+            out.append(LyricCue(start_ms=s, end_ms=e, text=f"日本語ライン{idx}", layer_id=1, lang="ja"))
+            out.append(LyricCue(start_ms=s, end_ms=e, text=f"Dong loi tieng Viet {idx}", layer_id=2, lang="vi"))
+        return out
+
+    # Active vocal profile everywhere (50ms hop -> 1000 frames = 50s)
+    voiced = np.ones(1000, dtype=np.float32)
+    unvoiced = np.zeros(1000, dtype=np.float32)
+
+    # 1. Boundary distractor at edge -> rejected even when voiced
+    cues_distractor = _base_two_layers() + [
+        LyricCue(start_ms=0, end_ms=2000, text="Official Music Video", layer_id=1, lang="en"),
+    ]
+    res_distractor = share_solitary_cross_layer_cues(
+        cues_distractor, vocal_profile=voiced, title="Test Song", artist="Test Artist", channel="Test Channel"
+    )
+    assert not any(c.layer_id == 2 and c.text == "Official Music Video" for c in res_distractor)
+
+    # 2. Unvoiced edge EN cue -> rejected
+    cues_unvoiced = _base_two_layers() + [
+        LyricCue(start_ms=0, end_ms=2000, text="Fly to the sky", layer_id=1, lang="en"),
+    ]
+    res_unvoiced = share_solitary_cross_layer_cues(
+        cues_unvoiced, vocal_profile=unvoiced, title="Test Song", artist="Test Artist", channel="Test Channel"
+    )
+    assert not any(c.layer_id == 2 and c.text == "Fly to the sky" for c in res_unvoiced)
+
+    # 3. Voiced non-distractor edge EN cue -> copied with lang="en"
+    cues_voiced = _base_two_layers() + [
+        LyricCue(start_ms=0, end_ms=2000, text="Fly to the sky", layer_id=1, lang="en"),
+    ]
+    res_voiced = share_solitary_cross_layer_cues(
+        cues_voiced, vocal_profile=voiced, title="Test Song", artist="Test Artist", channel="Test Channel"
+    )
+    vi_copied = [c for c in res_voiced if c.layer_id == 2 and c.text == "Fly to the sky"]
+    assert len(vi_copied) == 1
+    assert vi_copied[0].lang == "en"
+    assert "cross_layer_inherited" in vi_copied[0].qa_flags
+
+
+def test_translation_wrap_uses_primary_layer_cue_count():
+    # Case 1: 2 simultaneous vi lines (10000..14000ms) + 1 ja cue (10000..14000ms) -> merged into 1 cue
+    vi_pair_1 = [
+        LyricCue(
+            start_ms=10000,
+            end_ms=14000,
+            text="Mot dong dich tieng Viet dai hon binh thuong",
+            y_center=0.78,
+            layer_id=2,
+            lang="vi",
+            source_track_ids=[10],
+        ),
+        LyricCue(
+            start_ms=10100,
+            end_ms=14000,
+            text="Va dong thu hai van thuoc cung mot cau nay.",
+            y_center=0.86,
+            layer_id=2,
+            lang="vi",
+            source_track_ids=[11],
+        ),
+    ]
+    ja_single = [
+        LyricCue(start_ms=10000, end_ms=14000, text="日本語の長い歌詞ライン", y_center=0.65, layer_id=1, lang="ja"),
+    ]
+    merged_res = dedupe_and_group(vi_pair_1, primary_layer_cues=ja_single)
+    assert len(merged_res) == 1
+    assert merged_res[0].text == "Mot dong dich tieng Viet dai hon binh thuong Va dong thu hai van thuoc cung mot cau nay."
+    assert merged_res[0].start_ms == 10000
+    assert merged_res[0].end_ms == 14000
+
+    # Case 2: 2 simultaneous vi lines (10000..14000ms) + 2 ja cues (10000..12000, 12000..14000) -> 2 cues with ja timestamps
+    vi_pair_2 = [
+        LyricCue(
+            start_ms=10000,
+            end_ms=14000,
+            text="Bau troi dem ruc sang",
+            y_center=0.78,
+            layer_id=2,
+            lang="vi",
+            source_track_ids=[20],
+        ),
+        LyricCue(
+            start_ms=10000,
+            end_ms=14000,
+            text="Giac mo van con mai",
+            y_center=0.86,
+            layer_id=2,
+            lang="vi",
+            source_track_ids=[21],
+        ),
+    ]
+    ja_double = [
+        LyricCue(start_ms=10000, end_ms=12000, text="一行目の歌詞", y_center=0.65, layer_id=1, lang="ja"),
+        LyricCue(start_ms=12000, end_ms=14000, text="二行目の歌詞", y_center=0.65, layer_id=1, lang="ja"),
+    ]
+    split_res = dedupe_and_group(vi_pair_2, primary_layer_cues=ja_double)
+    assert len(split_res) == 2
+    assert [(c.text, c.start_ms, c.end_ms) for c in split_res] == [
+        ("Bau troi dem ruc sang", 10000, 12000),
+        ("Giac mo van con mai", 12000, 14000),
+    ]

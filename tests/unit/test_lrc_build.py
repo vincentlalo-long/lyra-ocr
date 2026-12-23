@@ -2422,3 +2422,132 @@ def test_audit_and_recover_missing_lyrics_runs_quality_gate_and_consolidates_seg
     assert c503.text == "君ノ声モ 届カナイヨ"
     assert any("lang=en at 20.0s..23.0s" in w for w in warnings)
     assert any("lang=en at 30.0s..33.0s" in w for w in warnings)
+
+
+def test_vocal_gap_audit_detects_missing_lyrics_on_single_layer():
+    from lyra_ocr.audio.asr import ASRSegment, ASRTranscript, ASRWord
+    from lyra_ocr.lyric.build import audit_and_recover_missing_lyrics
+    from lyra_ocr.lyric.models import LyricCue
+
+    # 1 layer with cues at 0..2000 and 20000..22000
+    cues = [
+        LyricCue(start_ms=0, end_ms=2000, text="First lyric line", layer_id=1, lang="en", y_center=0.85, source_track_ids=[1]),
+        LyricCue(start_ms=20000, end_ms=22000, text="Second lyric line", layer_id=1, lang="en", y_center=0.85, source_track_ids=[2]),
+    ]
+    # 50ms hop -> 440 frames = 22000ms; active vocals in 5000..15000ms (frames 100..300)
+    vocal_profile = np.zeros(440, dtype=np.float32)
+    vocal_profile[100:300] = 0.9
+
+    asr = ASRTranscript(
+        language="en",
+        segments=[
+            ASRSegment(
+                text="Whisper hallucinated lyrics",
+                start_ms=6000,
+                end_ms=14000,
+                words=[ASRWord("Whisper", 6000, 8000), ASRWord("lyrics", 10000, 14000)],
+            )
+        ],
+    )
+
+    out_cues, warnings = audit_and_recover_missing_lyrics(
+        cues, [], [], vocal_profile=vocal_profile, asr_transcript=asr
+    )
+    assert any("suspected_missing_lyrics" in w for w in warnings)
+    # Must NEVER insert Whisper text into cues
+    assert len(out_cues) == 2
+    assert all("Whisper" not in c.text for c in out_cues)
+
+    # Instrumental break (unvoiced profile) -> no suspected_missing_lyrics warning
+    silent_profile = np.zeros(440, dtype=np.float32)
+    _, silent_warnings = audit_and_recover_missing_lyrics(
+        cues, [], [], vocal_profile=silent_profile, asr_transcript=asr
+    )
+    assert not any("suspected_missing_lyrics" in w for w in silent_warnings)
+
+
+def test_vocal_gap_audit_rescues_review_track_respecting_include_review():
+    from lyra_ocr.lyric.build import audit_and_recover_missing_lyrics
+    from lyra_ocr.lyric.models import LyricCue
+
+    cues = [
+        LyricCue(start_ms=0, end_ms=2000, text="First lyric line", layer_id=1, lang="en", y_center=0.85, source_track_ids=[1]),
+        LyricCue(start_ms=20000, end_ms=22000, text="Second lyric line", layer_id=1, lang="en", y_center=0.85, source_track_ids=[2]),
+    ]
+    vocal_profile = np.zeros(440, dtype=np.float32)
+    vocal_profile[100:300] = 0.9
+
+    tracks = [
+        {
+            "track_id": 77,
+            "start_ms": 8000,
+            "end_ms": 14000,
+            "label": "lyric",
+            "decision": "review",
+            "confidence": 0.85,
+            "features": {"dominant_text": "Rescued chorus line here", "layer_id": 1, "mean_centroid": [0.5, 0.85]},
+            "segments": [
+                {"segment_id": 0, "start_ms": 8000, "end_ms": 14000, "text": "Rescued chorus line here", "confidence": 0.85},
+            ],
+        }
+    ]
+    skipped_no_review = [
+        {"track_id": 77, "segment_id": 0, "reason": "review", "label": "lyric", "decision": "review", "text": "Rescued chorus line here"},
+        {"track_id": 77, "segment_id": 1, "reason": "review", "label": "lyric", "decision": "review", "text": "Other segment"},
+    ]
+
+    # include_review=False -> must NOT insert review_required cue, emits warning
+    out_no_rev, warn_no_rev = audit_and_recover_missing_lyrics(
+        cues, tracks, skipped_no_review, vocal_profile=vocal_profile, include_review=False
+    )
+    assert len(out_no_rev) == 2
+    assert any("suspected_missing_lyrics" in w for w in warn_no_rev)
+    assert len(skipped_no_review) == 2
+
+    # include_review=True -> rescues track with review_required=True and removes only (77, 0) from skipped
+    skipped_with_review = [dict(s) for s in skipped_no_review]
+    out_with_rev, _ = audit_and_recover_missing_lyrics(
+        cues, tracks, skipped_with_review, vocal_profile=vocal_profile, include_review=True
+    )
+    rescued = [c for c in out_with_rev if 77 in c.source_track_ids]
+    assert len(rescued) == 1
+    assert rescued[0].review_required is True
+    assert rescued[0].text == "Rescued chorus line here"
+    assert [(s["track_id"], s["segment_id"]) for s in skipped_with_review] == [(77, 1)]
+
+
+def test_audit_and_recover_missing_lyrics_cleans_skipped_per_segment_id():
+    from lyra_ocr.lyric.build import audit_and_recover_missing_lyrics
+    from lyra_ocr.lyric.models import LyricCue
+
+    cues: list[LyricCue] = []
+    for i in range(10):
+        s = (i + 1) * 5000
+        e = s + 2500
+        cues.append(LyricCue(start_ms=s, end_ms=e, text=f"日本語ライン{i}", layer_id=1, lang="ja", y_center=0.75, source_track_ids=[i + 1]))
+        if i != 2:  # gap at 15000..17500
+            cues.append(LyricCue(start_ms=s, end_ms=e, text=f"English line {i}", layer_id=2, lang="en", y_center=0.88, source_track_ids=[100 + i]))
+
+    tracks = [
+        {
+            "track_id": 801,
+            "start_ms": 15000,
+            "end_ms": 17500,
+            "label": "lyric",
+            "decision": "review",
+            "confidence": 0.90,
+            "features": {"dominant_text": "Recovered segment zero", "layer_id": 2, "mean_centroid": [0.5, 0.88]},
+            "segments": [
+                {"segment_id": 0, "start_ms": 15000, "end_ms": 17500, "text": "Recovered segment zero", "confidence": 0.90},
+            ],
+        }
+    ]
+    skipped = [
+        {"track_id": 801, "segment_id": 0, "reason": "review", "label": "lyric", "decision": "review", "text": "Recovered segment zero"},
+        {"track_id": 801, "segment_id": 1, "reason": "review", "label": "lyric", "decision": "review", "text": "Unrescued segment one"},
+    ]
+
+    out_cues, _ = audit_and_recover_missing_lyrics(cues, tracks, skipped)
+    assert any(801 in c.source_track_ids for c in out_cues)
+    # Only segment 0 was rescued; segment 1 must remain in skipped
+    assert [(s["track_id"], s["segment_id"]) for s in skipped] == [(801, 1)]

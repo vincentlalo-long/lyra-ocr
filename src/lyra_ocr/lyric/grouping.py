@@ -221,6 +221,42 @@ def _resolve_continuation_limit(
     return max(base_limit, cont_limit)
 
 
+def _merge_two_wrap_cues(
+    l1: LyricCue,
+    l2: LyricCue,
+    t_start: int,
+    t_end: int,
+) -> LyricCue:
+    """Merge two vertically stacked simultaneous cues into a single combined cue."""
+    combined = f"{l1.text.strip()} {l2.text.strip()}"
+    lang = l1.lang if l1.lang and l1.lang != "und" else l2.lang
+    is_unspaced = _is_unspaced_cjk_cue(lang, combined)
+    sep = "" if is_unspaced else " "
+    raw_1 = (l1.raw_text or l1.text).strip()
+    raw_2 = (l2.raw_text or l2.text).strip()
+    tids = sorted(set(l1.source_track_ids + l2.source_track_ids), key=_track_sort_key)
+    sids = sorted(set(l1.source_segment_ids + l2.source_segment_ids), key=_track_sort_key)
+    qa = list(dict.fromkeys(list(l1.qa_flags) + list(l2.qa_flags) + ["multiline_merged"]))
+    review_reasons = list(dict.fromkeys(list(l1.review_reasons) + list(l2.review_reasons)))
+    return replace(
+        l1,
+        start_ms=t_start,
+        end_ms=t_end,
+        text=f"{l1.text.strip()}{sep}{l2.text.strip()}",
+        raw_text=f"{raw_1}{sep}{raw_2}",
+        source_track_ids=tids,
+        source_segment_ids=sids,
+        confidence=round((l1.confidence + l2.confidence) / 2.0, 4),
+        review_required=l1.review_required or l2.review_required,
+        x_center=round((l1.x_center + l2.x_center) / 2.0, 4),
+        y_center=round((l1.y_center + l2.y_center) / 2.0, 4),
+        qa_flags=qa,
+        review_reasons=review_reasons,
+        lang=lang,
+        words=_merge_cue_words(l1.words, l2.words),
+    )
+
+
 def _try_merge_short_wrap(
     grp: list[LyricCue],
     t_start: int,
@@ -272,34 +308,62 @@ def _try_merge_short_wrap(
         if len(combined.split()) > word_limit:
             return None
 
-    sep = "" if is_unspaced else " "
-    raw_1 = (l1.raw_text or l1.text).strip()
-    raw_2 = (l2.raw_text or l2.text).strip()
-    tids = sorted(set(l1.source_track_ids + l2.source_track_ids), key=_track_sort_key)
-    sids = sorted(set(l1.source_segment_ids + l2.source_segment_ids), key=_track_sort_key)
-    qa = list(dict.fromkeys(list(l1.qa_flags) + list(l2.qa_flags) + ["multiline_merged"]))
-    return replace(
-        l1,
-        start_ms=t_start,
-        end_ms=t_end,
-        text=f"{l1.text.strip()}{sep}{l2.text.strip()}",
-        raw_text=f"{raw_1}{sep}{raw_2}",
-        source_track_ids=tids,
-        source_segment_ids=sids,
-        confidence=round((l1.confidence + l2.confidence) / 2.0, 4),
-        review_required=l1.review_required or l2.review_required,
-        x_center=round((l1.x_center + l2.x_center) / 2.0, 4),
-        y_center=round((l1.y_center + l2.y_center) / 2.0, 4),
-        qa_flags=qa,
-        lang=lang,
-        words=_merge_cue_words(l1.words, l2.words),
-    )
+    return _merge_two_wrap_cues(l1, l2, t_start, t_end)
+
+
+def _resolve_primary_guided_pair(
+    grp: list[LyricCue],
+    t_start: int,
+    t_end: int,
+    primary_layer_cues: list[LyricCue] | None,
+    primary_lids: set[Any],
+    primary_ids: set[int],
+) -> list[LyricCue] | None:
+    """Resolve 2 simultaneous translation lines using primary-layer cue count in the same span."""
+    if len(grp) != 2 or not primary_layer_cues:
+        return None
+    l1, l2 = grp[0], grp[1]
+    if id(l1) in primary_ids or id(l2) in primary_ids:
+        return None
+    if l1.layer_id is not None and l1.layer_id in primary_lids:
+        return None
+    if abs(l1.start_ms - l2.start_ms) > 500 or abs(l1.end_ms - l2.end_ms) > 500:
+        return None
+
+    span_dur = max(1, t_end - t_start)
+    overlapping = [
+        pc
+        for pc in primary_layer_cues
+        if (ov := min(pc.end_ms, t_end) - max(pc.start_ms, t_start)) > 0
+        and (ov >= 0.4 * max(1, pc.end_ms - pc.start_ms) or ov >= 0.4 * span_dur)
+    ]
+    overlapping.sort(key=lambda c: (c.start_ms, c.end_ms))
+
+    if len(overlapping) == 1:
+        return [_merge_two_wrap_cues(l1, l2, t_start, t_end)]
+
+    if len(overlapping) == 2:
+        for cue, pc in zip((l1, l2), overlapping):
+            cue.start_ms = pc.start_ms
+            cue.end_ms = pc.end_ms
+            cue.timing_source = "primary_layer"
+            if cue.words and not all(
+                _word_timing_fits_span(word, pc.start_ms, pc.end_ms) for word in cue.words
+            ):
+                cue.words = []
+                cue.qa_flags = [f for f in cue.qa_flags if f not in {"asr_aligned", "asr_word_aligned"}]
+            if "primary_layer_timed" not in cue.qa_flags:
+                cue.qa_flags = list(cue.qa_flags) + ["primary_layer_timed"]
+        return [l1, l2]
+
+    return None
 
 
 def resolve_simultaneous_multiline_cues(
     cues: list[LyricCue],
     *,
     asr_transcript: Any = None,
+    primary_layer_cues: list[LyricCue] | None = None,
     short_wrap_max_dur_ms: int | None = None,
     short_wrap_max_words: int | None = None,
     min_stagger_gap_ms: int | None = None,
@@ -313,6 +377,8 @@ def resolve_simultaneous_multiline_cues(
     eff_max_dur = cfg.short_wrap_max_dur_ms if short_wrap_max_dur_ms is None else short_wrap_max_dur_ms
     eff_max_words = cfg.short_wrap_max_words if short_wrap_max_words is None else short_wrap_max_words
     eff_stagger_gap = cfg.min_stagger_gap_ms if min_stagger_gap_ms is None else min_stagger_gap_ms
+    primary_lids = {pc.layer_id for pc in (primary_layer_cues or []) if pc.layer_id is not None}
+    primary_ids = {id(pc) for pc in (primary_layer_cues or [])}
 
     by_layer: dict[Any, list[LyricCue]] = defaultdict(list)
     for cue in cues:
@@ -379,6 +445,13 @@ def resolve_simultaneous_multiline_cues(
 
             t_start = min(c.start_ms for c in grp)
             t_end = max(c.end_ms for c in grp)
+            primary_resolved = _resolve_primary_guided_pair(
+                grp, t_start, t_end, primary_layer_cues, primary_lids, primary_ids
+            )
+            if primary_resolved is not None:
+                resolved.extend(primary_resolved)
+                continue
+
             merged_wrap = _try_merge_short_wrap(grp, t_start, t_end, eff_max_dur, eff_max_words, cfg)
             if merged_wrap is not None:
                 resolved.append(merged_wrap)
@@ -599,6 +672,7 @@ def dedupe_and_group(
     cues: list[LyricCue],
     *,
     asr_transcript: Any = None,
+    primary_layer_cues: list[LyricCue] | None = None,
     thresholds: GroupingThresholds | None = None,
 ) -> list[LyricCue]:
     """Deduplicate repeated OCR cues within each layer, resolve multiline cues, and clamp overlaps."""
@@ -611,32 +685,64 @@ def dedupe_and_group(
 
     sorted_cues = sorted(cues, key=_cue_sort_key)
     merged: list[LyricCue] = []
+    merged_by_layer: dict[Any, list[LyricCue]] = defaultdict(list)
+
     for cue in sorted_cues:
-        matched_idx = -1
-        for i, existing in enumerate(merged):
-            has_intervening = any(
-                j != i
-                and other.layer_id == existing.layer_id
-                and existing.start_ms < other.start_ms < cue.start_ms
-                and string_similarity(other.text, cue.text) < cfg.dedupe_text_similarity
-                and string_similarity(other.text, existing.text) < cfg.dedupe_text_similarity
-                for j, other in enumerate(merged)
-            )
+        # Collect candidate layer buckets that can legally merge with cue.
+        if cue.layer_id is None:
+            candidate_lids = list(merged_by_layer.keys())
+        else:
+            candidate_lids = [cue.layer_id]
+            if None in merged_by_layer:
+                candidate_lids.append(None)
+
+        # Single O(len(bucket)) backward pass per candidate layer computes intervening
+        # dissimilar-cue flags in O(N^2) overall time instead of O(N^3).
+        intervening_by_id: dict[int, bool] = {}
+        for lid in candidate_lids:
+            layer_cues = merged_by_layer.get(lid)
+            if not layer_cues:
+                continue
+            max_dissimilar_start = -1
+            for existing in reversed(layer_cues):
+                intervening_by_id[id(existing)] = max_dissimilar_start > existing.start_ms
+                if (
+                    existing.start_ms < cue.start_ms
+                    and string_similarity(existing.text, cue.text) < cfg.dedupe_text_similarity
+                ):
+                    if existing.start_ms > max_dissimilar_start:
+                        max_dissimilar_start = existing.start_ms
+
+        matched_target: LyricCue | None = None
+        for existing in merged:
+            if id(existing) not in intervening_by_id:
+                continue
             if _should_merge_duplicate_cue(
                 existing,
                 cue,
                 asr_transcript,
                 cfg,
-                has_intervening_same_layer_cue=has_intervening,
+                has_intervening_same_layer_cue=intervening_by_id[id(existing)],
             ):
-                matched_idx = i
+                matched_target = existing
                 break
-        if matched_idx >= 0:
-            _merge_cue_into_target(merged[matched_idx], cue, cfg)
+        if matched_target is not None:
+            prev_lid = matched_target.layer_id
+            _merge_cue_into_target(matched_target, cue, cfg)
+            if matched_target.layer_id != prev_lid:
+                merged_by_layer[prev_lid].remove(matched_target)
+                merged_by_layer[matched_target.layer_id].append(matched_target)
+                merged_by_layer[matched_target.layer_id].sort(key=_cue_sort_key)
         else:
             merged.append(cue)
+            merged_by_layer[cue.layer_id].append(cue)
 
-    merged = resolve_simultaneous_multiline_cues(merged, asr_transcript=asr_transcript, thresholds=cfg)
+    merged = resolve_simultaneous_multiline_cues(
+        merged,
+        asr_transcript=asr_transcript,
+        primary_layer_cues=primary_layer_cues,
+        thresholds=cfg,
+    )
 
     by_layer: dict[Any, list[LyricCue]] = defaultdict(list)
     for cue in merged:

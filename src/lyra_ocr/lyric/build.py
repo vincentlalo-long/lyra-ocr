@@ -228,6 +228,109 @@ def _pick_track_span_and_text(
     return tr_start, tr_end, dom_text, tr_conf, None
 
 
+def _merge_covered_intervals(intervals: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    """Merge overlapping or touching [start_ms, end_ms] intervals."""
+    if not intervals:
+        return []
+    ordered = sorted(intervals)
+    merged: list[tuple[int, int]] = [ordered[0]]
+    for s, e in ordered[1:]:
+        prev_s, prev_e = merged[-1]
+        if s <= prev_e:
+            merged[-1] = (prev_s, max(prev_e, e))
+        else:
+            merged.append((s, e))
+    return merged
+
+
+def _find_empty_spans(
+    cues: list[LyricCue],
+    *,
+    profile_dur_ms: int,
+    min_gap_ms: int,
+) -> list[tuple[int, int]]:
+    """Return [start_ms, end_ms] empty spans of length >= min_gap_ms across cues."""
+    covered = _merge_covered_intervals([(max(0, c.start_ms), max(c.start_ms, c.end_ms)) for c in cues])
+    if not covered:
+        return [(0, profile_dur_ms)] if profile_dur_ms >= min_gap_ms else []
+
+    spans: list[tuple[int, int]] = []
+    if covered[0][0] >= min_gap_ms:
+        spans.append((0, covered[0][0]))
+    for idx in range(len(covered) - 1):
+        gap_s = covered[idx][1]
+        gap_e = covered[idx + 1][0]
+        if gap_e - gap_s >= min_gap_ms:
+            spans.append((gap_s, gap_e))
+    if profile_dur_ms - covered[-1][1] >= min_gap_ms:
+        spans.append((covered[-1][1], profile_dur_ms))
+    return spans
+
+
+def _is_candidate_used(
+    tid_str: str,
+    seg_id: Any,
+    used_whole_track_ids: set[str],
+    used_segment_keys: set[tuple[str, str]],
+) -> bool:
+    if not tid_str:
+        return False
+    if tid_str in used_whole_track_ids:
+        return True
+    if seg_id is not None and (tid_str, str(seg_id)) in used_segment_keys:
+        return True
+    return False
+
+
+def _record_rescued_key(
+    tid_str: str,
+    seg_id: Any,
+    used_whole_track_ids: set[str],
+    used_segment_keys: set[tuple[str, str]],
+    rescued_track_id_strs: set[str],
+    rescued_whole_track_ids: set[str],
+    rescued_segment_keys: set[tuple[str, str]],
+) -> None:
+    if not tid_str:
+        return
+    rescued_track_id_strs.add(tid_str)
+    if seg_id is not None:
+        used_segment_keys.add((tid_str, str(seg_id)))
+        rescued_segment_keys.add((tid_str, str(seg_id)))
+    else:
+        used_whole_track_ids.add(tid_str)
+        rescued_whole_track_ids.add(tid_str)
+
+
+def _passes_rescue_quality_gate(
+    cand_text: str,
+    cand_conf: float | None,
+    tr_layer_kind: Any,
+    corpus_vocab: dict[str, int],
+    corr_cfg: CorrectionConfig,
+) -> tuple[bool, str]:
+    det_lang = detect_line_lang(cand_text)
+    if cand_conf is not None and cand_conf < corr_cfg.min_ocr_confidence:
+        return False, det_lang
+    quality = text_quality(cand_text, corpus_vocab)
+    n_words = len(cand_text.split())
+    oov = oov_ratio(cand_text, corpus_vocab)
+    is_non_en = bool(
+        det_lang
+        and det_lang != "und"
+        and get_language_profile(det_lang).bypass_en_oov_gate
+    )
+    is_trusted_lyric_layer = (
+        tr_layer_kind == "lyric"
+        and (cand_conf is None or cand_conf >= 0.70)
+        and quality >= corr_cfg.min_text_quality_hard
+    )
+    if not (is_non_en or is_trusted_lyric_layer):
+        if _quality_gate(cand_conf, quality, n_words, oov, corr_cfg):
+            return False, det_lang
+    return True, det_lang
+
+
 def audit_and_recover_missing_lyrics(
     cues: list[LyricCue],
     tracks: list[dict[str, Any]],
@@ -237,9 +340,15 @@ def audit_and_recover_missing_lyrics(
     frame_height: int = 720,
     thresholds: GroupingThresholds | None = None,
     correction_config: CorrectionConfig | None = None,
+    vocal_profile: np.ndarray | None = None,
+    asr_transcript: ASRTranscript | None = None,
+    include_review: bool = False,
+    min_vocal_gap_ms: int = 8000,
+    min_vocal_gap_ratio: float = 0.35,
 ) -> tuple[list[LyricCue], list[str]]:
-    """Audit parallel major layers for coverage gaps, rescue dropped tracks, and flag remaining gaps."""
-    if not cues:
+    """Audit parallel major layers and long vocal gaps, rescue dropped tracks, and flag remaining gaps."""
+    has_vocal_profile = vocal_profile is not None and len(vocal_profile) > 0
+    if not cues and not has_vocal_profile:
         return cues, []
 
     cfg = thresholds or DEFAULT_GROUPING_THRESHOLDS
@@ -259,17 +368,21 @@ def audit_and_recover_missing_lyrics(
             voted_lang = next((c.lang for c in lcues if c.lang and c.lang != "und"), "und")
         major_keys.append((lid, voted_lang))
 
-    if len(major_keys) < 2:
+    if len(major_keys) < 2 and not has_vocal_profile:
         return cues, []
 
-    target_mean_y = {
-        key: sum(c.y_center for c in by_layer_id[key[0]]) / len(by_layer_id[key[0]])
-        for key in major_keys
-    }
+    used_whole_track_ids: set[str] = set()
+    used_segment_keys: set[tuple[str, str]] = set()
+    for cue in cues:
+        tids = [str(tid) for tid in cue.source_track_ids if tid is not None]
+        sids = [str(sid) for sid in cue.source_segment_ids if sid is not None]
+        if sids:
+            for tid_s in tids:
+                for sid_s in sids:
+                    used_segment_keys.add((tid_s, sid_s))
+        else:
+            used_whole_track_ids.update(tids)
 
-    used_track_id_strs: set[str] = {
-        str(tid) for cue in cues for tid in cue.source_track_ids if tid is not None
-    }
     skipped_reasons_by_tid: dict[str, set[str]] = defaultdict(set)
     skipped_items_by_tid: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for item in skipped:
@@ -278,138 +391,256 @@ def audit_and_recover_missing_lyrics(
             skipped_reasons_by_tid[tid_key].add(str(item.get("reason", "")))
             skipped_items_by_tid[tid_key].append(item)
 
-    anchor_entries: list[tuple[tuple[Any, str], LyricCue]] = []
-    for key in major_keys:
-        for cue in by_layer_id[key[0]]:
-            anchor_entries.append((key, cue))
-    anchor_entries.sort(key=lambda item: (item[1].start_ms, item[1].end_ms, str(item[0][0])))
-
-    flagged_intervals: dict[tuple[Any, str], list[tuple[int, int]]] = defaultdict(list)
     warnings: list[str] = []
     rescued_cues: list[LyricCue] = []
     rescued_track_id_strs: set[str] = set()
+    rescued_whole_track_ids: set[str] = set()
+    rescued_segment_keys: set[tuple[str, str]] = set()
 
-    cue_pad = cfg.audit_cue_overlap_pad_ms
-    track_pad = cfg.audit_track_overlap_pad_ms
+    # 1. Parallel-layer coverage audit (requires >= 2 major layers)
+    if len(major_keys) >= 2:
+        target_mean_y = {
+            key: sum(c.y_center for c in by_layer_id[key[0]]) / len(by_layer_id[key[0]])
+            for key in major_keys
+        }
+        anchor_entries: list[tuple[tuple[Any, str], LyricCue]] = []
+        for key in major_keys:
+            for cue in by_layer_id[key[0]]:
+                anchor_entries.append((key, cue))
+        anchor_entries.sort(key=lambda item: (item[1].start_ms, item[1].end_ms, str(item[0][0])))
 
-    for src_key, anchor in anchor_entries:
-        for target_key in major_keys:
-            if target_key == src_key:
-                continue
-            target_lid, target_lang = target_key
+        flagged_intervals: dict[tuple[Any, str], list[tuple[int, int]]] = defaultdict(list)
+        cue_pad = cfg.audit_cue_overlap_pad_ms
+        track_pad = cfg.audit_track_overlap_pad_ms
 
-            has_target_cue = any(
-                dc.start_ms < anchor.end_ms + cue_pad and dc.end_ms > anchor.start_ms - cue_pad
-                for dc in by_layer_id[target_lid]
-            )
-            if has_target_cue:
-                continue
-
-            already_flagged = any(
-                fs < anchor.end_ms + cue_pad and fe > anchor.start_ms - cue_pad
-                for fs, fe in flagged_intervals[target_key]
-            )
-            if already_flagged:
-                continue
-
-            best_candidate: tuple[tuple[int, int, float], dict[str, Any], tuple[int, int, str, float | None, int | None], float, float] | None = None
-            for track in tracks:
-                if not isinstance(track, dict):
+        for src_key, anchor in anchor_entries:
+            for target_key in major_keys:
+                if target_key == src_key:
                     continue
-                tid = track.get("track_id")
-                tid_str = str(tid) if tid is not None else ""
-                if tid_str and tid_str in used_track_id_strs:
-                    continue
+                target_lid, target_lang = target_key
 
-                tr_start, tr_end, cand_text, cand_conf, seg_id = _pick_track_span_and_text(
-                    track, anchor.start_ms, anchor.end_ms, track_pad
+                has_target_cue = any(
+                    dc.start_ms < anchor.end_ms + cue_pad and dc.end_ms > anchor.start_ms - cue_pad
+                    for dc in by_layer_id[target_lid]
                 )
-                if not cand_text:
-                    continue
-                overlap_ms = min(tr_end, anchor.end_ms + track_pad) - max(tr_start, anchor.start_ms - track_pad)
-                if overlap_ms <= 0:
-                    continue
-                if _is_hard_rejected_track(
-                    track,
-                    cand_text,
-                    skipped_reasons_by_tid.get(tid_str, set()),
-                    skipped_items=skipped_items_by_tid.get(tid_str, ()),
-                ):
+                if has_target_cue:
                     continue
 
-                features = track.get("features") or {}
-                tr_lid = features.get("layer_id") if isinstance(features, dict) else None
-                tr_layer_kind = features.get("layer_kind") if isinstance(features, dict) else None
-                tr_x, tr_y = _track_centroid(track, frame_width, frame_height)
-                det_lang = detect_line_lang(cand_text)
-                if cand_conf is not None and cand_conf < corr_cfg.min_ocr_confidence:
+                already_flagged = any(
+                    fs < anchor.end_ms + cue_pad and fe > anchor.start_ms - cue_pad
+                    for fs, fe in flagged_intervals[target_key]
+                )
+                if already_flagged:
                     continue
-                quality = text_quality(cand_text, corpus_vocab)
-                n_words = len(cand_text.split())
-                oov = oov_ratio(cand_text, corpus_vocab)
-                is_non_en = bool(
-                    det_lang
-                    and det_lang != "und"
-                    and get_language_profile(det_lang).bypass_en_oov_gate
-                )
-                is_trusted_lyric_layer = (
-                    tr_layer_kind == "lyric"
-                    and (cand_conf is None or cand_conf >= 0.70)
-                    and quality >= corr_cfg.min_text_quality_hard
-                )
-                if not (is_non_en or is_trusted_lyric_layer):
-                    if _quality_gate(cand_conf, quality, n_words, oov, corr_cfg):
+
+                best_candidate: tuple[tuple[int, int, float], dict[str, Any], tuple[int, int, str, float | None, int | None], float, float] | None = None
+                for track in tracks:
+                    if not isinstance(track, dict):
                         continue
-                lang_matches = (det_lang == target_lang) or (target_lang == "ja" and det_lang == "zh")
-                matches_layer = (tr_lid == target_lid) or (
-                    lang_matches and abs(tr_y - target_mean_y[target_key]) <= cfg.audit_max_y_dist
-                )
-                if not matches_layer:
-                    continue
+                    tid = track.get("track_id")
+                    tid_str = str(tid) if tid is not None else ""
+                    if tid_str and tid_str in used_whole_track_ids:
+                        continue
 
-                score = (1 if tr_lid == target_lid else 0, overlap_ms, float(cand_conf or 0.0))
-                if best_candidate is None or score > best_candidate[0]:
-                    best_candidate = (score, track, (tr_start, tr_end, cand_text, cand_conf, seg_id), tr_x, tr_y)
+                    tr_start, tr_end, cand_text, cand_conf, seg_id = _pick_track_span_and_text(
+                        track, anchor.start_ms, anchor.end_ms, track_pad
+                    )
+                    if not cand_text or _is_candidate_used(tid_str, seg_id, used_whole_track_ids, used_segment_keys):
+                        continue
+                    overlap_ms = min(tr_end, anchor.end_ms + track_pad) - max(tr_start, anchor.start_ms - track_pad)
+                    if overlap_ms <= 0:
+                        continue
+                    if _is_hard_rejected_track(
+                        track,
+                        cand_text,
+                        skipped_reasons_by_tid.get(tid_str, set()),
+                        skipped_items=skipped_items_by_tid.get(tid_str, ()),
+                    ):
+                        continue
 
-            if best_candidate is not None:
-                _, track, (tr_start, tr_end, cand_text, cand_conf, seg_id), tr_x, tr_y = best_candidate
-                tid = track.get("track_id")
-                tid_str = str(tid) if tid is not None else ""
-                tr_decision = str(track.get("decision") or "review")
-                rescued_cue = LyricCue(
-                    start_ms=tr_start,
-                    end_ms=tr_end,
-                    text=cand_text,
-                    raw_text=cand_text,
-                    source_track_ids=[tid] if tid is not None else [],
-                    source_segment_ids=[seg_id] if seg_id is not None else [],
-                    confidence=float(cand_conf if cand_conf is not None else 0.0),
-                    decision=tr_decision,
-                    review_required=(tr_decision == "review"),
-                    bbox=list(track.get("bbox") or []),
-                    x_center=tr_x,
-                    y_center=tr_y,
-                    qa_flags=["cross_layer_gap_rescued"],
-                    ocr_confidence=cand_conf,
-                    layer_id=target_lid,
-                    lang=target_lang,
-                )
-                rescued_cues.append(rescued_cue)
-                by_layer_id[target_lid].append(rescued_cue)
-                if tid_str:
-                    used_track_id_strs.add(tid_str)
-                    rescued_track_id_strs.add(tid_str)
-            else:
+                    features = track.get("features") or {}
+                    tr_lid = features.get("layer_id") if isinstance(features, dict) else None
+                    tr_layer_kind = features.get("layer_kind") if isinstance(features, dict) else None
+                    tr_x, tr_y = _track_centroid(track, frame_width, frame_height)
+                    ok, det_lang = _passes_rescue_quality_gate(
+                        cand_text, cand_conf, tr_layer_kind, corpus_vocab, corr_cfg
+                    )
+                    if not ok:
+                        continue
+                    lang_matches = (det_lang == target_lang) or (target_lang == "ja" and det_lang == "zh")
+                    matches_layer = (tr_lid == target_lid) or (
+                        lang_matches and abs(tr_y - target_mean_y[target_key]) <= cfg.audit_max_y_dist
+                    )
+                    if not matches_layer:
+                        continue
+
+                    score = (1 if tr_lid == target_lid else 0, overlap_ms, float(cand_conf or 0.0))
+                    if best_candidate is None or score > best_candidate[0]:
+                        best_candidate = (score, track, (tr_start, tr_end, cand_text, cand_conf, seg_id), tr_x, tr_y)
+
+                if best_candidate is not None:
+                    _, track, (tr_start, tr_end, cand_text, cand_conf, seg_id), tr_x, tr_y = best_candidate
+                    tid = track.get("track_id")
+                    tid_str = str(tid) if tid is not None else ""
+                    tr_decision = str(track.get("decision") or "review")
+                    rescued_cue = LyricCue(
+                        start_ms=tr_start,
+                        end_ms=tr_end,
+                        text=cand_text,
+                        raw_text=cand_text,
+                        source_track_ids=[tid] if tid is not None else [],
+                        source_segment_ids=[seg_id] if seg_id is not None else [],
+                        confidence=float(cand_conf if cand_conf is not None else 0.0),
+                        decision=tr_decision,
+                        review_required=(tr_decision == "review"),
+                        bbox=list(track.get("bbox") or []),
+                        x_center=tr_x,
+                        y_center=tr_y,
+                        qa_flags=["cross_layer_gap_rescued"],
+                        ocr_confidence=cand_conf,
+                        layer_id=target_lid,
+                        lang=target_lang,
+                    )
+                    rescued_cues.append(rescued_cue)
+                    by_layer_id[target_lid].append(rescued_cue)
+                    _record_rescued_key(
+                        tid_str,
+                        seg_id,
+                        used_whole_track_ids,
+                        used_segment_keys,
+                        rescued_track_id_strs,
+                        rescued_whole_track_ids,
+                        rescued_segment_keys,
+                    )
+                else:
+                    warnings.append(
+                        f"missing_parallel_cue: lang={target_lang} at {anchor.start_ms / 1000:.1f}s..{anchor.end_ms / 1000:.1f}s"
+                    )
+                    flagged_intervals[target_key].append((anchor.start_ms, anchor.end_ms))
+
+    # 2. Vocal-gap audit for long empty spans (works on 1-layer and multi-layer videos)
+    if has_vocal_profile and vocal_profile is not None:
+        profile_dur_ms = len(vocal_profile) * 50
+        default_lid = next(iter(by_layer_id.keys())) if len(by_layer_id) == 1 else None
+        default_lang = (
+            vote_layer_lang([c.lang for c in by_layer_id[default_lid] if c.lang])
+            if default_lid is not None
+            else "und"
+        )
+        current_cues = list(cues) + rescued_cues
+        empty_spans = _find_empty_spans(
+            current_cues, profile_dur_ms=profile_dur_ms, min_gap_ms=min_vocal_gap_ms
+        )
+        for gap_s, gap_e in empty_spans:
+            v_ratio = vocal_active_ratio(vocal_profile, gap_s, gap_e)
+            if v_ratio < min_vocal_gap_ratio:
+                continue
+
+            gap_rescued_spans: list[tuple[int, int]] = []
+            if include_review:
+                for track in tracks:
+                    if not isinstance(track, dict):
+                        continue
+                    tid = track.get("track_id")
+                    tid_str = str(tid) if tid is not None else ""
+                    if tid_str and tid_str in used_whole_track_ids:
+                        continue
+                    tr_start, tr_end, cand_text, cand_conf, seg_id = _pick_track_span_and_text(
+                        track, gap_s, gap_e, 0
+                    )
+                    if not cand_text or _is_candidate_used(tid_str, seg_id, used_whole_track_ids, used_segment_keys):
+                        continue
+                    overlap_ms = min(tr_end, gap_e) - max(tr_start, gap_s)
+                    if overlap_ms <= 0:
+                        continue
+                    if _is_hard_rejected_track(
+                        track,
+                        cand_text,
+                        skipped_reasons_by_tid.get(tid_str, set()),
+                        skipped_items=skipped_items_by_tid.get(tid_str, ()),
+                    ):
+                        continue
+                    features = track.get("features") or {}
+                    tr_lid = features.get("layer_id") if isinstance(features, dict) else None
+                    tr_layer_kind = features.get("layer_kind") if isinstance(features, dict) else None
+                    ok, det_lang = _passes_rescue_quality_gate(
+                        cand_text, cand_conf, tr_layer_kind, corpus_vocab, corr_cfg
+                    )
+                    if not ok:
+                        continue
+                    tr_x, tr_y = _track_centroid(track, frame_width, frame_height)
+                    cue_lid = tr_lid if tr_lid is not None else default_lid
+                    cue_lang = det_lang if det_lang != "und" else default_lang
+                    rescued_cue = LyricCue(
+                        start_ms=tr_start,
+                        end_ms=tr_end,
+                        text=cand_text,
+                        raw_text=cand_text,
+                        source_track_ids=[tid] if tid is not None else [],
+                        source_segment_ids=[seg_id] if seg_id is not None else [],
+                        confidence=float(cand_conf if cand_conf is not None else 0.0),
+                        decision="review",
+                        review_required=True,
+                        bbox=list(track.get("bbox") or []),
+                        x_center=tr_x,
+                        y_center=tr_y,
+                        qa_flags=["vocal_gap_rescued"],
+                        ocr_confidence=cand_conf,
+                        layer_id=cue_lid,
+                        lang=cue_lang,
+                        audio_evidence="voiced",
+                        review_reasons=["vocal_gap_rescued"],
+                    )
+                    rescued_cues.append(rescued_cue)
+                    if cue_lid is not None:
+                        by_layer_id[cue_lid].append(rescued_cue)
+                    gap_rescued_spans.append((tr_start, tr_end))
+                    _record_rescued_key(
+                        tid_str,
+                        seg_id,
+                        used_whole_track_ids,
+                        used_segment_keys,
+                        rescued_track_id_strs,
+                        rescued_whole_track_ids,
+                        rescued_segment_keys,
+                    )
+
+            # Check whether any uncovered sub-span still has active vocals >= min_vocal_gap_ms;
+            # emit diagnostic warning without ever inserting Whisper/ASR text as cues.
+            if not gap_rescued_spans:
                 warnings.append(
-                    f"missing_parallel_cue: lang={target_lang} at {anchor.start_ms / 1000:.1f}s..{anchor.end_ms / 1000:.1f}s"
+                    f"suspected_missing_lyrics: {gap_s / 1000:.1f}s..{gap_e / 1000:.1f}s (vocal_ratio={v_ratio:.2f})"
                 )
-                flagged_intervals[target_key].append((anchor.start_ms, anchor.end_ms))
+            else:
+                merged_res = _merge_covered_intervals(
+                    [(max(gap_s, rs), min(gap_e, re)) for rs, re in gap_rescued_spans]
+                )
+                sub_gaps: list[tuple[int, int]] = []
+                cursor = gap_s
+                for rs, re in merged_res:
+                    if rs - cursor >= min_vocal_gap_ms:
+                        sub_gaps.append((cursor, rs))
+                    cursor = max(cursor, re)
+                if gap_e - cursor >= min_vocal_gap_ms:
+                    sub_gaps.append((cursor, gap_e))
+                for sub_s, sub_e in sub_gaps:
+                    sub_ratio = vocal_active_ratio(vocal_profile, sub_s, sub_e)
+                    if sub_ratio >= min_vocal_gap_ratio:
+                        warnings.append(
+                            f"suspected_missing_lyrics: {sub_s / 1000:.1f}s..{sub_e / 1000:.1f}s (vocal_ratio={sub_ratio:.2f})"
+                        )
 
     if rescued_track_id_strs:
-        skipped[:] = [
-            s for s in skipped
-            if not (isinstance(s, dict) and s.get("track_id") is not None and str(s.get("track_id")) in rescued_track_id_strs)
-        ]
+        def _is_skipped_rescued(item: Any) -> bool:
+            if not isinstance(item, dict) or item.get("track_id") is None:
+                return False
+            tid_s = str(item["track_id"])
+            seg_val = item.get("segment_id")
+            if seg_val is None:
+                return tid_s in rescued_track_id_strs
+            return (tid_s, str(seg_val)) in rescued_segment_keys or tid_s in rescued_whole_track_ids
+
+        skipped[:] = [s for s in skipped if not _is_skipped_rescued(s)]
 
     if rescued_cues:
         combined = list(cues) + rescued_cues
