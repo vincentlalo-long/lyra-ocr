@@ -31,26 +31,26 @@ def compute_vocal_activity_profile(
     When ``is_isolated_vocals=True``, applies arXiv:2506.15514v1 Eq. 2-3 RMS-VAD
     normalization against the track's 95th-percentile RMS with a background floor gate.
     """
-    if audio is None or len(audio) == 0:
+    if audio is None or len(audio) == 0 or sample_rate <= 0:
         return np.zeros(0, dtype=np.float32)
 
     cfg = thresholds or DEFAULT_VOCAL_ISOLATION_THRESHOLDS
     audio = audio.astype(np.float32)
 
-    # 4th order Butterworth band-pass filter (300Hz - 3400Hz)
+    hop_samples = int(sample_rate * (hop_ms / 1000.0))
+    if hop_samples <= 0:
+        hop_samples = max(1, int(sample_rate * 0.05))
+    n_frames = len(audio) // hop_samples
+    if n_frames == 0:
+        return np.zeros(0, dtype=np.float32)
+
     nyq = 0.5 * sample_rate
     low = cfg.vad_band_low_hz / nyq
     high = min(cfg.vad_band_high_hz / nyq, 0.99)
+    if not 0 < low < high:
+        return np.zeros(n_frames, dtype=np.float32)
     sos = signal.butter(4, [low, high], btype="bandpass", output="sos")
     filtered = signal.sosfiltfilt(sos, audio) if len(audio) > 27 else signal.sosfilt(sos, audio)
-
-    hop_samples = int(sample_rate * (hop_ms / 1000.0))
-    if hop_samples <= 0:
-        hop_samples = int(sample_rate * 0.05)
-
-    n_frames = int(len(audio) / hop_samples)
-    if n_frames <= 0:
-        return np.zeros(0, dtype=np.float32)
 
     if is_isolated_vocals:
         rms_arr = np.zeros(n_frames, dtype=np.float32)
@@ -98,6 +98,8 @@ def vocal_active_ratio(
     start_ms: int,
     end_ms: int,
     hop_ms: int = 50,
+    *,
+    thresholds: VocalIsolationThresholds | None = None,
 ) -> float:
     """Calculate the fraction of active vocal frames within [start_ms, end_ms]."""
     if profile is None or len(profile) == 0:
@@ -110,5 +112,6 @@ def vocal_active_ratio(
         return 0.0
 
     slice_frames = profile[start_frame:end_frame]
-    active_count = np.sum(slice_frames >= DEFAULT_VOCAL_ISOLATION_THRESHOLDS.vad_active_frame_threshold)
+    cfg = thresholds or DEFAULT_VOCAL_ISOLATION_THRESHOLDS
+    active_count = np.sum(slice_frames >= cfg.vad_active_frame_threshold)
     return float(active_count / len(slice_frames))

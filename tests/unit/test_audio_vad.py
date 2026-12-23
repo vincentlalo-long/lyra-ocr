@@ -3,6 +3,7 @@ import numpy as np
 import pytest
 
 from lyra_ocr.audio.vad import compute_vocal_activity_profile, vocal_active_ratio
+from lyra_ocr.config import VocalIsolationThresholds
 from lyra_ocr.lyric.models import LyricCue
 from lyra_ocr.lyric.reference import ReferenceBundle, ReferenceLine, fill_reference_gaps
 
@@ -81,3 +82,18 @@ def test_compute_vocal_activity_profile_rms_vad_on_isolated_vocals():
     assert len(profile) == int(len(audio) / (sr * 0.05))
     assert vocal_active_ratio(profile, start_ms=0, end_ms=5000, hop_ms=50) < 0.15
     assert vocal_active_ratio(profile, start_ms=5000, end_ms=10000, hop_ms=50) > 0.75
+
+
+@pytest.mark.parametrize("sample_rate", [500, 600])
+def test_vad_low_sample_rate_returns_zero_activity(sample_rate):
+    audio = np.full(sample_rate, 0.1, dtype=np.float32)
+    profile = compute_vocal_activity_profile(audio, sample_rate=sample_rate)
+    np.testing.assert_array_equal(profile, np.zeros(20, dtype=np.float32))
+
+
+def test_vocal_active_ratio_respects_custom_thresholds():
+    profile = np.array([0.4, 0.4, 0.4], dtype=np.float32)
+    low = VocalIsolationThresholds(vad_active_frame_threshold=0.2)
+    high = VocalIsolationThresholds(vad_active_frame_threshold=0.8)
+    assert vocal_active_ratio(profile, 0, 150, thresholds=low) == 1.0
+    assert vocal_active_ratio(profile, 0, 150, thresholds=high) == 0.0
