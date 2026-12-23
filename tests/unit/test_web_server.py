@@ -695,7 +695,6 @@ def test_web_server_lrc_endpoints(make_web_server, tmp_path: Path, monkeypatch):
 
     # Test with reference flags passed
     from unittest.mock import patch
-    from lyra_ocr.lyric.reference import ReferenceBundle
 
     gen_ref_payload = {
         "artifact_dir": "outputs/lrc_sample",
@@ -705,8 +704,7 @@ def test_web_server_lrc_endpoints(make_web_server, tmp_path: Path, monkeypatch):
         "use_reference": True,
         "no_caption_fallback": True,
     }
-    with patch("lyra_ocr.lyric.build.fetch_reference_bundle") as mock_ref:
-        mock_ref.return_value = ReferenceBundle(lines=[], source="", provider="")
+    with patch("lyra_ocr.lyric.build.fetch_reference_candidates", return_value=[]):
         status_ref, gen_ref_resp = http_request(f"{url}/api/lrc/generate", data=gen_ref_payload, method="POST")
         assert status_ref == 200
         assert gen_ref_resp["ok"] is True

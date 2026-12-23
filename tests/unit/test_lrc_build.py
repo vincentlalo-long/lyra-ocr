@@ -473,7 +473,7 @@ def test_build_lrc_provider_priority_and_caption_fallback(tmp_path: Path):
     out_lrc = tmp_path / "prio.lrc"
 
     # 1. Manual reference overrides online
-    with patch("lyra_ocr.lyric.build.fetch_reference_bundle") as mock_fetch_lrclib:
+    with patch("lyra_ocr.lyric.build.fetch_reference_candidates") as mock_fetch_lrclib:
         res = build_lrc_from_artifacts(
             artifacts_dir,
             out_lrc,
@@ -494,7 +494,7 @@ def test_build_lrc_provider_priority_and_caption_fallback(tmp_path: Path):
         source="lrclib_synced",
         provider="lrclib",
     )
-    with patch("lyra_ocr.lyric.build.fetch_reference_bundle", return_value=lrclib_bundle) as mock_lrclib, \
+    with patch("lyra_ocr.lyric.build.fetch_reference_candidates", return_value=[lrclib_bundle]) as mock_lrclib, \
          patch("lyra_ocr.lyric.captions.fetch_youtube_caption_bundle") as mock_captions:
         res2 = build_lrc_from_artifacts(
             artifacts_dir,
@@ -518,7 +518,6 @@ def test_build_lrc_provider_priority_and_caption_fallback(tmp_path: Path):
         assert cues_json["n_reference_gap_fills"] == 0
 
     # 3. Caption fallback when LRCLIB returns empty
-    empty_bundle = ReferenceBundle(lines=[], source="", provider="lrclib")
     caption_bundle = ReferenceBundle(
         lines=[ReferenceLine(text="You've been runnin' round", start_ms=10000, end_ms=15000)],
         source="youtube_captions",
@@ -544,7 +543,7 @@ def test_build_lrc_provider_priority_and_caption_fallback(tmp_path: Path):
     }
     (artifacts_dir / "tracks.json").write_text(json.dumps(tracks_caption), encoding="utf-8")
 
-    with patch("lyra_ocr.lyric.build.fetch_reference_bundle", return_value=empty_bundle) as mock_lrclib, \
+    with patch("lyra_ocr.lyric.build.fetch_reference_candidates", return_value=[]) as mock_lrclib, \
          patch("lyra_ocr.lyric.captions.fetch_youtube_caption_bundle", return_value=caption_bundle) as mock_captions:
         res3 = build_lrc_from_artifacts(
             artifacts_dir,
@@ -558,7 +557,7 @@ def test_build_lrc_provider_priority_and_caption_fallback(tmp_path: Path):
         assert res3["n_reference_matches"] == 1
 
     # 4. No-caption-fallback prevents caption fallback
-    with patch("lyra_ocr.lyric.build.fetch_reference_bundle", return_value=empty_bundle) as mock_lrclib, \
+    with patch("lyra_ocr.lyric.build.fetch_reference_candidates", return_value=[]) as mock_lrclib, \
          patch("lyra_ocr.lyric.captions.fetch_youtube_caption_bundle") as mock_captions:
         res4 = build_lrc_from_artifacts(
             artifacts_dir,
@@ -606,14 +605,13 @@ def test_caption_fallback_is_cached_between_builds(tmp_path: Path):
     (artifacts_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
     (artifacts_dir / "tracks.json").write_text(json.dumps(tracks), encoding="utf-8")
     out_lrc = tmp_path / "caption_cache.lrc"
-    empty = ReferenceBundle(lines=[], source="", provider="lrclib")
     caption = ReferenceBundle(
         lines=[ReferenceLine(text="You've been runnin' round", start_ms=10000, end_ms=14000)],
         source="youtube_captions",
         provider="youtube",
     )
 
-    with patch("lyra_ocr.lyric.build.fetch_reference_bundle", return_value=empty), \
+    with patch("lyra_ocr.lyric.build.fetch_reference_candidates", return_value=[]), \
          patch("lyra_ocr.lyric.captions.fetch_youtube_caption_bundle", return_value=caption) as mock_captions:
         first = build_lrc_from_artifacts(
             artifacts_dir, out_lrc, use_online_reference=True, force=True
@@ -726,7 +724,7 @@ def test_build_lrc_per_layer_reference_alignment_protects_romaji(tmp_path: Path)
     )
 
     out_lrc = tmp_path / "multi.lrc"
-    with patch("lyra_ocr.lyric.build.fetch_reference_bundle", return_value=kanji_bundle):
+    with patch("lyra_ocr.lyric.build.fetch_reference_candidates", return_value=[kanji_bundle]):
         res = build_lrc_from_artifacts(
             artifacts_dir,
             out_lrc,
@@ -825,8 +823,14 @@ def test_build_lrc_gates_low_conf_unvoiced_overlay_using_asr_vocal_gate(tmp_path
         correction_config=cfg,
         force=True,
     )
-    assert res["n_cues"] == 1
-    assert any(s.get("reason") == "asr_unvoiced" for s in res["skipped"])
+    # Sparse ASR (1 segment < boundary_gate_min_asr_segments) must NOT drop cues
+    # or mark them unvoiced; audio_evidence remains "missing".
+    assert res["n_cues"] == 2
+    assert not any(s.get("reason") == "asr_unvoiced" for s in res["skipped"])
+    cues_data = json.loads((tmp_path / "asr_gate.cues.json").read_text(encoding="utf-8"))
+    by_tid = {c["source_track_ids"][0]: c for c in cues_data["cues"]}
+    assert by_tid[2]["audio_evidence"] == "missing"
+    assert "asr_unvoiced" not in by_tid[2]["qa_flags"]
 
 
 def test_build_lrc_channel_not_blindly_copied_to_artist(tmp_path: Path):
@@ -952,12 +956,18 @@ def test_build_lrc_enhanced_plumbing(tmp_path: Path):
 
     # Test passing enhanced=True
     with (
-        patch("lyra_ocr.lyric.build.extract_isolated_vocals_16k", return_value=None),
-        patch("lyra_ocr.lyric.build.extract_audio_16k") as mock_extract,
+        patch("lyra_ocr.lyric.build.extract_audio_for_vad_and_asr") as mock_extract,
         patch("lyra_ocr.lyric.build.align_cues_with_audio") as mock_align,
     ):
-        mock_extract.return_value = np.zeros(16000, dtype=np.float32)
-        def _add_words(cues, audio):
+        raw_audio = np.zeros(16000, dtype=np.float32)
+        mock_extract.return_value = {
+            "vad_audio": raw_audio,
+            "asr_audio": raw_audio,
+            "vad_source": "raw_mix",
+            "asr_source": "raw_mix",
+            "is_isolated_vocals": False,
+        }
+        def _add_words(cues, audio, **kwargs):
             for c in cues:
                 c.words = [
                     {"word": "Hello", "start_ms": 1000, "end_ms": 1800},
@@ -1430,15 +1440,23 @@ def test_build_lrc_routes_japanese_to_asr_without_using_it_for_romaji(tmp_path: 
 
     observed_asr_langs: list[str | None] = []
 
-    def fake_transcribe(audio_source, *, cache_dir=None, language=None, model_size="small"):
+    def fake_transcribe(audio_source, *, cache_dir=None, language=None, model_size="small", audio_source_label="", force=False):
         observed_asr_langs.append(language)
         return ja_transcript
 
     audio = np.zeros(16000 * 6, dtype=np.float32)
     out_lrc = tmp_path / "ja_words.lrc"
     with (
-        patch("lyra_ocr.lyric.build.extract_isolated_vocals_16k", return_value=None),
-        patch("lyra_ocr.lyric.build.extract_audio_16k", return_value=audio),
+        patch(
+            "lyra_ocr.lyric.build.extract_audio_for_vad_and_asr",
+            return_value={
+                "vad_audio": audio,
+                "asr_audio": audio,
+                "vad_source": "raw_mix",
+                "asr_source": "raw_mix",
+                "is_isolated_vocals": False,
+            },
+        ),
         patch("lyra_ocr.lyric.build.transcribe_audio_words", side_effect=fake_transcribe),
     ):
         build_lrc_from_artifacts(
@@ -1447,7 +1465,7 @@ def test_build_lrc_routes_japanese_to_asr_without_using_it_for_romaji(tmp_path: 
             video_path=str(v_file),
             force=True,
             enhanced=True,
-            reference_config=ReferenceConfig(enable_audio_align=True, enable_asr=True),
+            reference_config=ReferenceConfig(enable_audio_align=True, enable_asr=True, vocal_lang="ja"),
         )
 
     assert observed_asr_langs == ["ja"]
@@ -1614,25 +1632,38 @@ def test_build_lrc_falls_back_to_extract_audio_when_isolated_vocals_all_zero(tmp
     (artifacts_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
     (artifacts_dir / "tracks.json").write_text(json.dumps(tracks), encoding="utf-8")
 
-    zero_vocals = np.zeros(16000 * 10, dtype=np.float32)
     t = np.linspace(0.0, 10.0, 16000 * 10, endpoint=False, dtype=np.float32)
     nonzero_raw = (0.4 * np.sin(2.0 * np.pi * 440.0 * t)).astype(np.float32)
 
     observed_asr_audio: list[np.ndarray] = []
+    observed_asr_labels: list[str] = []
     observed_align_audio: list[np.ndarray] = []
+    observed_align_isolated: list[bool] = []
+    observed_align_fallback: list[bool] = []
 
     def fake_asr(audio_source, **kwargs):
         observed_asr_audio.append(audio_source)
+        observed_asr_labels.append(kwargs.get("audio_source_label", ""))
         return None
 
     def fake_align(cues_in, audio_in, **kwargs):
         observed_align_audio.append(audio_in)
+        observed_align_isolated.append(bool(kwargs.get("is_isolated_vocals", False)))
+        observed_align_fallback.append(bool(kwargs.get("generate_fallback_words", False)))
         return cues_in
 
     out_lrc = tmp_path / "zero_fallback.lrc"
     with (
-        patch("lyra_ocr.lyric.build.extract_isolated_vocals_16k", return_value=zero_vocals),
-        patch("lyra_ocr.lyric.build.extract_audio_16k", return_value=nonzero_raw) as mock_raw,
+        patch(
+            "lyra_ocr.lyric.build.extract_audio_for_vad_and_asr",
+            return_value={
+                "vad_audio": nonzero_raw,
+                "asr_audio": nonzero_raw,
+                "vad_source": "raw_mix",
+                "asr_source": "raw_mix",
+                "is_isolated_vocals": False,
+            },
+        ) as mock_split,
         patch("lyra_ocr.lyric.build.transcribe_audio_words", side_effect=fake_asr),
         patch("lyra_ocr.lyric.build.align_cues_with_audio", side_effect=fake_align),
     ):
@@ -1644,11 +1675,14 @@ def test_build_lrc_falls_back_to_extract_audio_when_isolated_vocals_all_zero(tmp
             reference_config=ReferenceConfig(enable_audio_align=True, enable_asr=True),
         )
 
-    assert mock_raw.call_count == 1
+    assert mock_split.call_count == 1
     assert len(observed_asr_audio) == 1
     assert np.array_equal(observed_asr_audio[0], nonzero_raw)
+    assert observed_asr_labels == ["raw_mix"]
     assert len(observed_align_audio) == 1
     assert np.array_equal(observed_align_audio[0], nonzero_raw)
+    assert observed_align_isolated == [False]
+    assert observed_align_fallback == [False]
 
 
 def test_audit_and_recover_missing_lyrics_rescues_dropped_parallel_track_and_flags_gaps():
@@ -2275,7 +2309,9 @@ def test_build_lrc_isolated_vocals_primary_path_flows_into_vad_asr_and_align(tmp
     isolated_vocals = (0.3 * np.sin(2.0 * np.pi * 440.0 * t)).astype(np.float32)
     vad_calls: list[bool] = []
     asr_audio_inputs: list[np.ndarray] = []
+    asr_source_labels: list[str] = []
     align_audio_inputs: list[np.ndarray] = []
+    align_isolated_flags: list[bool] = []
 
     def fake_vad(audio_in, *, is_isolated_vocals=False, **kwargs):
         vad_calls.append(bool(is_isolated_vocals))
@@ -2283,6 +2319,7 @@ def test_build_lrc_isolated_vocals_primary_path_flows_into_vad_asr_and_align(tmp
 
     def fake_asr(audio_in, **kwargs):
         asr_audio_inputs.append(audio_in)
+        asr_source_labels.append(kwargs.get("audio_source_label", ""))
         return ASRTranscript(
             language="en",
             segments=[
@@ -2302,12 +2339,21 @@ def test_build_lrc_isolated_vocals_primary_path_flows_into_vad_asr_and_align(tmp
 
     def fake_align(cues_in, audio_in, **kwargs):
         align_audio_inputs.append(audio_in)
+        align_isolated_flags.append(bool(kwargs.get("is_isolated_vocals", False)))
         return cues_in
 
     out_lrc = tmp_path / "primary_isolated.lrc"
     with (
-        patch("lyra_ocr.lyric.build.extract_isolated_vocals_16k", return_value=isolated_vocals),
-        patch("lyra_ocr.lyric.build.extract_audio_16k") as mock_raw,
+        patch(
+            "lyra_ocr.lyric.build.extract_audio_for_vad_and_asr",
+            return_value={
+                "vad_audio": isolated_vocals,
+                "asr_audio": isolated_vocals,
+                "vad_source": "demucs",
+                "asr_source": "demucs",
+                "is_isolated_vocals": True,
+            },
+        ) as mock_split,
         patch("lyra_ocr.lyric.build.compute_vocal_activity_profile", side_effect=fake_vad),
         patch("lyra_ocr.lyric.build.transcribe_audio_words", side_effect=fake_asr),
         patch("lyra_ocr.lyric.build.align_cues_with_audio", side_effect=fake_align),
@@ -2321,12 +2367,14 @@ def test_build_lrc_isolated_vocals_primary_path_flows_into_vad_asr_and_align(tmp
             reference_config=ReferenceConfig(enable_audio_align=True, enable_asr=True),
         )
 
-    assert mock_raw.call_count == 0
+    assert mock_split.call_count == 1
     assert vad_calls == [True]
     assert len(asr_audio_inputs) == 1
     assert np.array_equal(asr_audio_inputs[0], isolated_vocals)
+    assert asr_source_labels == ["demucs"]
     assert len(align_audio_inputs) == 1
     assert np.array_equal(align_audio_inputs[0], isolated_vocals)
+    assert align_isolated_flags == [True]
 
 
 def test_audit_and_recover_missing_lyrics_runs_quality_gate_and_consolidates_segments():
@@ -2551,3 +2599,969 @@ def test_audit_and_recover_missing_lyrics_cleans_skipped_per_segment_id():
     assert any(801 in c.source_track_ids for c in out_cues)
     # Only segment 0 was rescued; segment 1 must remain in skipped
     assert [(s["track_id"], s["segment_id"]) for s in skipped] == [(801, 1)]
+
+
+def test_sparse_asr_with_none_ocr_confidence_never_drops_cue(tmp_path: Path):
+    artifacts_dir = tmp_path / "art_sparse_none"
+    artifacts_dir.mkdir()
+    manifest = {
+        "video_id": "vid_sparse_none",
+        "probe": {"duration": 120.0, "width": 1280, "height": 720},
+    }
+    tracks = {
+        "total_tracks": 1,
+        "tracks": [
+            {
+                "track_id": 1,
+                "start_ms": 10000,
+                "end_ms": 13000,
+                "label": "lyric",
+                "decision": "accept",
+                "features": {"dominant_text": "hello mysterious line", "mean_centroid": [0.5, 0.85]},
+                "segments": [
+                    {"segment_id": 0, "start_ms": 10000, "end_ms": 13000, "text": "hello mysterious line"}
+                ],
+            }
+        ],
+    }
+    asr_payload = {
+        "language": "en",
+        "model_size": "small",
+        "segments": [
+            {
+                "text": "far away lyric",
+                "start_ms": 90000,
+                "end_ms": 93000,
+                "language": "en",
+                "words": [{"word": "far", "start_ms": 90000, "end_ms": 91000, "probability": 0.9}],
+            }
+        ],
+    }
+    (artifacts_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    (artifacts_dir / "tracks.json").write_text(json.dumps(tracks), encoding="utf-8")
+    (artifacts_dir / "asr_transcript.json").write_text(json.dumps(asr_payload), encoding="utf-8")
+
+    out_lrc = tmp_path / "sparse_none.lrc"
+    res = build_lrc_from_artifacts(artifacts_dir, out_lrc, include_review=False, force=True)
+    assert res["n_cues"] == 1
+    assert not any(s.get("reason") == "asr_unvoiced" for s in res["skipped"])
+
+    cues_data = json.loads((tmp_path / "sparse_none.cues.json").read_text(encoding="utf-8"))
+    cues = cues_data["cues"]
+    assert len(cues) == 1
+    assert cues[0]["ocr_confidence"] is None
+    assert cues[0]["audio_evidence"] == "missing"
+    assert "asr_unvoiced" not in cues[0]["qa_flags"]
+
+
+def test_dense_asr_and_silent_vad_gates_low_conf_only_and_keeps_none_conf(tmp_path: Path):
+    artifacts_dir = tmp_path / "art_dense_silent"
+    artifacts_dir.mkdir()
+    v_file = tmp_path / "dense.mp4"
+    v_file.touch()
+    manifest = {
+        "video_id": "vid_dense_silent",
+        "video_path": str(v_file),
+        "probe": {"duration": 120.0, "width": 1280, "height": 720},
+    }
+    tracks = {
+        "total_tracks": 2,
+        "tracks": [
+            {
+                "track_id": 1,
+                "start_ms": 30000,
+                "end_ms": 33000,
+                "label": "lyric",
+                "decision": "accept",
+                "confidence": 0.58,
+                "features": {"dominant_text": "subscribe watermark line", "mean_centroid": [0.5, 0.85]},
+                "segments": [
+                    {"segment_id": 0, "start_ms": 30000, "end_ms": 33000, "text": "subscribe watermark line", "confidence": 0.58}
+                ],
+            },
+            {
+                "track_id": 2,
+                "start_ms": 40000,
+                "end_ms": 43000,
+                "label": "lyric",
+                "decision": "accept",
+                "features": {"dominant_text": "unknown conf lyric line", "mean_centroid": [0.5, 0.85]},
+                "segments": [
+                    {"segment_id": 0, "start_ms": 40000, "end_ms": 43000, "text": "unknown conf lyric line"}
+                ],
+            },
+        ],
+    }
+    (artifacts_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    (artifacts_dir / "tracks.json").write_text(json.dumps(tracks), encoding="utf-8")
+
+    from lyra_ocr.audio.asr import ASRSegment, ASRTranscript, ASRWord
+
+    dense_asr = ASRTranscript(
+        language="en",
+        segments=[
+            ASRSegment(f"sung line {i}", 60000 + i * 4000, 62000 + i * 4000, words=[ASRWord(f"sung{i}", 60000 + i * 4000, 62000 + i * 4000)])
+            for i in range(6)
+        ],
+    )
+    silent_profile = np.zeros(2400, dtype=np.float32)  # 120s at 50ms hop
+    audio_arr = np.ones(16000 * 10, dtype=np.float32) * 0.01
+
+    out_lrc = tmp_path / "dense_silent.lrc"
+    cfg = CorrectionConfig(method="dictionary", min_ocr_confidence=0.50)
+    with (
+        patch(
+            "lyra_ocr.lyric.build.extract_audio_for_vad_and_asr",
+            return_value={
+                "vad_audio": audio_arr,
+                "asr_audio": audio_arr,
+                "vad_source": "midside_hpss",
+                "asr_source": "raw_mix",
+                "is_isolated_vocals": False,
+            },
+        ),
+        patch("lyra_ocr.lyric.build.compute_vocal_activity_profile", return_value=silent_profile),
+        patch("lyra_ocr.lyric.build.transcribe_audio_words", return_value=dense_asr),
+        patch("lyra_ocr.lyric.build.align_cues_with_audio", side_effect=lambda c, *a, **kw: c),
+    ):
+        res = build_lrc_from_artifacts(
+            artifacts_dir,
+            out_lrc,
+            video_path=str(v_file),
+            include_review=False,
+            correction_config=cfg,
+            force=True,
+        )
+
+    assert res["n_cues"] == 1
+    assert any(s.get("track_id") == 1 and s.get("reason") == "asr_unvoiced" for s in res["skipped"])
+    cues_data = json.loads((tmp_path / "dense_silent.cues.json").read_text(encoding="utf-8"))
+    assert cues_data["cues"][0]["source_track_ids"] == [2]
+    assert cues_data["cues"][0]["ocr_confidence"] is None
+    assert cues_data["cues"][0]["audio_evidence"] == "unvoiced"
+    assert "asr_unvoiced" in cues_data["cues"][0]["qa_flags"]
+
+
+def test_lrc_cache_hit_reexports_when_enhanced_flag_toggles(tmp_path: Path):
+    from lyra_ocr.audio.asr import ASRSegment, ASRTranscript, ASRWord
+
+    artifacts_dir = tmp_path / "art_enh_cache"
+    artifacts_dir.mkdir()
+    manifest = {
+        "video_id": "vid_enh_cache",
+        "probe": {"duration": 20.0, "width": 1280, "height": 720},
+    }
+    tracks = {
+        "total_tracks": 1,
+        "tracks": [
+            {
+                "track_id": 1,
+                "start_ms": 1000,
+                "end_ms": 3000,
+                "label": "lyric",
+                "decision": "accept",
+                "confidence": 0.95,
+                "features": {"dominant_text": "Hello world", "mean_centroid": [0.5, 0.85]},
+                "segments": [
+                    {"segment_id": 0, "start_ms": 1000, "end_ms": 3000, "text": "Hello world", "confidence": 0.95}
+                ],
+            }
+        ],
+    }
+    asr_payload = ASRTranscript(
+        language="en",
+        segments=[
+            ASRSegment(
+                text="Hello world",
+                start_ms=1000,
+                end_ms=3000,
+                language="en",
+                words=[
+                    ASRWord("Hello", 1000, 1800, 0.95),
+                    ASRWord("world", 1900, 2900, 0.95),
+                ],
+            )
+        ],
+    )
+    (artifacts_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    (artifacts_dir / "tracks.json").write_text(json.dumps(tracks), encoding="utf-8")
+    (artifacts_dir / "asr_transcript.json").write_text(json.dumps(asr_payload.to_dict()), encoding="utf-8")
+
+    out_lrc = tmp_path / "enh_cache.lrc"
+    out_cues = tmp_path / "enh_cache.cues.json"
+
+    res1 = build_lrc_from_artifacts(artifacts_dir, out_lrc, enhanced=False)
+    assert res1["cached"] is False
+    assert "<00:01.00>" not in out_lrc.read_text(encoding="utf-8")
+    assert json.loads(out_cues.read_text(encoding="utf-8"))["enhanced"] is False
+
+    # Toggle enhanced=True without force: analysis cache must hit and rewrite .lrc
+    with patch("lyra_ocr.lyric.build.select_cues") as mock_select:
+        res2 = build_lrc_from_artifacts(artifacts_dir, out_lrc, enhanced=True)
+    assert res2["cached"] is True
+    assert mock_select.call_count == 0
+    assert "<00:01.00>Hello <00:01.90>world" in out_lrc.read_text(encoding="utf-8")
+    assert json.loads(out_cues.read_text(encoding="utf-8"))["enhanced"] is True
+
+    # Toggle back to enhanced=False without force: cache hits and strips tags
+    with patch("lyra_ocr.lyric.build.select_cues") as mock_select:
+        res3 = build_lrc_from_artifacts(artifacts_dir, out_lrc, enhanced=False)
+    assert res3["cached"] is True
+    assert mock_select.call_count == 0
+    assert "<00:01.00>" not in out_lrc.read_text(encoding="utf-8")
+    assert "[00:01.00]Hello world" in out_lrc.read_text(encoding="utf-8")
+    assert json.loads(out_cues.read_text(encoding="utf-8"))["enhanced"] is False
+
+
+def test_lrc_cache_invalidates_on_asr_transcript_digest_change(tmp_path: Path):
+    artifacts_dir = tmp_path / "art_asr_digest"
+    artifacts_dir.mkdir()
+    (artifacts_dir / "manifest.json").write_text(json.dumps({"video_id": "v_dig", "probe": {"duration": 20.0}}), encoding="utf-8")
+    tracks = {
+        "total_tracks": 1,
+        "tracks": [
+            {
+                "track_id": 1,
+                "start_ms": 1000,
+                "end_ms": 3000,
+                "label": "lyric",
+                "decision": "accept",
+                "confidence": 0.95,
+                "features": {"dominant_text": "Hello world", "mean_centroid": [0.5, 0.85]},
+                "segments": [{"segment_id": 0, "start_ms": 1000, "end_ms": 3000, "text": "Hello world", "confidence": 0.95}],
+            }
+        ],
+    }
+    (artifacts_dir / "tracks.json").write_text(json.dumps(tracks), encoding="utf-8")
+    asr_file = artifacts_dir / "asr_transcript.json"
+    asr_file.write_text(json.dumps({"language": "en", "model_size": "small", "segments": []}), encoding="utf-8")
+
+    out_lrc = tmp_path / "digest.lrc"
+    assert build_lrc_from_artifacts(artifacts_dir, out_lrc)["cached"] is False
+    assert build_lrc_from_artifacts(artifacts_dir, out_lrc)["cached"] is True
+
+    asr_file.write_text(
+        json.dumps({
+            "language": "en",
+            "model_size": "small",
+            "segments": [{"text": "Hello world", "start_ms": 1000, "end_ms": 3000, "language": "en", "words": []}],
+        }),
+        encoding="utf-8",
+    )
+    assert build_lrc_from_artifacts(artifacts_dir, out_lrc)["cached"] is False
+
+
+def test_asr_text_replacement_disabled_by_default(tmp_path: Path):
+    from lyra_ocr.lyric.models import ReferenceConfig
+
+    artifacts_dir = tmp_path / "art_no_asr_replace"
+    artifacts_dir.mkdir()
+    (artifacts_dir / "manifest.json").write_text(json.dumps({"video_id": "v_asr_rep", "probe": {"duration": 20.0}}), encoding="utf-8")
+    tracks = {
+        "total_tracks": 1,
+        "tracks": [
+            {
+                "track_id": 1,
+                "start_ms": 1000,
+                "end_ms": 3000,
+                "label": "lyric",
+                "decision": "accept",
+                "confidence": 0.95,
+                "features": {"dominant_text": "hello world", "lang": "en", "mean_centroid": [0.5, 0.85]},
+                "segments": [{"segment_id": 0, "start_ms": 1000, "end_ms": 3000, "text": "hello world", "confidence": 0.95}],
+            }
+        ],
+    }
+    asr_payload = {
+        "language": "en",
+        "model_size": "small",
+        "segments": [
+            {
+                "text": "helo world",
+                "start_ms": 1000,
+                "end_ms": 3000,
+                "language": "en",
+                "words": [
+                    {"word": "helo", "start_ms": 1000, "end_ms": 1900, "probability": 0.9},
+                    {"word": "world", "start_ms": 2000, "end_ms": 3000, "probability": 0.9},
+                ],
+            }
+        ],
+    }
+    (artifacts_dir / "tracks.json").write_text(json.dumps(tracks), encoding="utf-8")
+    (artifacts_dir / "asr_transcript.json").write_text(json.dumps(asr_payload), encoding="utf-8")
+
+    out_lrc = tmp_path / "no_asr_replace.lrc"
+    with patch("lyra_ocr.lyric.build.asr_to_reference_bundle") as mock_asr_ref:
+        build_lrc_from_artifacts(artifacts_dir, out_lrc, force=True)
+    assert mock_asr_ref.call_count == 0
+    cues_default = json.loads((tmp_path / "no_asr_replace.cues.json").read_text(encoding="utf-8"))
+    assert cues_default["cues"][0]["text"] == "hello world"
+    assert cues_default["cues"][0]["text_source"] == "ocr"
+
+    # Opt-in replacement works strictly on matching vocal_lang
+    build_lrc_from_artifacts(
+        artifacts_dir,
+        out_lrc,
+        force=True,
+        reference_config=ReferenceConfig(enable_asr_text_replacement=True, vocal_lang="en"),
+    )
+    cues_optin = json.loads((tmp_path / "no_asr_replace.cues.json").read_text(encoding="utf-8"))
+    assert cues_optin["cues"][0]["text"] == "helo world"
+    assert cues_optin["cues"][0]["text_source"] == "reference"
+
+    # Non-matching vocal_lang blocks asr_to_reference_bundle even when opted in
+    with patch("lyra_ocr.lyric.build.asr_to_reference_bundle") as mock_asr_ref_ja:
+        build_lrc_from_artifacts(
+            artifacts_dir,
+            out_lrc,
+            force=True,
+            reference_config=ReferenceConfig(enable_asr_text_replacement=True, vocal_lang="ja"),
+        )
+    assert mock_asr_ref_ja.call_count == 0
+
+
+def test_ocr_only_baseline_skips_audio_asr_and_reference(tmp_path: Path):
+    from lyra_ocr.lyric.models import ReferenceConfig
+
+    artifacts_dir = tmp_path / "art_ocr_only"
+    artifacts_dir.mkdir()
+    v_file = tmp_path / "ocr_only.mp4"
+    v_file.touch()
+    (artifacts_dir / "manifest.json").write_text(
+        json.dumps({"video_id": "v_ocr", "video_path": str(v_file), "probe": {"duration": 20.0}}),
+        encoding="utf-8",
+    )
+    tracks = {
+        "total_tracks": 1,
+        "tracks": [
+            {
+                "track_id": 1,
+                "start_ms": 1000,
+                "end_ms": 3000,
+                "label": "lyric",
+                "decision": "accept",
+                "confidence": 0.95,
+                "features": {"dominant_text": "Pure OCR lyric", "mean_centroid": [0.5, 0.85]},
+                "segments": [{"segment_id": 0, "start_ms": 1000, "end_ms": 3000, "text": "Pure OCR lyric", "confidence": 0.95}],
+            }
+        ],
+    }
+    (artifacts_dir / "tracks.json").write_text(json.dumps(tracks), encoding="utf-8")
+    (artifacts_dir / "asr_transcript.json").write_text(
+        json.dumps({"language": "en", "model_size": "small", "segments": [{"text": "Ignored ASR", "start_ms": 1000, "end_ms": 3000, "language": "en", "words": []}]}),
+        encoding="utf-8",
+    )
+
+    out_lrc = tmp_path / "ocr_only.lrc"
+    with (
+        patch("lyra_ocr.lyric.build.extract_audio_for_vad_and_asr") as mock_extract,
+        patch("lyra_ocr.lyric.build.transcribe_audio_words") as mock_asr,
+        patch("lyra_ocr.lyric.build.load_asr_transcript") as mock_load_asr,
+        patch("lyra_ocr.lyric.build.align_cues_with_audio") as mock_align,
+        patch("lyra_ocr.lyric.build.fetch_reference_candidates") as mock_ref,
+    ):
+        res = build_lrc_from_artifacts(
+            artifacts_dir,
+            out_lrc,
+            video_path=str(v_file),
+            use_online_reference=False,
+            force=True,
+            reference_config=ReferenceConfig(enable_asr=False, enable_audio_align=False),
+        )
+
+    assert res["n_cues"] == 1
+    assert mock_extract.call_count == 0
+    assert mock_asr.call_count == 0
+    assert mock_load_asr.call_count == 0
+    assert mock_align.call_count == 0
+    assert mock_ref.call_count == 0
+
+
+def test_build_lrc_passes_ocr_lines_to_ref_candidates_and_captions(tmp_path: Path):
+    from lyra_ocr.lyric.reference import ReferenceBundle, ReferenceLine
+
+    artifacts_dir = tmp_path / "art_ocr_lines"
+    artifacts_dir.mkdir()
+    (artifacts_dir / "manifest.json").write_text(
+        json.dumps({
+            "video_id": "abc123def45",
+            "source_url": "https://www.youtube.com/watch?v=abc123def45",
+            "metadata": {"title": "Song Title", "artist": "Artist"},
+            "probe": {"duration": 60.0},
+        }),
+        encoding="utf-8",
+    )
+    tracks = {
+        "total_tracks": 2,
+        "tracks": [
+            {
+                "track_id": 1,
+                "start_ms": 1000,
+                "end_ms": 3000,
+                "label": "lyric",
+                "decision": "accept",
+                "confidence": 0.95,
+                "features": {"dominant_text": "first line here", "lang": "en", "mean_centroid": [0.5, 0.85]},
+                "segments": [{"segment_id": 0, "start_ms": 1000, "end_ms": 3000, "text": "first line here", "confidence": 0.95}],
+            },
+            {
+                "track_id": 2,
+                "start_ms": 7000,
+                "end_ms": 9000,
+                "label": "lyric",
+                "decision": "accept",
+                "confidence": 0.95,
+                "features": {"dominant_text": "third line here", "lang": "en", "mean_centroid": [0.5, 0.85]},
+                "segments": [{"segment_id": 0, "start_ms": 7000, "end_ms": 9000, "text": "third line here", "confidence": 0.95}],
+            },
+        ],
+    }
+    (artifacts_dir / "tracks.json").write_text(json.dumps(tracks), encoding="utf-8")
+
+    out_lrc = tmp_path / "ocr_lines.lrc"
+    cap_bundle = ReferenceBundle(
+        lines=[
+            ReferenceLine(text="first line here"),
+            ReferenceLine(text="second missing line"),
+            ReferenceLine(text="third line here"),
+        ],
+        source="lrclib_plain",
+        provider="lrclib",
+        language="en",
+    )
+    with (
+        patch("lyra_ocr.lyric.build.fetch_reference_candidates", return_value=[]) as mock_cands,
+        patch("lyra_ocr.lyric.captions.fetch_youtube_caption_bundle", return_value=cap_bundle) as mock_caps,
+    ):
+        res = build_lrc_from_artifacts(
+            artifacts_dir, out_lrc, use_online_reference=True, force=True
+        )
+
+    assert mock_cands.call_count == 1
+    assert mock_cands.call_args.kwargs.get("ocr_lines") == ["first line here", "third line here"]
+    assert mock_caps.call_count == 1
+    assert mock_caps.call_args.kwargs.get("ocr_lines") == ["first line here", "third line here"]
+    assert res["n_cues"] == 3
+    assert res["n_reference_gap_fills"] == 1
+    cues_data = json.loads((tmp_path / "ocr_lines.cues.json").read_text(encoding="utf-8"))
+    filled = [c for c in cues_data["cues"] if c["text"] == "second missing line"]
+    assert len(filled) == 1
+    assert filled[0]["text_source"] == "reference"
+    assert filled[0]["review_required"] is True
+
+
+def test_build_lrc_reconciles_asr_unvoiced_when_asr_word_aligned(tmp_path: Path):
+    from lyra_ocr.audio.asr import ASRSegment, ASRTranscript, ASRWord
+
+    artifacts_dir = tmp_path / "art_reconcile"
+    artifacts_dir.mkdir()
+    v_file = tmp_path / "rec.mp4"
+    v_file.touch()
+    (artifacts_dir / "manifest.json").write_text(
+        json.dumps({"video_id": "v_rec", "video_path": str(v_file), "probe": {"duration": 120.0}}),
+        encoding="utf-8",
+    )
+    tracks = {
+        "total_tracks": 1,
+        "tracks": [
+            {
+                "track_id": 1,
+                "start_ms": 30000,
+                "end_ms": 33000,
+                "label": "lyric",
+                "decision": "accept",
+                "confidence": 0.90,
+                "features": {"dominant_text": "hello singing world", "lang": "en", "mean_centroid": [0.5, 0.85]},
+                "segments": [{"segment_id": 0, "start_ms": 30000, "end_ms": 33000, "text": "hello singing world", "confidence": 0.90}],
+            }
+        ],
+    }
+    (artifacts_dir / "tracks.json").write_text(json.dumps(tracks), encoding="utf-8")
+
+    dense_asr = ASRTranscript(
+        language="en",
+        segments=[
+            ASRSegment(f"line {i}", 60000 + i * 4000, 62000 + i * 4000, words=[ASRWord(f"line{i}", 60000 + i * 4000, 62000 + i * 4000)])
+            for i in range(6)
+        ],
+    )
+    silent_profile = np.zeros(2400, dtype=np.float32)
+    audio_arr = np.ones(16000 * 10, dtype=np.float32) * 0.01
+
+    def fake_word_align(cues_in, tr):
+        for c in cues_in:
+            if "asr_unvoiced" in c.qa_flags:
+                c.qa_flags = list(c.qa_flags) + ["asr_word_aligned"]
+                c.words = [{"word": "hello", "start_ms": 30000, "end_ms": 31000}]
+        return len(cues_in)
+
+    out_lrc = tmp_path / "reconcile.lrc"
+    with (
+        patch(
+            "lyra_ocr.lyric.build.extract_audio_for_vad_and_asr",
+            return_value={
+                "vad_audio": audio_arr,
+                "asr_audio": audio_arr,
+                "vad_source": "midside_hpss",
+                "asr_source": "raw_mix",
+                "is_isolated_vocals": False,
+            },
+        ),
+        patch("lyra_ocr.lyric.build.compute_vocal_activity_profile", return_value=silent_profile),
+        patch("lyra_ocr.lyric.build.transcribe_audio_words", return_value=dense_asr),
+        patch("lyra_ocr.lyric.build.align_cues_words_with_asr", side_effect=fake_word_align),
+        patch("lyra_ocr.lyric.build.align_cues_with_audio", side_effect=lambda c, *a, **kw: c),
+    ):
+        build_lrc_from_artifacts(artifacts_dir, out_lrc, video_path=str(v_file), force=True)
+
+    cues_data = json.loads((tmp_path / "reconcile.cues.json").read_text(encoding="utf-8"))
+    cue = cues_data["cues"][0]
+    assert cue["audio_evidence"] == "voiced"
+    assert "asr_word_aligned" in cue["qa_flags"]
+    assert "asr_unvoiced" not in cue["qa_flags"]
+    assert "asr_unvoiced" not in cue["review_reasons"]
+
+
+def test_build_lrc_writes_exported_cues_single_source_of_truth(tmp_path: Path):
+    artifacts_dir = tmp_path / "art_ssot"
+    artifacts_dir.mkdir()
+    (artifacts_dir / "manifest.json").write_text(json.dumps({"video_id": "v_ssot", "probe": {"duration": 20.0}}), encoding="utf-8")
+    tracks = {
+        "total_tracks": 2,
+        "tracks": [
+            {
+                "track_id": 1,
+                "start_ms": 1000,
+                "end_ms": 3000,
+                "label": "lyric",
+                "decision": "accept",
+                "confidence": 0.95,
+                "features": {"dominant_text": "Kept line", "mean_centroid": [0.5, 0.85]},
+                "segments": [{"segment_id": 0, "start_ms": 1000, "end_ms": 3000, "text": "Kept line", "confidence": 0.95}],
+            },
+            {
+                "track_id": 2,
+                "start_ms": 4000,
+                "end_ms": 6000,
+                "label": "lyric",
+                "decision": "accept",
+                "confidence": 0.95,
+                "features": {"dominant_text": "Dropped by export", "mean_centroid": [0.5, 0.85]},
+                "segments": [{"segment_id": 0, "start_ms": 4000, "end_ms": 6000, "text": "Dropped by export", "confidence": 0.95}],
+            },
+        ],
+    }
+    (artifacts_dir / "tracks.json").write_text(json.dumps(tracks), encoding="utf-8")
+
+    out_lrc = tmp_path / "ssot.lrc"
+    from lyra_ocr.lyric.export import write_lrc_layers as real_write_layers
+
+    def fake_export(path, cues_in, meta, **kwargs):
+        filtered = [c for c in cues_in if c.text == "Kept line"]
+        return real_write_layers(path, filtered, meta, **kwargs)
+
+    with patch("lyra_ocr.lyric.build.write_lrc_layers", side_effect=fake_export) as mock_exp:
+        res = build_lrc_from_artifacts(artifacts_dir, out_lrc, force=True)
+
+    assert mock_exp.call_args.kwargs.get("consolidate") is False
+    assert res["n_cues"] == 1
+    cues_data = json.loads((tmp_path / "ssot.cues.json").read_text(encoding="utf-8"))
+    assert cues_data["n_cues"] == 1
+    assert [c["text"] for c in cues_data["cues"]] == ["Kept line"]
+
+
+def test_unresolved_vocal_lang_blocks_asr_word_alignment_and_lang_ops(tmp_path: Path):
+    artifacts_dir = tmp_path / "art_ambig_lang"
+    artifacts_dir.mkdir()
+    (artifacts_dir / "manifest.json").write_text(
+        json.dumps({"video_id": "v_ambig", "probe": {"duration": 30.0}}),
+        encoding="utf-8",
+    )
+    tracks = {
+        "total_tracks": 2,
+        "tracks": [
+            {
+                "track_id": 1,
+                "start_ms": 1000,
+                "end_ms": 3000,
+                "label": "lyric",
+                "decision": "accept",
+                "confidence": 0.95,
+                "features": {"dominant_text": "hello world", "lang": "en", "mean_centroid": [0.5, 0.80]},
+                "segments": [{"segment_id": 0, "start_ms": 1000, "end_ms": 3000, "text": "hello world", "confidence": 0.95}],
+            },
+            {
+                "track_id": 2,
+                "start_ms": 1000,
+                "end_ms": 3000,
+                "label": "lyric",
+                "decision": "accept",
+                "confidence": 0.95,
+                "features": {"dominant_text": "xin chào bạn", "lang": "vi", "mean_centroid": [0.5, 0.90]},
+                "segments": [{"segment_id": 0, "start_ms": 1000, "end_ms": 3000, "text": "xin chào bạn", "confidence": 0.95}],
+            },
+        ],
+    }
+    asr_payload = {
+        "language": "en",
+        "model_size": "small",
+        "segments": [
+            {
+                "text": "hello world",
+                "start_ms": 1000,
+                "end_ms": 3000,
+                "language": "en",
+                "words": [
+                    {"word": "hello", "start_ms": 1000, "end_ms": 1900, "probability": 0.95},
+                    {"word": "world", "start_ms": 2000, "end_ms": 3000, "probability": 0.95},
+                ],
+            }
+        ],
+    }
+    (artifacts_dir / "tracks.json").write_text(json.dumps(tracks), encoding="utf-8")
+    (artifacts_dir / "asr_transcript.json").write_text(json.dumps(asr_payload), encoding="utf-8")
+
+    observed_consolidate_asr: list[object] = []
+    observed_dedupe_asr: list[object] = []
+    from lyra_ocr.lyric import grouping as real_grouping
+
+    def spy_consolidate(cues_in, **kwargs):
+        observed_consolidate_asr.append(kwargs.get("asr_transcript"))
+        return real_grouping.consolidate_language_layers(cues_in, **kwargs)
+
+    def spy_dedupe(cues_in, **kwargs):
+        observed_dedupe_asr.append(kwargs.get("asr_transcript"))
+        return real_grouping.dedupe_and_group(cues_in, **kwargs)
+
+    out_lrc = tmp_path / "ambig.lrc"
+    with (
+        patch("lyra_ocr.lyric.build.resolve_vocal_language", return_value=None),
+        patch("lyra_ocr.lyric.build.consolidate_language_layers", side_effect=spy_consolidate),
+        patch("lyra_ocr.lyric.build.dedupe_and_group", side_effect=spy_dedupe),
+        patch("lyra_ocr.lyric.build.align_cues_words_with_asr") as mock_word_align,
+    ):
+        build_lrc_from_artifacts(artifacts_dir, out_lrc, enhanced=True, force=True)
+
+    assert mock_word_align.call_count == 0
+    assert observed_consolidate_asr == [None]
+    assert all(val is None for val in observed_dedupe_asr)
+    cues_data = json.loads((tmp_path / "ambig.cues.json").read_text(encoding="utf-8"))
+    for cue in cues_data["cues"]:
+        assert cue["words"] == []
+        assert "asr_word_aligned" not in cue["qa_flags"]
+
+
+def test_lrc_cache_hit_reexports_when_reference_config_enhanced_lrc_toggles(tmp_path: Path):
+    from lyra_ocr.audio.asr import ASRSegment, ASRTranscript, ASRWord
+    from lyra_ocr.lyric.models import ReferenceConfig
+
+    artifacts_dir = tmp_path / "art_rc_enh_cache"
+    artifacts_dir.mkdir()
+    (artifacts_dir / "manifest.json").write_text(
+        json.dumps({"video_id": "v_rc_enh", "probe": {"duration": 20.0}}),
+        encoding="utf-8",
+    )
+    tracks = {
+        "total_tracks": 1,
+        "tracks": [
+            {
+                "track_id": 1,
+                "start_ms": 1000,
+                "end_ms": 3000,
+                "label": "lyric",
+                "decision": "accept",
+                "confidence": 0.95,
+                "features": {"dominant_text": "Hello world", "lang": "en", "mean_centroid": [0.5, 0.85]},
+                "segments": [{"segment_id": 0, "start_ms": 1000, "end_ms": 3000, "text": "Hello world", "confidence": 0.95}],
+            }
+        ],
+    }
+    asr_payload = ASRTranscript(
+        language="en",
+        segments=[
+            ASRSegment(
+                text="Hello world",
+                start_ms=1000,
+                end_ms=3000,
+                language="en",
+                words=[
+                    ASRWord("Hello", 1000, 1800, 0.95),
+                    ASRWord("world", 1900, 2900, 0.95),
+                ],
+            )
+        ],
+    )
+    (artifacts_dir / "tracks.json").write_text(json.dumps(tracks), encoding="utf-8")
+    (artifacts_dir / "asr_transcript.json").write_text(json.dumps(asr_payload.to_dict()), encoding="utf-8")
+
+    out_lrc = tmp_path / "rc_enh.lrc"
+    out_cues = tmp_path / "rc_enh.cues.json"
+
+    res1 = build_lrc_from_artifacts(
+        artifacts_dir,
+        out_lrc,
+        reference_config=ReferenceConfig(enhanced_lrc=False),
+    )
+    assert res1["cached"] is False
+    assert "<00:01.00>" not in out_lrc.read_text(encoding="utf-8")
+
+    with patch("lyra_ocr.lyric.build.select_cues") as mock_select:
+        res2 = build_lrc_from_artifacts(
+            artifacts_dir,
+            out_lrc,
+            reference_config=ReferenceConfig(enhanced_lrc=True),
+        )
+    assert res2["cached"] is True
+    assert mock_select.call_count == 0
+    assert "<00:01.00>Hello <00:01.90>world" in out_lrc.read_text(encoding="utf-8")
+    assert json.loads(out_cues.read_text(encoding="utf-8"))["enhanced"] is True
+
+
+def test_partial_manual_reference_bypasses_coverage_gate_and_online_warns(tmp_path: Path):
+    from lyra_ocr.lyric.reference import ReferenceBundle, ReferenceLine
+
+    artifacts_dir = tmp_path / "art_cov_gate"
+    artifacts_dir.mkdir()
+    (artifacts_dir / "manifest.json").write_text(
+        json.dumps({"video_id": "v_cov", "metadata": {"title": "Song", "artist": "Art"}, "probe": {"duration": 60.0}}),
+        encoding="utf-8",
+    )
+    tracks = {
+        "total_tracks": 5,
+        "tracks": [
+            {
+                "track_id": 1,
+                "start_ms": 1000,
+                "end_ms": 3000,
+                "label": "lyric",
+                "decision": "accept",
+                "confidence": 0.95,
+                "features": {"dominant_text": "hello darlng tonight", "lang": "en", "mean_centroid": [0.5, 0.85]},
+                "segments": [{"segment_id": 0, "start_ms": 1000, "end_ms": 3000, "text": "hello darlng tonight", "confidence": 0.95}],
+            },
+            {
+                "track_id": 2,
+                "start_ms": 5000,
+                "end_ms": 7000,
+                "label": "lyric",
+                "decision": "accept",
+                "confidence": 0.95,
+                "features": {"dominant_text": "I will stay right here", "lang": "en", "mean_centroid": [0.5, 0.85]},
+                "segments": [{"segment_id": 0, "start_ms": 5000, "end_ms": 7000, "text": "I will stay right here", "confidence": 0.95}],
+            },
+            {
+                "track_id": 3,
+                "start_ms": 9000,
+                "end_ms": 11000,
+                "label": "lyric",
+                "decision": "accept",
+                "confidence": 0.95,
+                "features": {"dominant_text": "waiting for the sunrise", "lang": "en", "mean_centroid": [0.5, 0.85]},
+                "segments": [{"segment_id": 0, "start_ms": 9000, "end_ms": 11000, "text": "waiting for the sunrise", "confidence": 0.95}],
+            },
+            {
+                "track_id": 4,
+                "start_ms": 13000,
+                "end_ms": 15000,
+                "label": "lyric",
+                "decision": "accept",
+                "confidence": 0.95,
+                "features": {"dominant_text": "dancing in the moonlight", "lang": "en", "mean_centroid": [0.5, 0.85]},
+                "segments": [{"segment_id": 0, "start_ms": 13000, "end_ms": 15000, "text": "dancing in the moonlight", "confidence": 0.95}],
+            },
+            # Non-lyric track matching the wrong online candidate — must NOT be rescued
+            {
+                "track_id": 5,
+                "start_ms": 20000,
+                "end_ms": 23000,
+                "label": "non_lyric",
+                "decision": "review",
+                "confidence": 0.90,
+                "features": {"dominant_text": "wrong song chorus line", "lang": "en", "mean_centroid": [0.5, 0.85]},
+                "segments": [{"segment_id": 0, "start_ms": 20000, "end_ms": 23000, "text": "wrong song chorus line", "confidence": 0.90}],
+            },
+        ],
+    }
+    (artifacts_dir / "tracks.json").write_text(json.dumps(tracks), encoding="utf-8")
+
+    # 1. Partial manual reference (1/4 = 0.25 < 0.35) is still applied
+    out_manual = tmp_path / "manual_partial.lrc"
+    res_manual = build_lrc_from_artifacts(
+        artifacts_dir,
+        out_manual,
+        reference_text="[00:01.00]hello darling tonight\n",
+        force=True,
+    )
+    assert res_manual["reference_source"] == "manual"
+    assert res_manual["n_reference_matches"] == 1
+    assert "hello darling tonight" in out_manual.read_text(encoding="utf-8")
+
+    # 2. Wrong online reference rolls back, warns, and does NOT rescue track 5 in select_cues
+    wrong_bundle = ReferenceBundle(
+        lines=[
+            ReferenceLine(text="wrong song chorus line", start_ms=20000, end_ms=23000),
+            ReferenceLine(text="completely unrelated lyrics", start_ms=25000, end_ms=28000),
+        ],
+        source="lrclib_synced",
+        provider="lrclib",
+        language="en",
+    )
+    out_online = tmp_path / "online_low_cov.lrc"
+    with patch("lyra_ocr.lyric.build.fetch_reference_candidates", return_value=[wrong_bundle]):
+        res_online = build_lrc_from_artifacts(
+            artifacts_dir,
+            out_online,
+            use_online_reference=True,
+            no_caption_fallback=True,
+            force=True,
+        )
+    assert res_online["reference_source"] == ""
+    assert res_online["n_reference_matches"] == 0
+    assert "reference_low_ocr_coverage" in res_online["reference_warnings"]
+    online_cues = json.loads((tmp_path / "online_low_cov.cues.json").read_text(encoding="utf-8"))["cues"]
+    assert all(5 not in c["source_track_ids"] for c in online_cues)
+
+
+def test_non_first_winning_reference_candidate_sets_reference_source(tmp_path: Path):
+    from lyra_ocr.lyric.reference import ReferenceBundle, ReferenceLine
+
+    artifacts_dir = tmp_path / "art_winner_src"
+    artifacts_dir.mkdir()
+    (artifacts_dir / "manifest.json").write_text(
+        json.dumps({"video_id": "v_win", "metadata": {"title": "Song", "artist": "Art"}, "probe": {"duration": 60.0}}),
+        encoding="utf-8",
+    )
+    tracks = {
+        "total_tracks": 2,
+        "tracks": [
+            {
+                "track_id": 1,
+                "start_ms": 1000,
+                "end_ms": 3000,
+                "label": "lyric",
+                "decision": "accept",
+                "confidence": 0.95,
+                "features": {"dominant_text": "first lyirc line", "lang": "en", "mean_centroid": [0.5, 0.85]},
+                "segments": [{"segment_id": 0, "start_ms": 1000, "end_ms": 3000, "text": "first lyirc line", "confidence": 0.95}],
+            },
+            {
+                "track_id": 2,
+                "start_ms": 5000,
+                "end_ms": 7000,
+                "label": "lyric",
+                "decision": "accept",
+                "confidence": 0.95,
+                "features": {"dominant_text": "second lyirc line", "lang": "en", "mean_centroid": [0.5, 0.85]},
+                "segments": [{"segment_id": 0, "start_ms": 5000, "end_ms": 7000, "text": "second lyirc line", "confidence": 0.95}],
+            },
+        ],
+    }
+    (artifacts_dir / "tracks.json").write_text(json.dumps(tracks), encoding="utf-8")
+
+    cand_first = ReferenceBundle(
+        lines=[ReferenceLine(text="first lyric line"), ReferenceLine(text="totally different text")],
+        source="lrclib_plain",
+        provider="lrclib",
+        language="en",
+    )
+    cand_second = ReferenceBundle(
+        lines=[
+            ReferenceLine(text="first lyric line", start_ms=1000, end_ms=3000),
+            ReferenceLine(text="second lyric line", start_ms=5000, end_ms=7000),
+        ],
+        source="lrclib_synced",
+        provider="lrclib",
+        language="en",
+    )
+    out_lrc = tmp_path / "winner_src.lrc"
+    with patch("lyra_ocr.lyric.build.fetch_reference_candidates", return_value=[cand_first, cand_second]):
+        res = build_lrc_from_artifacts(
+            artifacts_dir,
+            out_lrc,
+            use_online_reference=True,
+            no_caption_fallback=True,
+            force=True,
+        )
+    assert res["n_reference_matches"] == 2
+    assert res["reference_source"] == "lrclib_synced"
+
+
+def test_build_lrc_reconciles_asr_unvoiced_and_clears_review_required(tmp_path: Path):
+    from lyra_ocr.audio.asr import ASRSegment, ASRTranscript, ASRWord
+
+    artifacts_dir = tmp_path / "art_clear_rev"
+    artifacts_dir.mkdir()
+    v_file = tmp_path / "clear_rev.mp4"
+    v_file.touch()
+    (artifacts_dir / "manifest.json").write_text(
+        json.dumps({"video_id": "v_clr", "video_path": str(v_file), "probe": {"duration": 120.0}}),
+        encoding="utf-8",
+    )
+    tracks = {
+        "total_tracks": 1,
+        "tracks": [
+            {
+                "track_id": 1,
+                "start_ms": 30000,
+                "end_ms": 33000,
+                "label": "lyric",
+                "decision": "accept",
+                "confidence": 0.58,
+                "features": {"dominant_text": "hello singing world", "lang": "en", "mean_centroid": [0.5, 0.85]},
+                "segments": [{"segment_id": 0, "start_ms": 30000, "end_ms": 33000, "text": "hello singing world", "confidence": 0.58}],
+            }
+        ],
+    }
+    (artifacts_dir / "tracks.json").write_text(json.dumps(tracks), encoding="utf-8")
+
+    dense_asr = ASRTranscript(
+        language="en",
+        segments=[
+            ASRSegment(f"line {i}", 60000 + i * 4000, 62000 + i * 4000, words=[ASRWord(f"line{i}", 60000 + i * 4000, 62000 + i * 4000)])
+            for i in range(6)
+        ],
+    )
+    silent_profile = np.zeros(2400, dtype=np.float32)
+    audio_arr = np.ones(16000 * 10, dtype=np.float32) * 0.01
+
+    def fake_word_align(cues_in, tr):
+        for c in cues_in:
+            if "asr_unvoiced" in c.qa_flags:
+                c.qa_flags = list(c.qa_flags) + ["asr_word_aligned"]
+                c.words = [{"word": "hello", "start_ms": 30000, "end_ms": 31000}]
+        return len(cues_in)
+
+    out_lrc = tmp_path / "clear_rev.lrc"
+    cfg = CorrectionConfig(method="dictionary", min_ocr_confidence=0.50)
+    with (
+        patch(
+            "lyra_ocr.lyric.build.extract_audio_for_vad_and_asr",
+            return_value={
+                "vad_audio": audio_arr,
+                "asr_audio": audio_arr,
+                "vad_source": "midside_hpss",
+                "asr_source": "raw_mix",
+                "is_isolated_vocals": False,
+            },
+        ),
+        patch("lyra_ocr.lyric.build.compute_vocal_activity_profile", return_value=silent_profile),
+        patch("lyra_ocr.lyric.build.transcribe_audio_words", return_value=dense_asr),
+        patch("lyra_ocr.lyric.build.align_cues_words_with_asr", side_effect=fake_word_align),
+        patch("lyra_ocr.lyric.build.align_cues_with_audio", side_effect=lambda c, *a, **kw: c),
+    ):
+        build_lrc_from_artifacts(
+            artifacts_dir,
+            out_lrc,
+            video_path=str(v_file),
+            include_review=True,
+            correction_config=cfg,
+            force=True,
+        )
+
+    cue = json.loads((tmp_path / "clear_rev.cues.json").read_text(encoding="utf-8"))["cues"][0]
+    assert cue["audio_evidence"] == "voiced"
+    assert "asr_word_aligned" in cue["qa_flags"]
+    assert "asr_unvoiced" not in cue["qa_flags"]
+    assert "asr_unvoiced" not in cue["review_reasons"]
+    assert cue["review_required"] is False
