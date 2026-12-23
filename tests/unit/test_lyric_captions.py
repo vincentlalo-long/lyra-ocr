@@ -218,3 +218,55 @@ def test_fetch_youtube_caption_bundle_rejects_foreign_spam_by_ocr_overlap(monkey
     assert not bundle.lines
     assert "caption_low_ocr_overlap" in bundle.warnings
 
+
+def test_fetch_youtube_caption_bundle_accepts_sequence_ocr_lines_when_overlap_passes(monkeypatch):
+    class FakeYoutubeDL:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def extract_info(self, url, download=False):
+            return {
+                "id": "test_id",
+                "language": "en",
+                "subtitles": {"en": [{"url": "https://fake.url/en.json3", "ext": "json3"}]},
+                "automatic_captions": {},
+            }
+
+    import yt_dlp
+    monkeypatch.setattr(yt_dlp, "YoutubeDL", FakeYoutubeDL)
+
+    class FakeResponse:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def read(self):
+            data = {
+                "events": [
+                    {"tStartMs": 1000, "dDurationMs": 2000, "segs": [{"utf8": "Won't you take me home"}]},
+                    {"tStartMs": 4000, "dDurationMs": 2000, "segs": [{"utf8": "Give me wings to fly"}]},
+                    {"tStartMs": 7000, "dDurationMs": 2000, "segs": [{"utf8": "Castle in the sky"}]},
+                    {"tStartMs": 10000, "dDurationMs": 2000, "segs": [{"utf8": "Higher than the sun"}]},
+                    {"tStartMs": 13000, "dDurationMs": 2000, "segs": [{"utf8": "Where the eagles cry"}]},
+                ]
+            }
+            return json.dumps(data).encode("utf-8")
+
+    import urllib.request
+    monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout=6.0: FakeResponse())
+
+    ocr_tuple = (
+        "Won't you take me home",
+        "Give me wings to fly",
+        "Castle in the sky",
+        "Higher than the sun",
+        "Where the eagles cry",
+    )
+    bundle = fetch_youtube_caption_bundle("test_id", ocr_lines=ocr_tuple)
+    assert bundle is not None
+    assert len(bundle.lines) == 5
+    assert not bundle.warnings
+
+

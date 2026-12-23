@@ -7,6 +7,7 @@ import logging
 import re
 import urllib.parse
 import urllib.request
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -14,6 +15,7 @@ from lyra_ocr.lyric.ref_models import (
     ReferenceBundle,
     ReferenceLine,
     ReferenceQuery,
+    compute_ocr_reference_coverage,
     line_similarity,
     load_cached_reference_bundle,
     parse_reference_text,
@@ -28,27 +30,81 @@ DEFAULT_TIMEOUT = 6.0
 _CJK_CHAR_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff]+")
 
 
-def fetch_reference_bundle(
+def _item_to_bundle(item: dict[str, Any]) -> ReferenceBundle:
+    synced_lyrics = str(item.get("syncedLyrics") or "").strip()
+    plain_lyrics = str(item.get("plainLyrics") or "").strip()
+    if synced_lyrics:
+        lines = parse_reference_text(synced_lyrics, source="lrclib_synced")
+        if lines:
+            return ReferenceBundle(lines=lines, source="lrclib_synced", provider="lrclib")
+    if plain_lyrics:
+        lines = parse_reference_text(plain_lyrics, source="lrclib_plain")
+        if lines:
+            return ReferenceBundle(lines=lines, source="lrclib_plain", provider="lrclib")
+    return ReferenceBundle()
+
+
+def _score_lrclib_item(
+    item: dict[str, Any],
     query: ReferenceQuery,
     *,
+    from_q: bool,
+    ocr_lines: Sequence[str] | None,
+) -> tuple[float, float] | None:
+    synced = str(item.get("syncedLyrics") or "").strip()
+    plain = str(item.get("plainLyrics") or "").strip()
+    if not synced and not plain:
+        return None
+
+    track_sim = line_similarity(query.track, str(item.get("trackName") or ""))
+    artist_sim = line_similarity(query.artist, str(item.get("artistName") or ""))
+    if track_sim < 0.25 and not (from_q and bool(ocr_lines)):
+        return None
+
+    diff: float | None = None
+    if query.duration_ms:
+        try:
+            diff = abs(float(item.get("duration") or 0.0) - query.duration_ms / 1000.0)
+        except (TypeError, ValueError):
+            diff = None
+    if diff is not None and diff > 60.0 and not (track_sim >= 0.85 and artist_sim >= 0.70):
+        return None
+
+    score = 2.0 * track_sim + 1.5 * artist_sim
+    if diff is not None:
+        if diff <= 3.0:
+            score += 2.0
+        elif diff <= 10.0:
+            score += 1.0
+        elif diff > 30.0:
+            score -= 2.0
+
+    if synced:
+        score += 0.5
+
+    cand_overlap = 0.0
+    if ocr_lines:
+        cand_raw = synced if synced else plain
+        cand_parsed = parse_reference_text(cand_raw)
+        cand_texts = [line.text for line in cand_parsed]
+        if cand_texts:
+            cand_overlap = compute_ocr_reference_coverage(ocr_lines, cand_texts)
+            score += 4.0 * cand_overlap
+
+    return score, cand_overlap
+
+
+def _fetch_and_rank_lrclib_candidates(
+    query: ReferenceQuery,
+    *,
+    ocr_lines: Sequence[str] | None = None,
+    max_candidates: int = 5,
     timeout: float = DEFAULT_TIMEOUT,
-    cache_dir: Path | str | None = None,
-    force: bool = False,
-    ocr_lines: list[str] | None = None,
-) -> ReferenceBundle:
-    """Fetch reference lyrics bundle from LRCLIB. Never raises on failure."""
+    stop_on_first_valid: bool = False,
+) -> tuple[list[ReferenceBundle], list[str]]:
     if not (query.track or "").strip():
-        return ReferenceBundle()
+        return [], []
 
-    key = ""
-    if cache_dir is not None:
-        key = reference_cache_key(query, provider="lrclib")
-        if not force:
-            cached = load_cached_reference_bundle(cache_dir, key)
-            if cached is not None:
-                return cached
-
-    # Multi-query strategy: try specific track+artist first, then track-only, then full-text q=
     search_strategies: list[dict[str, str]] = []
     if query.artist.strip():
         search_strategies.append({"track_name": query.track.strip(), "artist_name": query.artist.strip()})
@@ -57,10 +113,13 @@ def fetch_reference_bundle(
         search_strategies.append({"q": f"{query.track.strip()} {query.artist.strip()}"})
     search_strategies.append({"q": query.track.strip()})
 
-    all_items: list[dict[str, Any]] = []
-    seen_ids: set[Any] = set()
+    valid_ocr = [line for line in ocr_lines if line and line.strip()] if ocr_lines else []
+
+    all_items: list[tuple[dict[str, Any], bool]] = []
+    seen_idx_by_id: dict[Any, int] = {}
 
     for params in search_strategies:
+        from_q = "q" in params
         url = f"{LRCLIB_API}/search?{urllib.parse.urlencode(params)}"
         request = urllib.request.Request(
             url,
@@ -76,109 +135,125 @@ def fetch_reference_bundle(
 
         if isinstance(data, dict):
             data = [data]
+        batch_has_valid = False
         if isinstance(data, list):
             for item in data:
-                if isinstance(item, dict):
-                    iid = item.get("id")
-                    if iid is not None:
-                        if iid in seen_ids:
-                            continue
-                        seen_ids.add(iid)
-                    all_items.append(item)
-        if all_items:
+                if not isinstance(item, dict):
+                    continue
+                iid = item.get("id")
+                if iid is not None:
+                    if iid in seen_idx_by_id:
+                        if from_q:
+                            prev_idx = seen_idx_by_id[iid]
+                            all_items[prev_idx] = (all_items[prev_idx][0], True)
+                        continue
+                    seen_idx_by_id[iid] = len(all_items)
+                all_items.append((item, from_q))
+                if stop_on_first_valid and not valid_ocr:
+                    if _score_lrclib_item(item, query, from_q=from_q, ocr_lines=None) is not None:
+                        batch_has_valid = True
+
+        if stop_on_first_valid and batch_has_valid and not valid_ocr:
             break
 
     if not all_items:
-        return ReferenceBundle(warnings=["no_lrclib_results"])
+        return [], ["no_lrclib_results"]
 
-    best_item = None
-    best_score = float("-inf")
-    best_overlap = 0.0
+    scored: list[tuple[float, float, dict[str, Any]]] = []
+    for item, from_q in all_items:
+        res = _score_lrclib_item(item, query, from_q=from_q, ocr_lines=valid_ocr or None)
+        if res is not None:
+            score, overlap = res
+            scored.append((score, overlap, item))
 
-    for item in all_items:
-        if not isinstance(item, dict):
-            continue
-        synced = str(item.get("syncedLyrics") or "").strip()
-        plain = str(item.get("plainLyrics") or "").strip()
-        if not synced and not plain:
-            continue
+    if not scored:
+        return [], ["no_suitable_lrclib_match"]
 
-        track_sim = line_similarity(query.track, str(item.get("trackName") or ""))
-        artist_sim = line_similarity(query.artist, str(item.get("artistName") or ""))
-        if track_sim < 0.25 and "q" not in search_strategies[0]:
-            continue
+    if len(valid_ocr) >= 5:
+        scored = [entry for entry in scored if entry[1] >= 0.15]
+        if not scored:
+            return [], ["reference_low_ocr_overlap"]
 
-        diff: float | None = None
-        if query.duration_ms:
-            try:
-                diff = abs(float(item.get("duration") or 0.0) - query.duration_ms / 1000.0)
-            except (TypeError, ValueError):
-                diff = None
-        if diff is not None and diff > 60.0 and not (track_sim >= 0.85 and artist_sim >= 0.70):
-            continue
+    scored.sort(key=lambda entry: (entry[0], entry[1]), reverse=True)
 
-        score = 2.0 * track_sim + 1.5 * artist_sim
-        if diff is not None:
-            if diff <= 3.0:
-                score += 2.0
-            elif diff <= 10.0:
-                score += 1.0
-            elif diff > 30.0:
-                score -= 2.0
+    bundles: list[ReferenceBundle] = []
+    for _score, _overlap, item in scored:
+        bundle = _item_to_bundle(item)
+        if bundle.lines:
+            bundles.append(bundle)
+            if len(bundles) >= max(1, max_candidates):
+                break
 
-        if synced:
-            score += 0.5  # Prefer synced over plain
+    if not bundles:
+        return [], ["no_suitable_lrclib_match"]
+    return bundles, []
 
-        # Lexical OCR overlap calculation
-        cand_overlap = 0.0
-        if ocr_lines:
-            cand_raw = synced if synced else plain
-            cand_parsed = parse_reference_text(cand_raw)
-            cand_texts = [l.text for l in cand_parsed]
-            if cand_texts:
-                matches = sum(
-                    1 for ol in ocr_lines
-                    if any(line_similarity(ol, ct) >= 0.70 for ct in cand_texts)
-                )
-                cand_overlap = matches / max(1, len(ocr_lines))
-                score += 4.0 * cand_overlap
 
-        if score > best_score:
-            best_score = score
-            best_item = item
-            best_overlap = cand_overlap
+def fetch_reference_candidates(
+    query: ReferenceQuery,
+    *,
+    ocr_lines: Sequence[str] | None = None,
+    max_candidates: int = 5,
+    timeout: float = DEFAULT_TIMEOUT,
+    cache_dir: Path | str | None = None,
+    force: bool = False,
+) -> list[ReferenceBundle]:
+    """Fetch and rank top-K reference lyric candidates from LRCLIB across search strategies."""
+    if not (query.track or "").strip():
+        return []
 
-    if not best_item:
-        return ReferenceBundle(warnings=["no_suitable_lrclib_match"])
+    if cache_dir is not None and not force and max_candidates == 1:
+        key = reference_cache_key(query, provider="lrclib")
+        cached = load_cached_reference_bundle(cache_dir, key)
+        if cached is not None and cached.lines:
+            return [cached]
 
-    # Overlap gate: if we have >= 5 OCR lines, candidate lyrics must share at least 15% vocabulary
-    if ocr_lines and len(ocr_lines) >= 5 and best_overlap < 0.15:
-        return ReferenceBundle(warnings=["reference_low_ocr_overlap"])
+    bundles, _warnings = _fetch_and_rank_lrclib_candidates(
+        query,
+        ocr_lines=ocr_lines,
+        max_candidates=max_candidates,
+        timeout=timeout,
+        stop_on_first_valid=False,
+    )
+    if cache_dir is not None and bundles and bundles[0].source:
+        key = reference_cache_key(query, provider="lrclib")
+        save_cached_reference_bundle(cache_dir, key, bundles[0], query)
+    return bundles
 
-    synced_lyrics = str(best_item.get("syncedLyrics") or "").strip()
-    plain_lyrics = str(best_item.get("plainLyrics") or "").strip()
 
-    bundle = ReferenceBundle()
-    if synced_lyrics:
-        lines = parse_reference_text(synced_lyrics, source="lrclib_synced")
-        if lines:
-            bundle = ReferenceBundle(
-                lines=lines,
-                source="lrclib_synced",
-                provider="lrclib",
-            )
-    elif plain_lyrics:
-        lines = parse_reference_text(plain_lyrics, source="lrclib_plain")
-        if lines:
-            bundle = ReferenceBundle(
-                lines=lines,
-                source="lrclib_plain",
-                provider="lrclib",
-            )
+def fetch_reference_bundle(
+    query: ReferenceQuery,
+    *,
+    timeout: float = DEFAULT_TIMEOUT,
+    cache_dir: Path | str | None = None,
+    force: bool = False,
+    ocr_lines: Sequence[str] | None = None,
+) -> ReferenceBundle:
+    """Fetch reference lyrics bundle from LRCLIB. Never raises on failure."""
+    if not (query.track or "").strip():
+        return ReferenceBundle()
 
+    key = ""
+    if cache_dir is not None:
+        key = reference_cache_key(query, provider="lrclib")
+        if not force:
+            cached = load_cached_reference_bundle(cache_dir, key)
+            if cached is not None:
+                return cached
+
+    bundles, warnings = _fetch_and_rank_lrclib_candidates(
+        query,
+        ocr_lines=ocr_lines,
+        max_candidates=1,
+        timeout=timeout,
+        stop_on_first_valid=True,
+    )
+    if not bundles:
+        return ReferenceBundle(warnings=warnings)
+
+    bundle = bundles[0]
     if cache_dir is not None and key and bundle.source:
         save_cached_reference_bundle(cache_dir, key, bundle, query)
-
     return bundle
 
 
@@ -198,6 +273,7 @@ def romanize_bundle(bundle: ReferenceBundle) -> ReferenceBundle | None:
     except ImportError:
         jaconv = None
 
+    out_source = "manual" if bundle.source == "manual" else "lrclib_romanized"
     kks = pykakasi.kakasi()
     romanized_lines: list[ReferenceLine] = []
     suffixes_to_attach = {"て", "で", "た", "だ", "ない", "ます", "ました", "たい", "ず", "ぬ"}
@@ -250,7 +326,7 @@ def romanize_bundle(bundle: ReferenceBundle) -> ReferenceBundle | None:
                 text=romaji_text,
                 start_ms=l.start_ms,
                 end_ms=l.end_ms,
-                source="lrclib_romanized",
+                source=out_source,
                 language="ja-Latn",
             )
         )
@@ -260,7 +336,7 @@ def romanize_bundle(bundle: ReferenceBundle) -> ReferenceBundle | None:
 
     return ReferenceBundle(
         lines=romanized_lines,
-        source="lrclib_romanized",
+        source=out_source,
         provider=bundle.provider,
         language="ja-Latn",
         warnings=list(bundle.warnings),

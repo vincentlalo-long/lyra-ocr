@@ -17,16 +17,20 @@ from lyra_ocr.lyric.ref_models import (
     _squash,
     _tokenize,
     best_reference_similarity,
+    compute_ocr_reference_coverage,
     line_match_stats,
     line_similarity,
 )
+from lyra_ocr.lyric.ref_plain import align_and_fill_plain_reference
 
 __all__ = [
     "AlignmentResult",
     "GapFillResult",
     "MatchStats",
+    "align_and_fill_plain_reference",
     "align_reference",
     "best_reference_similarity",
+    "compute_ocr_reference_coverage",
     "fill_reference_gaps",
     "line_match_stats",
     "line_similarity",
@@ -215,6 +219,7 @@ def _update_cue_text(
             diff=f"'{cue.text}' -> '{target}'",
         )
         cue.text = target
+        cue.text_source = "reference"
         return True
     return False
 
@@ -343,12 +348,10 @@ def align_reference(
                 continue
             st = stats_matrix[cue_idxs[0]][ref_idxs[0]] if kr == 1 else line_match_stats(cue_cmp_texts[cue_idxs[0]], ref_clean)
             cue_is_romaji = cue.lang == "ja-Latn" or is_romaji_ref
-            eff_replace = min(replace_thresh, 0.78) if cue_is_romaji else replace_thresh
-            eff_cov = min(cfg.min_token_coverage, 0.40) if cue_is_romaji else cfg.min_token_coverage
             ratio_ok = (cfg.min_length_ratio <= st.length_ratio <= cfg.max_length_ratio) if kr == 1 else True
             guards_passed = (
-                st.similarity >= eff_replace
-                and st.token_coverage >= eff_cov
+                st.similarity >= replace_thresh
+                and st.token_coverage >= cfg.min_token_coverage
                 and ratio_ok
                 and bool(_WORD_RE.search(ref_clean))
             )
@@ -367,11 +370,9 @@ def align_reference(
             cand_cue_text = " ".join(cue_cmp_texts[ci] for ci in cue_idxs)
             st = line_match_stats(cand_cue_text, ref_clean)
             cue_is_romaji = any(c.lang == "ja-Latn" for c in ocr_cues) or is_romaji_ref
-            eff_replace = min(replace_thresh, 0.78) if cue_is_romaji else replace_thresh
-            eff_cov = min(cfg.min_token_coverage, 0.40) if cue_is_romaji else cfg.min_token_coverage
             guards_passed = (
-                st.similarity >= eff_replace
-                and st.token_coverage >= eff_cov
+                st.similarity >= replace_thresh
+                and st.token_coverage >= cfg.min_token_coverage
                 and bool(_WORD_RE.search(ref_clean))
             )
             if guards_passed:

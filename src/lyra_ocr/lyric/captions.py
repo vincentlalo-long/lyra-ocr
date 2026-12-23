@@ -11,10 +11,16 @@ import json
 import logging
 import re
 import urllib.request
+from collections.abc import Sequence
 from difflib import SequenceMatcher
 from typing import Any
 
-from lyra_ocr.lyric.reference import ReferenceBundle, ReferenceLine, line_similarity
+from lyra_ocr.lyric.reference import (
+    ReferenceBundle,
+    ReferenceLine,
+    compute_ocr_reference_coverage,
+    line_similarity,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -210,7 +216,7 @@ def fetch_youtube_caption_bundle(
     video_url_or_id: str,
     *,
     timeout: float = DEFAULT_CAPTION_TIMEOUT,
-    ocr_lines: list[str] | None = None,
+    ocr_lines: Sequence[str] | None = None,
 ) -> ReferenceBundle | None:
     """Extract and parse official or automatic YouTube captions."""
     if not (video_url_or_id or "").strip():
@@ -321,18 +327,18 @@ def fetch_youtube_caption_bundle(
     if not lines:
         return None
 
-    if ocr_lines and len(ocr_lines) >= 5:
-        matches = sum(
-            1 for ol in ocr_lines
-            if any(line_similarity(ol, cl.text) >= 0.60 for cl in lines)
-        )
-        overlap = matches / max(1, len(ocr_lines))
-        if overlap < 0.20:
-            return ReferenceBundle(
-                provider="youtube",
-                language=chosen_lang,
-                warnings=["caption_low_ocr_overlap"],
+    if ocr_lines is not None:
+        valid_ocr = [line for line in ocr_lines if line and line.strip()]
+        if len(valid_ocr) >= 5:
+            overlap = compute_ocr_reference_coverage(
+                valid_ocr, [cl.text for cl in lines], min_similarity=0.60
             )
+            if overlap < 0.20:
+                return ReferenceBundle(
+                    provider="youtube",
+                    language=chosen_lang,
+                    warnings=["caption_low_ocr_overlap"],
+                )
 
     return ReferenceBundle(
         lines=lines,

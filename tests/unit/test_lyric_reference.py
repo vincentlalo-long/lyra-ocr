@@ -894,6 +894,360 @@ def test_select_reference_lines_ja_latn_bundle_respects_repair_romaji():
     assert selected is romaji_bundle
 
 
+def test_tv_size_one_sided_coverage_accepts_full_song_reference():
+    from lyra_ocr.lyric.ref_align import compute_ocr_reference_coverage
+
+    ocr = [f"line {i}" for i in range(15)]
+    ref = [f"line {i}" for i in range(45)]
+    assert compute_ocr_reference_coverage(ocr, ref) >= 0.90
+
+    # TV-size cut that skips verse 2 (takes lines 0..7 and chorus 30..37)
+    tv_cut_ocr = [f"line {i}" for i in range(8)] + [f"line {i}" for i in range(30, 38)]
+    assert compute_ocr_reference_coverage(tv_cut_ocr, ref) >= 0.90
+
+
+def test_wrong_song_reference_rolls_back_completely():
+    from lyra_ocr.lyric.ref_align import align_and_fill_plain_reference
+
+    cues = [LyricCue(i * 2000, i * 2000 + 1500, f"actual lyric line {i}", lang="en") for i in range(6)]
+    wrong_ref = ReferenceBundle(
+        lines=[ReferenceLine(text=f"completely unrelated chorus {i}") for i in range(6)],
+        source="lrclib_plain",
+    )
+    out_cues, res = align_and_fill_plain_reference(cues, [wrong_ref])
+    assert [c.text for c in out_cues] == [c.text for c in cues]
+    assert res.replaced_count == 0
+    assert all(c.text_source == "ocr" for c in out_cues)
+
+
+def test_untimed_gap_fill_prefers_cross_layer_timestamp_over_interpolation():
+    from lyra_ocr.lyric.ref_align import align_and_fill_plain_reference
+
+    cues = [
+        LyricCue(0, 2000, "line 1", layer_id=1, lang="ja"),
+        LyricCue(6000, 8000, "line 3", layer_id=1, lang="ja"),
+    ]
+    other = [LyricCue(2500, 5200, "dich dong 2", layer_id=2, lang="vi")]
+    ref = ReferenceBundle(
+        lines=[
+            ReferenceLine(text="line 1"),
+            ReferenceLine(text="line 2"),
+            ReferenceLine(text="line 3"),
+        ],
+        source="lrclib_plain",
+        language="ja",
+    )
+    out_cues, _ = align_and_fill_plain_reference(cues, [ref], other_layer_cues=other)
+    inserted = [c for c in out_cues if c.text == "line 2"][0]
+    assert inserted.start_ms == 2500 and inserted.end_ms == 5200
+    assert inserted.timing_source == "cross_layer"
+    assert inserted.text_source == "reference"
+    assert inserted.review_required is True
+
+
+def test_untimed_gap_fill_asr_restricted_to_sung_lang_and_falls_back():
+    from lyra_ocr.audio.asr import ASRSegment, ASRTranscript
+    from lyra_ocr.lyric.ref_align import align_and_fill_plain_reference
+
+    transcript = ASRTranscript(
+        segments=[
+            ASRSegment(text="千本桜 夜ニ紛レ", start_ms=0, end_ms=2000, language="ja"),
+            ASRSegment(text="君ノ声モ 届カナイヨ", start_ms=2800, end_ms=5100, language="ja"),
+            ASRSegment(text="此処ハ宴 鋼ノ檻", start_ms=6000, end_ms=8000, language="ja"),
+        ],
+        language="ja",
+    )
+    ref_ja = ReferenceBundle(
+        lines=[
+            ReferenceLine(text="千本桜 夜ニ紛レ"),
+            ReferenceLine(text="君ノ声モ 届カナイヨ"),
+            ReferenceLine(text="此処ハ宴 鋼ノ檻"),
+        ],
+        source="lrclib_plain",
+        language="ja",
+    )
+    cues_ja = [
+        LyricCue(0, 2000, "千本桜 夜ニ紛レ", layer_id=1, lang="ja"),
+        LyricCue(6000, 8000, "此処ハ宴 鋼ノ檻", layer_id=1, lang="ja"),
+    ]
+    out_ja, _ = align_and_fill_plain_reference(
+        cues_ja, [ref_ja], asr_transcript=transcript, vocal_lang="ja"
+    )
+    inserted_ja = [c for c in out_ja if c.text == "君ノ声モ 届カナイヨ"][0]
+    assert inserted_ja.start_ms == 2800 and inserted_ja.end_ms == 5100
+    assert inserted_ja.timing_source == "asr"
+    assert inserted_ja.text_source == "reference"
+    assert inserted_ja.review_required is True
+
+    # Non-sung translation layer must NOT use ASR timing -> falls back to interpolated
+    cues_vi = [
+        LyricCue(0, 2000, "dong mot", layer_id=2, lang="vi"),
+        LyricCue(6000, 8000, "dong ba", layer_id=2, lang="vi"),
+    ]
+    ref_vi = ReferenceBundle(
+        lines=[
+            ReferenceLine(text="dong mot"),
+            ReferenceLine(text="dong hai"),
+            ReferenceLine(text="dong ba"),
+        ],
+        source="lrclib_plain",
+        language="vi",
+    )
+    out_vi, _ = align_and_fill_plain_reference(
+        cues_vi, [ref_vi], asr_transcript=transcript, vocal_lang="ja"
+    )
+    inserted_vi = [c for c in out_vi if c.text == "dong hai"][0]
+    assert inserted_vi.timing_source == "interpolated"
+    assert inserted_vi.start_ms == 2000 and inserted_vi.end_ms == 6000
+
+
+def test_untimed_gap_fill_uses_vad_when_active():
+    import numpy as np
+    from lyra_ocr.lyric.ref_align import align_and_fill_plain_reference
+
+    # 200 frames at 50ms/frame = 10000ms. Active vocal region at 3000..4500ms (frames 60..90)
+    profile = np.zeros(200, dtype=np.float32)
+    profile[60:90] = 0.8
+
+    cues = [
+        LyricCue(0, 2000, "line 1", layer_id=1, lang="en"),
+        LyricCue(6000, 8000, "line 3", layer_id=1, lang="en"),
+    ]
+    ref = ReferenceBundle(
+        lines=[
+            ReferenceLine(text="line 1"),
+            ReferenceLine(text="line 2"),
+            ReferenceLine(text="line 3"),
+        ],
+        source="lrclib_plain",
+        language="en",
+    )
+    out_cues, _ = align_and_fill_plain_reference(cues, [ref], vocal_profile=profile)
+    inserted = [c for c in out_cues if c.text == "line 2"][0]
+    assert inserted.timing_source == "vad"
+    assert 2900 <= inserted.start_ms <= 3100
+    assert 4400 <= inserted.end_ms <= 4600
+    assert inserted.text_source == "reference"
+    assert inserted.review_required is True
+
+
+def test_romanize_bundle_preserves_manual_source():
+    from lyra_ocr.lyric.reference import romanize_bundle
+
+    bundle = ReferenceBundle(
+        lines=[ReferenceLine(text="千本桜 夜ニ紛レ", start_ms=1000, source="manual")],
+        source="manual",
+        provider="manual",
+        language="ja",
+    )
+    rom = romanize_bundle(bundle)
+    assert rom is not None
+    assert rom.source == "manual"
+    assert all(line.source == "manual" for line in rom.lines)
+
+
+def test_align_reference_romaji_respects_configured_thresholds():
+    # Similarity between "sono kodou wa toki" and "sono kodou wo toke" is ~0.83
+    # With replace_similarity=0.90, Romaji must NOT bypass the threshold via a 0.78 ceiling.
+    cues = [LyricCue(1000, 3000, "sono kodou wa toki", lang="ja-Latn")]
+    ref = ReferenceBundle(
+        lines=[ReferenceLine(text="sono kodou wo toke", start_ms=1000, language="ja-Latn")],
+        source="lrclib_romanized",
+        language="ja-Latn",
+    )
+    cfg = ReferenceConfig(
+        replace_similarity=0.90,
+        review_similarity=0.70,
+        min_token_coverage=0.80,
+        repair_romaji=True,
+    )
+    res = align_reference(cues, ref, config=cfg)
+    assert res.replaced_count == 0
+    assert res.review_count == 1
+    assert cues[0].text == "sono kodou wa toki"
+
+
+def test_fetch_reference_candidates_collects_across_strategies_and_fixes_q_filter(monkeypatch):
+    from lyra_ocr.lyric.ref_providers import fetch_reference_candidates
+
+    urls_called = []
+
+    class FakeResp:
+        def __init__(self, payload):
+            self._payload = payload
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def read(self):
+            return json.dumps(self._payload).encode("utf-8")
+
+    def fake_urlopen(req, timeout=6.0):
+        url = req.full_url if hasattr(req, "full_url") else str(req)
+        urls_called.append(url)
+        if "track_name=" in url:
+            return FakeResp([
+                {
+                    "id": 1,
+                    "trackName": "Senbonzakura",
+                    "artistName": "Wrong Cover",
+                    "duration": 240.0,
+                    "plainLyrics": "completely different words\nnothing here matches\nstill wrong\nno match\nwrong again",
+                }
+            ])
+        # q= query returns Kanji-titled right song (track_sim against Romaji query is ~0.0)
+        return FakeResp([
+            {
+                "id": 2,
+                "trackName": "千本桜",
+                "artistName": "黒うさP",
+                "duration": 244.0,
+                "plainLyrics": "千本桜 夜ニ紛レ\n君ノ声モ 届カナイヨ\n此処ハ宴 鋼ノ檻\n其ノ断頭台デ 見下ロシテ\n三千世界 常世之闇",
+            }
+        ])
+
+    import urllib.request
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+
+    ocr_lines = [
+        "千本桜 夜ニ紛レ",
+        "君ノ声モ 届カナイヨ",
+        "此処ハ宴 鋼ノ檻",
+        "其ノ断頭台デ 見下ロシテ",
+        "三千世界 常世之闇",
+    ]
+    q = ReferenceQuery(track="Senbonzakura", artist="Hatsune Miku", duration_ms=244000)
+    candidates = fetch_reference_candidates(q, ocr_lines=ocr_lines, max_candidates=5)
+
+    assert len(urls_called) >= 3  # Did NOT break on first non-empty batch
+    assert candidates
+    assert any("千本桜" in l.text for l in candidates[0].lines)
+
+
+def test_fetch_reference_candidates_keeps_high_overlap_candidate_over_metadata_mismatch(monkeypatch):
+    from lyra_ocr.lyric.ref_providers import fetch_reference_candidates
+
+    class FakeResp:
+        def __init__(self, payload):
+            self._payload = payload
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def read(self):
+            return json.dumps(self._payload).encode("utf-8")
+
+    def fake_urlopen(req, timeout=6.0):
+        url = req.full_url if hasattr(req, "full_url") else str(req)
+        if "track_name=" in url:
+            # Exact track+artist+duration+synced metadata match (score=6.0) but 0% OCR overlap
+            return FakeResp([
+                {
+                    "id": 10,
+                    "trackName": "Senbonzakura",
+                    "artistName": "Hatsune Miku",
+                    "duration": 244.0,
+                    "syncedLyrics": "[00:01.00]unrelated line one\n[00:02.00]unrelated line two\n[00:03.00]unrelated line three\n[00:04.00]unrelated line four\n[00:05.00]unrelated line five",
+                }
+            ])
+        # Lower metadata score (Kanji title, different artist string) but 100% OCR overlap
+        return FakeResp([
+            {
+                "id": 11,
+                "trackName": "千本桜",
+                "artistName": "黒うさP",
+                "duration": 244.0,
+                "plainLyrics": "千本桜 夜ニ紛レ\n君ノ声モ 届カナイヨ\n此処ハ宴 鋼ノ檻\n其ノ断頭台デ 見下ロシテ\n三千世界 常世之闇",
+            }
+        ])
+
+    import urllib.request
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+
+    ocr_lines = [
+        "千本桜 夜ニ紛レ",
+        "君ノ声モ 届カナイヨ",
+        "此処ハ宴 鋼ノ檻",
+        "其ノ断頭台デ 見下ロシテ",
+        "三千世界 常世之闇",
+    ]
+    q = ReferenceQuery(track="Senbonzakura", artist="Hatsune Miku", duration_ms=244000)
+    candidates = fetch_reference_candidates(q, ocr_lines=ocr_lines, max_candidates=5)
+    assert len(candidates) == 1
+    assert any("千本桜" in l.text for l in candidates[0].lines)
+
+
+def test_untimed_gap_fill_asr_handles_repeated_identical_lines_and_auto_vocal_lang():
+    from lyra_ocr.audio.asr import ASRSegment, ASRTranscript
+    from lyra_ocr.lyric.ref_align import align_and_fill_plain_reference
+
+    transcript = ASRTranscript(
+        segments=[
+            ASRSegment(text="line 1", start_ms=0, end_ms=1500, language="en"),
+            ASRSegment(text="chorus repeat", start_ms=2000, end_ms=3500, language="en"),
+            ASRSegment(text="chorus repeat", start_ms=4000, end_ms=5500, language="en"),
+            ASRSegment(text="line 4", start_ms=6000, end_ms=7500, language="en"),
+        ],
+        language="en",
+    )
+    cues = [
+        LyricCue(0, 1500, "line 1", layer_id=1, lang="en"),
+        LyricCue(6000, 7500, "line 4", layer_id=1, lang="en"),
+    ]
+    ref = ReferenceBundle(
+        lines=[
+            ReferenceLine(text="line 1"),
+            ReferenceLine(text="chorus repeat"),
+            ReferenceLine(text="chorus repeat"),
+            ReferenceLine(text="line 4"),
+        ],
+        source="lrclib_plain",
+        language="en",
+    )
+    out_cues, _ = align_and_fill_plain_reference(
+        cues, [ref], asr_transcript=transcript, vocal_lang="auto"
+    )
+    inserted = [c for c in out_cues if c.text == "chorus repeat"]
+    assert len(inserted) == 2
+    assert [(c.start_ms, c.end_ms) for c in inserted] == [(2000, 3500), (4000, 5500)]
+    assert all(c.timing_source == "asr" for c in inserted)
+
+
+def test_untimed_gap_fill_skips_overlapping_unmatched_interior_ocr_cue():
+    from lyra_ocr.lyric.ref_align import align_and_fill_plain_reference
+
+    cues = [
+        LyricCue(0, 2000, "line 1", layer_id=1, lang="en"),
+        # Unmatched OCR cue occupying 2500..5500 inside the gap between line 1 and line 3
+        LyricCue(2500, 5500, "garbled unrecognized ocr text", layer_id=1, lang="en"),
+        LyricCue(6000, 8000, "line 3", layer_id=1, lang="en"),
+    ]
+    ref = ReferenceBundle(
+        lines=[
+            ReferenceLine(text="line 1"),
+            ReferenceLine(text="line 2"),
+            ReferenceLine(text="line 3"),
+        ],
+        source="lrclib_plain",
+        language="en",
+    )
+    out_cues, _ = align_and_fill_plain_reference(cues, [ref])
+    # Must not insert "line 2" over [2000, 6000] because it overlaps the unmatched OCR cue
+    assert [c.text for c in out_cues] == [
+        "line 1",
+        "garbled unrecognized ocr text",
+        "line 3",
+    ]
+
+
+
+
 
 
 

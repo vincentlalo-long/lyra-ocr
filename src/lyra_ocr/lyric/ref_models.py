@@ -8,6 +8,7 @@ import logging
 import re
 import time
 import unicodedata
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field
 from difflib import SequenceMatcher
 from pathlib import Path
@@ -461,6 +462,40 @@ def best_reference_similarity(text: str, reference_lines: list[str] | None) -> f
     if not text or not reference_lines:
         return 0.0
     return max((line_similarity(text, ref) for ref in reference_lines), default=0.0)
+
+
+def compute_ocr_reference_coverage(
+    ocr_lines: Sequence[str],
+    ref_lines: Sequence[str],
+    *,
+    min_similarity: float = 0.60,
+) -> float:
+    """One-sided monotonic OCR subsequence coverage against reference lines.
+
+    Measures how well the OCR lines align monotonically as a subsequence of
+    ``ref_lines`` without penalizing extra reference lines (e.g. TV-size cuts
+    aligned against full-song lyrics).
+    """
+    clean_ocr = [line.strip() for line in ocr_lines if line and line.strip()]
+    clean_ref = [line.strip() for line in ref_lines if line and line.strip()]
+    if not clean_ocr or not clean_ref:
+        return 0.0
+
+    m = len(clean_ref)
+    prev = [0.0] * (m + 1)
+    for ocr_line in clean_ocr:
+        curr = [0.0] * (m + 1)
+        for j, ref_line in enumerate(clean_ref, start=1):
+            best = prev[j] if prev[j] >= curr[j - 1] else curr[j - 1]
+            sim = line_similarity(ocr_line, ref_line)
+            if sim >= min_similarity:
+                cand = prev[j - 1] + sim
+                if cand > best:
+                    best = cand
+            curr[j] = best
+        prev = curr
+
+    return min(1.0, max(0.0, prev[m] / len(clean_ocr)))
 
 
 
