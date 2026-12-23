@@ -942,5 +942,78 @@ def test_rule0_and_rule1_preserve_mid_song_lyrics_inside_confirmed_lyric_layer()
     assert res_sub.decision == "reject"
 
 
+def test_classify_unspaced_cjk_not_treated_as_single_word_or_card():
+    from lyra_ocr.classify import classify_track
+
+    # Single-frame unspaced CJK line in reading zone must pass Rule 6b
+    sf_cjk = create_mock_track(
+        track_id=130,
+        start_ms=40000,
+        end_ms=40000,
+        texts=["その鼓動は時を超えて"],
+        bbox=[320, 580, 960, 630],
+        video_duration_ms=180000,
+    )
+    res_sf = classify_track(sf_cjk, video_duration_ms=180000, sample_interval_ms=1000)
+    assert res_sf.label == "lyric"
+    assert res_sf.decision == "accept"
+    assert "single_frame_lyric_cue" in res_sf.qa_flags
+
+    # Early unspaced CJK lyric starting at t=0 must NOT look like a card
+    early_cjk = create_mock_track(
+        track_id=131,
+        start_ms=0,
+        end_ms=4000,
+        texts=["その鼓動は時を超えて"],
+        bbox=[320, 300, 960, 350],
+        video_duration_ms=180000,
+    )
+    res_early = classify_track(early_cjk, video_duration_ms=180000)
+    assert "intro_bounded_card" not in res_early.qa_flags
+
+    # Short 3-char CJK title card at t=0 stays rejected as intro_bounded_card
+    card_cjk = create_mock_track(
+        track_id=132,
+        start_ms=0,
+        end_ms=4000,
+        texts=["千本桜"],
+        bbox=[520, 300, 760, 360],
+        video_duration_ms=180000,
+    )
+    res_card = classify_track(card_cjk, video_duration_ms=180000)
+    assert res_card.label == "non_lyric"
+    assert res_card.decision == "reject"
+    assert "intro_bounded_card" in res_card.qa_flags
+
+    # Fluctuating unspaced CJK line (n_text_changes=1) accepted by Rule 5a
+    fluct_cjk = create_mock_track(
+        track_id=133,
+        start_ms=40000,
+        end_ms=43000,
+        texts=["君の声も届かない", "君の声も届かなぃ"],
+        bbox=[320, 580, 960, 630],
+        video_duration_ms=180000,
+    )
+    res_fluct = classify_track(fluct_cjk, video_duration_ms=180000)
+    assert res_fluct.label == "lyric"
+    assert res_fluct.decision == "accept"
+
+
+def test_matches_supplementary_keyword_and_boundary_word_boundaries():
+    from lyra_ocr.classify import is_boundary_distractor_text, matches_supplementary_keyword
+
+    assert matches_supplementary_keyword("She represents the light") is None
+    assert matches_supplementary_keyword("Living without now or never") is None
+    assert matches_supplementary_keyword("Get out now", in_lyric_layer=True) is None
+    assert matches_supplementary_keyword("Get out now", in_lyric_layer=False) == "out now"
+    assert matches_supplementary_keyword("Please subscribe here", in_lyric_layer=True) == "subscribe"
+
+    assert is_boundary_distractor_text("She represents the light") is False
+    assert is_boundary_distractor_text("Living without now") is False
+    assert is_boundary_distractor_text("OUT NOW") is True
+    assert is_boundary_distractor_text("Channel presents") is True
+
+
+
 
 

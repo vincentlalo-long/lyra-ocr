@@ -58,6 +58,20 @@ _INTRO_CREDIT_PREFIX_RE = re.compile(
 )
 
 _SIGNOFF_WORD_RE = re.compile(r"^watching[!！.]*$", re.IGNORECASE)
+_CJK_KANA_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff]")
+
+
+def _effective_word_count(text: str) -> int:
+    """Count word units so unspaced CJK/Kana lines (>=4 chars) aren't treated as 1 word."""
+    stripped = (text or "").strip()
+    if not stripped:
+        return 0
+    ws_tokens = stripped.split()
+    cjk_chars = len(_CJK_KANA_RE.findall(stripped))
+    if cjk_chars >= 4:
+        non_cjk_words = sum(1 for tok in ws_tokens if not _CJK_KANA_RE.search(tok))
+        return non_cjk_words + cjk_chars
+    return len(ws_tokens)
 
 _METADATA_ENTITY_STOPWORDS = frozenset({
     "the", "and", "for", "with", "this", "that", "from", "you", "are", "was",
@@ -146,9 +160,9 @@ def is_boundary_distractor_text(
     if not stripped:
         return False
     dom_lower = stripped.lower()
-    if any(kw in dom_lower for kw in SUPPLEMENTARY_KEYWORDS):
+    if matches_supplementary_keyword(stripped, in_lyric_layer=in_lyric_layer, in_boundary_window=True) is not None:
         return True
-    word_count = len(stripped.split())
+    word_count = _effective_word_count(stripped)
     if word_count == 1 and _SIGNOFF_WORD_RE.match(stripped):
         return True
     if _is_intro_credit_text(stripped, in_lyric_layer=in_lyric_layer, word_count=word_count):
@@ -231,6 +245,24 @@ _SUPPLEMENTARY_KW_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
 ]
 
 
+def matches_supplementary_keyword(
+    text: str,
+    *,
+    in_lyric_layer: bool = False,
+    in_boundary_window: bool = False,
+) -> str | None:
+    """Return the first word-bounded SUPPLEMENTARY_KEYWORDS match, or None."""
+    dom_lower = (text or "").strip().lower()
+    if not dom_lower:
+        return None
+    for kw, kw_pat in _SUPPLEMENTARY_KW_PATTERNS:
+        if in_lyric_layer and not in_boundary_window and kw in _LYRIC_AMBIGUOUS_SUPPLEMENTARY:
+            continue
+        if kw_pat.search(dom_lower):
+            return kw
+    return None
+
+
 def classify_track(
     track: TextTrack,
     metadata: Optional[dict[str, Any]] = None,
@@ -291,7 +323,7 @@ def classify_track(
     else:
         mean_cx, mean_cy = 0.5, 0.5
     distinct_changes = feat.get("distinct_text_changes", n_text_changes)
-    word_count = len(dominant_text.split())
+    word_count = _effective_word_count(dominant_text)
     layer_kind = feat.get("layer_kind", "sparse")
     in_lyric_layer = (layer_kind == "lyric")
     # Spatial prior: active reading zone (center or lower-third), not in extreme corners
@@ -385,19 +417,21 @@ def classify_track(
         return res
 
     # Rule 1: Supplementary / Social Keywords (word-bounded; skip lyric-ambiguous phrases mid-song)
-    for kw, kw_pat in _SUPPLEMENTARY_KW_PATTERNS:
-        if in_lyric_layer and not in_boundary_window and kw in _LYRIC_AMBIGUOUS_SUPPLEMENTARY:
-            continue
-        if kw_pat.search(dom_lower):
-            res = ClassificationResult(
-                label="non_lyric",
-                confidence=0.96,
-                reason=f"Contains supplementary/social/credit keyword '{kw}'",
-                decision="reject",
-                qa_flags=qa_flags,
-            )
-            track.classification = res
-            return res
+    matched_kw = matches_supplementary_keyword(
+        dom_lower,
+        in_lyric_layer=in_lyric_layer,
+        in_boundary_window=in_boundary_window,
+    )
+    if matched_kw is not None:
+        res = ClassificationResult(
+            label="non_lyric",
+            confidence=0.96,
+            reason=f"Contains supplementary/social/credit keyword '{matched_kw}'",
+            decision="reject",
+            qa_flags=qa_flags,
+        )
+        track.classification = res
+        return res
 
     # Rule 2: Erratic Scene Text (High Spatial Variance)
     if spatial_variance > cfg.max_spatial_variance_non_lyric:
@@ -804,7 +838,7 @@ def classify_track(
     # it is a full multi-word phrase within the lyric reading zone.
     if len(track.occurrences) <= 1 and n_text_changes == 0 and not is_corner:
         if (
-            len(dominant_text.split()) >= cfg.single_frame_min_words
+            word_count >= cfg.single_frame_min_words
             and in_reading_zone
             and aspect_ratio >= cfg.single_frame_min_aspect_ratio
             and has_text

@@ -6,6 +6,7 @@ import hashlib
 import json
 import logging
 import re
+import threading
 import unicodedata
 from collections import Counter
 from collections.abc import Sequence
@@ -43,6 +44,10 @@ _WHISPER_HALLUCINATION_RE = re.compile(
     r"^(?:bgm|music|instrumental|applause|字幕|エンディング|オープニング|thanks for watching|thank you for watching)$",
     re.IGNORECASE,
 )
+_REGION_SUBTAG_RE = re.compile(r"^(?:[a-z]{2}|\d{3})$")
+_LANG_DETECT_MODEL_LOCK = threading.Lock()
+_lang_detect_model_cls: type | None = None
+_lang_detect_model: Any = None
 
 
 @dataclass
@@ -176,14 +181,43 @@ def _asr_cache_matches_language(cached: ASRTranscript, language: str | None) -> 
     return whisper_lang is None or cached_lang == whisper_lang
 
 
+def _normalize_asr_layer_tag(lang: str | None) -> str:
+    """Lowercase a BCP-47 tag and strip region subtags while preserving script tags (e.g. ja-latn)."""
+    if not lang:
+        return ""
+    parts = [p for p in lang.strip().replace("_", "-").lower().split("-") if p]
+    if not parts:
+        return ""
+    base = parts[0]
+    if len(parts) >= 2 and len(parts[1]) == 4 and parts[1].isalpha():
+        return f"{base}-{parts[1]}"
+    if len(parts) >= 2 and _REGION_SUBTAG_RE.match(parts[1]):
+        return base
+    return "-".join(parts)
+
+
 def is_asr_compatible_layer(layer_lang: str, vocal_lang: str | None) -> bool:
     """Use ASR text only for an explicitly matching native sung-language tag."""
+    norm_layer = _normalize_asr_layer_tag(layer_lang)
+    norm_vocal = _normalize_asr_layer_tag(vocal_lang)
     return (
-        vocal_lang is not None
-        and layer_lang == vocal_lang
-        and vocal_lang.strip().lower() != "ja-latn"
-        and _normalize_whisper_lang(vocal_lang) is not None
+        bool(norm_layer)
+        and bool(norm_vocal)
+        and norm_layer == norm_vocal
+        and norm_vocal != "ja-latn"
+        and not norm_vocal.endswith("-latn")
+        and _normalize_whisper_lang(norm_vocal) is not None
     )
+
+
+def _get_lang_detect_model(whisper_cls: type) -> Any:
+    """Return a cached WhisperModel('tiny') instance keyed by class (thread-safe)."""
+    global _lang_detect_model_cls, _lang_detect_model
+    with _LANG_DETECT_MODEL_LOCK:
+        if _lang_detect_model is None or _lang_detect_model_cls is not whisper_cls:
+            _lang_detect_model = whisper_cls("tiny", device="cpu", compute_type="int8")
+            _lang_detect_model_cls = whisper_cls
+        return _lang_detect_model
 
 
 def _detect_peak_vocal_language(
@@ -212,7 +246,7 @@ def _detect_peak_vocal_language(
     try:
         from faster_whisper import WhisperModel
 
-        model = WhisperModel("tiny", device="cpu", compute_type="int8")
+        model = _get_lang_detect_model(WhisperModel)
         if hasattr(model, "detect_language"):
             language, probability, _ = model.detect_language(audio=window)
         else:

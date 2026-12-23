@@ -67,7 +67,13 @@ def _score_lrclib_item(
             diff = abs(float(item.get("duration") or 0.0) - query.duration_ms / 1000.0)
         except (TypeError, ValueError):
             diff = None
-    if diff is not None and diff > 60.0 and not (track_sim >= 0.85 and artist_sim >= 0.70):
+    has_ocr = bool(ocr_lines and any(line and line.strip() for line in ocr_lines))
+    if (
+        diff is not None
+        and diff > 60.0
+        and not has_ocr
+        and not (track_sim >= 0.85 and artist_sim >= 0.70)
+    ):
         return None
 
     score = 2.0 * track_sim + 1.5 * artist_sim
@@ -189,6 +195,44 @@ def _fetch_and_rank_lrclib_candidates(
     return bundles, []
 
 
+def _load_cached_reference_candidates(
+    cache_dir: Path | str,
+    key: str,
+    *,
+    max_candidates: int,
+) -> list[ReferenceBundle] | None:
+    """Load cached top-K candidate bundles when the entry satisfies ``max_candidates``."""
+    target = Path(cache_dir) / f"{key}.json"
+    if not target.is_file():
+        return None
+    try:
+        with open(target, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except (json.JSONDecodeError, OSError, TypeError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    requested = max(1, max_candidates)
+    raw_cands = data.get("candidates")
+    cached_max = int(data.get("max_candidates") or 0)
+    if isinstance(raw_cands, list) and cached_max >= requested:
+        parsed = [
+            ReferenceBundle.from_dict(item)
+            for item in raw_cands
+            if isinstance(item, dict)
+        ]
+        non_empty = [b for b in parsed if b.lines]
+        if non_empty:
+            return non_empty[:requested]
+    if requested == 1:
+        b_data = data.get("bundle")
+        if isinstance(b_data, dict):
+            bundle = ReferenceBundle.from_dict(b_data)
+            if bundle.lines:
+                return [bundle]
+    return None
+
+
 def fetch_reference_candidates(
     query: ReferenceQuery,
     *,
@@ -202,22 +246,29 @@ def fetch_reference_candidates(
     if not (query.track or "").strip():
         return []
 
-    if cache_dir is not None and not force and max_candidates == 1:
-        key = reference_cache_key(query, provider="lrclib")
-        cached = load_cached_reference_bundle(cache_dir, key)
-        if cached is not None and cached.lines:
-            return [cached]
+    requested = max(1, max_candidates)
+    key = reference_cache_key(query, provider="lrclib") if cache_dir is not None else ""
+    if cache_dir is not None and not force:
+        cached = _load_cached_reference_candidates(cache_dir, key, max_candidates=requested)
+        if cached is not None:
+            return cached
 
     bundles, _warnings = _fetch_and_rank_lrclib_candidates(
         query,
         ocr_lines=ocr_lines,
-        max_candidates=max_candidates,
+        max_candidates=requested,
         timeout=timeout,
         stop_on_first_valid=False,
     )
     if cache_dir is not None and bundles and bundles[0].source:
-        key = reference_cache_key(query, provider="lrclib")
-        save_cached_reference_bundle(cache_dir, key, bundles[0], query)
+        save_cached_reference_bundle(
+            cache_dir,
+            key,
+            bundles[0],
+            query,
+            candidates=bundles,
+            max_candidates=requested,
+        )
     return bundles
 
 

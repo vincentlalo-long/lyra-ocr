@@ -270,3 +270,95 @@ def test_fetch_youtube_caption_bundle_accepts_sequence_ocr_lines_when_overlap_pa
     assert not bundle.warnings
 
 
+def test_fetch_youtube_caption_bundle_prefers_manual_over_auto_en_orig(monkeypatch):
+    json3_data = json.loads((FIXTURES_DIR / "caption.json3").read_text(encoding="utf-8"))
+    fake_bytes = json.dumps(json3_data).encode("utf-8")
+    fetched_urls = []
+
+    class FakeResponse:
+        def read(self):
+            return fake_bytes
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            pass
+
+    import urllib.request
+    def fake_urlopen(req, timeout=6.0):
+        fetched_urls.append(req.full_url if hasattr(req, "full_url") else str(req))
+        return FakeResponse()
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+
+    fake_info = {
+        "language": "",
+        "subtitles": {
+            "en": [{"ext": "json3", "url": "https://fake.caption/manual_en.json3"}]
+        },
+        "automatic_captions": {
+            "en-orig": [{"ext": "json3", "url": "https://fake.caption/auto_en_orig.json3"}],
+            "en": [{"ext": "json3", "url": "https://fake.caption/auto_en.json3"}],
+        },
+    }
+
+    class FakeYDL:
+        def __init__(self, *args, **kwargs):
+            pass
+        def extract_info(self, url, download=False):
+            return fake_info
+
+    import yt_dlp
+    monkeypatch.setattr(yt_dlp, "YoutubeDL", FakeYDL)
+
+    bundle = fetch_youtube_caption_bundle("https://youtube.com/watch?v=mock_pref")
+    assert bundle is not None
+    assert fetched_urls == ["https://fake.caption/manual_en.json3"]
+    assert bundle.language == "en"
+
+
+def test_fetch_youtube_caption_bundle_falls_back_to_auto_en_orig_over_foreign_manual(monkeypatch):
+    json3_data = json.loads((FIXTURES_DIR / "caption.json3").read_text(encoding="utf-8"))
+    fake_bytes = json.dumps(json3_data).encode("utf-8")
+    fetched_urls = []
+
+    class FakeResponse:
+        def read(self):
+            return fake_bytes
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            pass
+
+    import urllib.request
+    def fake_urlopen(req, timeout=6.0):
+        fetched_urls.append(req.full_url if hasattr(req, "full_url") else str(req))
+        return FakeResponse()
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+
+    fake_info = {
+        "language": "en",
+        "subtitles": {
+            "fr": [{"ext": "json3", "url": "https://fake.caption/manual_fr.json3"}]
+        },
+        "automatic_captions": {
+            "en-orig": [{"ext": "json3", "url": "https://fake.caption/auto_en_orig.json3"}],
+        },
+    }
+
+    class FakeYDL:
+        def __init__(self, *args, **kwargs):
+            pass
+        def extract_info(self, url, download=False):
+            return fake_info
+
+    import yt_dlp
+    monkeypatch.setattr(yt_dlp, "YoutubeDL", FakeYDL)
+
+    bundle = fetch_youtube_caption_bundle("https://youtube.com/watch?v=mock_fallback")
+    assert bundle is not None
+    assert fetched_urls == ["https://fake.caption/auto_en_orig.json3"]
+    assert bundle.language == "en-orig"
+
+
+

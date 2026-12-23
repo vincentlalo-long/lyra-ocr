@@ -679,7 +679,10 @@ def test_transcribe_audio_words_filters_bracketed_and_punctuated_hallucinations(
     [("ja", "ja", True), ("ja-Latn", "ja", False), ("vi", "ja", False),
      ("en", None, False), ("", "", False), ("und", "und", False),
      ("und-Latn", "und-Latn", False), ("ja-Latn", "ja-Latn", False),
-     ("auto", "auto", False), ("en-US", "en", False)],
+     ("auto", "auto", False), ("en-US", "en", True),
+     ("JA", "ja", True), ("ja", "JA", True), ("en-GB", "en-US", True),
+     ("ja-JP", "ja", True), ("ja-latn", "ja", False),
+     ("zh-Hans", "zh", False), ("ko-Latn", "ko-Latn", False)],
 )
 def test_is_asr_compatible_layer(layer, vocal, compatible):
     assert asr.is_asr_compatible_layer(layer, vocal) is compatible
@@ -935,3 +938,27 @@ def test_transcribe_audio_words_invalidates_cache_on_transcription_threshold_cha
     assert len(whisper_calls) == 2
     assert transcribe_audio_words(audio, cache_dir=tmp_path, thresholds=updated_options) == refreshed
     assert len(whisper_calls) == 2
+
+
+def test_detect_peak_vocal_language_caches_tiny_whisper_model(monkeypatch):
+    init_calls = []
+    detect_calls = []
+
+    class FakeWhisper:
+        def __init__(self, model_size, **kwargs):
+            init_calls.append((model_size, kwargs))
+
+        def detect_language(self, *, audio):
+            detect_calls.append(audio.size)
+            return "ja", 0.95, []
+
+    monkeypatch.setitem(sys.modules, "faster_whisper", SimpleNamespace(WhisperModel=FakeWhisper))
+    audio = np.ones(16000, dtype=np.float32)
+    profile = np.ones(20, dtype=np.float32)
+
+    assert asr._detect_peak_vocal_language(audio, profile) == "ja"
+    assert asr._detect_peak_vocal_language(audio, profile) == "ja"
+    assert len(init_calls) == 1
+    assert init_calls[0][0] == "tiny"
+    assert len(detect_calls) == 2
+

@@ -44,7 +44,7 @@ def test_parse_reference_query_castle_cleaning():
         channel="Hatsune Miku",
     )
     assert "Senbonzakura" in q2.track
-    assert q2.artist == "Hatsune Miku"
+    assert q2.artist == "Hatsune Miku DIVA"
 
 
 def test_fetch_reference_bundle_multi_query_and_ocr_overlap(monkeypatch):
@@ -1270,6 +1270,145 @@ def test_plain_manual_reference_below_coverage_gate_still_aligns():
         "waiting for the sunrise",
         "dancing in the moonlight",
     ]
+
+
+def test_parse_reference_query_preserves_diva_and_full_in_titles():
+    q_diva = parse_reference_query("Beyonce - DIVA (Official Video)", channel="Beyonce")
+    assert q_diva.track == "DIVA"
+
+    q_full_moon = parse_reference_query("Artist - Full Moon (Lyrics)", channel="Artist")
+    assert q_full_moon.track == "Full Moon"
+
+    q_full_house = parse_reference_query("Artist - Full House", channel="Artist")
+    assert q_full_house.track == "Full House"
+
+    q_proj = parse_reference_query("Song Name [Project DIVA] (Lyrics)", channel="Artist")
+    assert q_proj.track == "Song Name"
+
+
+def test_fetch_reference_candidates_allows_tv_size_duration_diff_with_ocr(monkeypatch):
+    from lyra_ocr.lyric.ref_providers import fetch_reference_candidates
+
+    class FakeResp:
+        def __init__(self, payload):
+            self._payload = payload
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            pass
+        def read(self):
+            return json.dumps(self._payload).encode("utf-8")
+
+    payload = [
+        {
+            "id": 900,
+            "trackName": "千本桜",
+            "artistName": "黒うさP",
+            "duration": 244.0,
+            "syncedLyrics": (
+                "[00:01.00]Line one opening\n"
+                "[00:05.00]Line two verse\n"
+                "[00:09.00]Line three bridge\n"
+                "[00:13.00]Line four chorus\n"
+                "[00:17.00]Line five ending\n"
+            ),
+        }
+    ]
+    import urllib.request
+    monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout=6.0: FakeResp(payload))
+
+    ocr_lines = [
+        "Line one opening",
+        "Line two verse",
+        "Line three bridge",
+        "Line four chorus",
+        "Line five ending",
+    ]
+    tv_query = ReferenceQuery(track="Senbonzakura", artist="TV Size", duration_ms=90000)
+
+    # With OCR lines, 154s duration delta (TV-size vs full song) must NOT drop the match.
+    cands_with_ocr = fetch_reference_candidates(tv_query, ocr_lines=ocr_lines, max_candidates=5)
+    assert len(cands_with_ocr) == 1
+    assert cands_with_ocr[0].lines[0].text == "Line one opening"
+
+    # Without OCR lines, diff > 60s without strong metadata match still drops the candidate.
+    cands_no_ocr = fetch_reference_candidates(tv_query, ocr_lines=None, max_candidates=5)
+    assert cands_no_ocr == []
+
+
+def test_fetch_reference_candidates_caches_top_k_and_upgrades_single_cache(tmp_path: Path, monkeypatch):
+    from lyra_ocr.lyric.ref_providers import fetch_reference_candidates
+
+    cache_dir = reference_cache_dir(tmp_path)
+    network_calls = [0]
+
+    class FakeResp:
+        def __init__(self, payload):
+            self._payload = payload
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            pass
+        def read(self):
+            return json.dumps(self._payload).encode("utf-8")
+
+    payload = [
+        {
+            "id": 1,
+            "trackName": "Test Song",
+            "artistName": "Test Artist",
+            "duration": 180.0,
+            "syncedLyrics": "[00:01.00]First candidate line\n",
+        },
+        {
+            "id": 2,
+            "trackName": "Test Song",
+            "artistName": "Test Artist",
+            "duration": 181.0,
+            "plainLyrics": "Second candidate line\n",
+        },
+    ]
+    import urllib.request
+    def fake_urlopen(req, timeout=6.0):
+        network_calls[0] += 1
+        return FakeResp(payload)
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+
+    q1 = ReferenceQuery(track="Test Song", artist="Test Artist", duration_ms=180000)
+    cands1 = fetch_reference_candidates(q1, max_candidates=5, cache_dir=cache_dir)
+    assert len(cands1) == 2
+    calls_after_first = network_calls[0]
+    assert calls_after_first >= 1
+
+    # Second call with max_candidates=5 must hit cache with 0 new network requests
+    cands2 = fetch_reference_candidates(q1, max_candidates=5, cache_dir=cache_dir)
+    assert network_calls[0] == calls_after_first
+    assert len(cands2) == 2
+    assert cands2[0].lines[0].text == "First candidate line"
+    assert cands2[1].lines[0].text == "Second candidate line"
+
+    # Smaller max_candidates=1 also hits the multi-candidate cache
+    cands_one = fetch_reference_candidates(q1, max_candidates=1, cache_dir=cache_dir)
+    assert network_calls[0] == calls_after_first
+    assert len(cands_one) == 1
+
+    # Upgrading from a single-bundle cache entry written by fetch_reference_bundle
+    q2 = ReferenceQuery(track="Test Song", artist="Other Artist", duration_ms=180000)
+    b_single = fetch_reference_bundle(q2, cache_dir=cache_dir)
+    assert b_single.lines
+    calls_after_single = network_calls[0]
+    assert calls_after_single > calls_after_first
+
+    cands_upgraded = fetch_reference_candidates(q2, max_candidates=5, cache_dir=cache_dir)
+    assert len(cands_upgraded) == 2
+    calls_after_upgrade = network_calls[0]
+    assert calls_after_upgrade > calls_after_single
+
+    cands_upgraded_cached = fetch_reference_candidates(q2, max_candidates=5, cache_dir=cache_dir)
+    assert network_calls[0] == calls_after_upgrade
+    assert len(cands_upgraded_cached) == 2
+
 
 
 

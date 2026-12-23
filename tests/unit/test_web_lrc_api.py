@@ -596,3 +596,100 @@ def test_web_save_clears_stale_words_and_syncs_cues_json(tmp_path: Path, lrc_api
     assert saved["cues"][0]["text"] == "Edited lyric text"
     assert saved["cues"][0]["words"] == []
 
+
+def test_web_save_no_consolidate_preserves_ref_metadata_and_keeps_lrc_consistent(tmp_path: Path, lrc_api_url: str):
+    from unittest.mock import patch
+    from lyra_ocr.lyric.export import write_lrc_layers as real_write_lrc_layers
+
+    out_lrc = tmp_path / "keep_meta.lrc"
+    out_cues = tmp_path / "keep_meta.cues.json"
+    out_cues.write_text(
+        json.dumps({
+            "video_id": "vid_meta",
+            "video_path": "vid_meta.mp4",
+            "duration_ms": 60000,
+            "tracker": "bytetrack",
+            "enhanced": False,
+            "has_labels": True,
+            "reference_source": "lrclib_synced",
+            "n_reference_matches": 12,
+            "n_reference_gap_fills": 3,
+            "reference_warnings": ["gap_overlap"],
+            "cues": [],
+            "metadata": {"title": "Meta Song"},
+        }),
+        encoding="utf-8",
+    )
+
+    with patch("lyra_ocr.web.lrc_api.write_lrc_layers", wraps=real_write_lrc_layers) as mock_write:
+        status, resp = http_request(
+            f"{lrc_api_url}/save",
+            data={
+                "out_lrc": str(out_lrc),
+                "lrc_text": "[00:01.00]STALE RAW TEXT THAT MUST NOT WIN\n",
+                "cues": [
+                    {"start_ms": 1000, "end_ms": 3000, "text": "Fresh cue line", "layer_id": 0, "lang": "en"},
+                ],
+                "metadata": {"title": "Meta Song"},
+            },
+            method="POST",
+        )
+    assert status == 200
+    assert resp["ok"] is True
+    mock_write.assert_called_once()
+    assert mock_write.call_args.kwargs.get("consolidate") is False
+
+    lrc_text = out_lrc.read_text(encoding="utf-8")
+    assert "Fresh cue line" in lrc_text
+    assert "STALE RAW TEXT" not in lrc_text
+
+    saved = json.loads(out_cues.read_text(encoding="utf-8"))
+    assert saved["has_labels"] is True
+    assert saved["reference_source"] == "lrclib_synced"
+    assert saved["n_reference_matches"] == 12
+    assert saved["n_reference_gap_fills"] == 3
+    assert saved["reference_warnings"] == ["gap_overlap"]
+
+
+def test_web_save_writes_raw_lrc_text_when_cues_omitted(tmp_path: Path, lrc_api_url: str):
+    out_lrc = tmp_path / "raw_only.lrc"
+    raw = "[00:02.00]Manual raw lyric\n"
+    status, resp = http_request(
+        f"{lrc_api_url}/save",
+        data={"out_lrc": str(out_lrc), "lrc_text": raw},
+        method="POST",
+    )
+    assert status == 200
+    assert resp["ok"] is True
+    assert out_lrc.read_text(encoding="utf-8") == raw
+
+
+@pytest.mark.parametrize(
+    ("extra_payload", "expected_force"),
+    [({}, False), ({"force": False}, False), ({"force": True}, True)],
+)
+def test_web_generate_lrc_from_artifacts_forwards_force_flag(
+    tmp_path: Path, lrc_api_url: str, extra_payload: dict, expected_force: bool
+):
+    from unittest.mock import patch
+
+    art_dir = tmp_path / "art"
+    art_dir.mkdir()
+    with patch("lyra_ocr.web.lrc_api.build_lrc_from_artifacts", autospec=True) as mock_build:
+        mock_build.return_value = {
+            "ok": True,
+            "out_lrc": str(art_dir / "art.lrc"),
+            "out_cues_json": str(art_dir / "art.cues.json"),
+            "cues": [],
+            "n_cues": 0,
+        }
+        status, resp = http_request(
+            f"{lrc_api_url}/generate",
+            data={"artifact_dir": str(art_dir), **extra_payload},
+            method="POST",
+        )
+    assert status == 200
+    assert resp["ok"] is True
+    assert mock_build.call_args.kwargs.get("force") is expected_force
+
+

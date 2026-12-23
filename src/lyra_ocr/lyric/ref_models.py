@@ -38,7 +38,8 @@ _NOISE_PATTERNS = [
     re.compile(r"\b(?:op|ed)\s*\d*\s*full\b", re.IGNORECASE),
     re.compile(r"\b(?:nightcore|daycore|sped\s+up|slowed(?:\s*\+\s*reverb)?)\b", re.IGNORECASE),
     re.compile(r"\b(?:english\s+romaji|romaji|english\s+sub(?:title)?s?)\b", re.IGNORECASE),
-    re.compile(r"\b(?:1080p|720p|4k|hd|diva|full)\b", re.IGNORECASE),
+    re.compile(r"\bproject\s+diva\b", re.IGNORECASE),
+    re.compile(r"\b(?:1080p|720p|4k|hd)\b", re.IGNORECASE),
 ]
 _FEAT_RE = re.compile(r"\s*[\(\[]?\b(?:feat|ft|prod)\.?\s+[^\)\]]+[\)\]]?", re.IGNORECASE)
 _HYPHEN_SPLIT_RE = re.compile(r"\s+[-–—]\s+")
@@ -185,18 +186,24 @@ def save_cached_reference_bundle(
     key: str,
     bundle: ReferenceBundle,
     query: ReferenceQuery,
+    *,
+    candidates: Sequence[ReferenceBundle] | None = None,
+    max_candidates: int | None = None,
 ) -> Path:
-    """Save ReferenceBundle to disk cache atomically."""
+    """Save ReferenceBundle (and optional top-K candidates) to disk cache atomically."""
     cd = Path(cache_dir)
     cd.mkdir(parents=True, exist_ok=True)
     target = cd / f"{key}.json"
     tmp = target.with_suffix(".tmp")
-    data = {
+    data: dict[str, Any] = {
         "bundle_version": 1,
         "created_at": time.time(),
         "query": asdict(query),
         "bundle": bundle.to_dict(),
     }
+    if candidates is not None:
+        data["candidates"] = [b.to_dict() for b in candidates]
+        data["max_candidates"] = int(max_candidates if max_candidates is not None else len(candidates))
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=2, ensure_ascii=False)
     tmp.replace(target)

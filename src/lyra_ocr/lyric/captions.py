@@ -249,38 +249,42 @@ def fetch_youtube_caption_bundle(
     manual_subs = info.get("subtitles") or {}
 
     # Disallow auto-translated 'en' captions for non-English original
-    if orig_lang and orig_lang not in ("en", "en-us", "en-gb", "und", ""):
-        # For non-English songs, we only allow captions in the original language
-        caps_pool = {k: v for k, v in {**auto_caps, **manual_subs}.items() if k.lower().startswith(orig_lang[:2])}
-    else:
-        caps_pool = {**auto_caps, **manual_subs}
+    def _filter_pool(pool: dict[str, Any]) -> dict[str, Any]:
+        if orig_lang and orig_lang not in ("en", "en-us", "en-gb", "und", ""):
+            return {k: v for k, v in pool.items() if k.lower().startswith(orig_lang[:2])}
+        return dict(pool)
 
-    if not caps_pool:
+    manual_pool = _filter_pool(manual_subs)
+    auto_pool = _filter_pool(auto_caps)
+    if not manual_pool and not auto_pool:
         return None
 
-    # Priority of language selection
-    chosen_entries = None
-    chosen_lang = ""
+    # Always prefer manual subtitles over auto-generated captions (e.g. manual "en" beats auto "en-orig").
     candidate_langs = []
     if orig_lang:
         candidate_langs.append(orig_lang)
     candidate_langs.extend(["en-orig", "en"])
 
-    for lang_code in candidate_langs:
-        for k, v in caps_pool.items():
-            if k.lower() == lang_code:
-                chosen_entries = v
-                chosen_lang = k
-                break
-        if chosen_entries:
-            break
+    def _pick_by_lang(pool: dict[str, Any]) -> tuple[Any, str]:
+        for lang_code in candidate_langs:
+            for k, v in pool.items():
+                if k.lower() == lang_code and v:
+                    return v, k
+        return None, ""
 
+    def _pick_any(pool: dict[str, Any]) -> tuple[Any, str]:
+        for k, v in pool.items():
+            if v:
+                return v, k
+        return None, ""
+
+    chosen_entries, chosen_lang = _pick_by_lang(manual_pool)
     if not chosen_entries:
-        # Fallback to any remaining language entry in pool
-        for k, v in caps_pool.items():
-            chosen_entries = v
-            chosen_lang = k
-            break
+        chosen_entries, chosen_lang = _pick_by_lang(auto_pool)
+    if not chosen_entries:
+        chosen_entries, chosen_lang = _pick_any(manual_pool)
+    if not chosen_entries:
+        chosen_entries, chosen_lang = _pick_any(auto_pool)
 
     if not chosen_entries or not isinstance(chosen_entries, list):
         return None
