@@ -164,7 +164,7 @@ class LrcAPIMixin:
                     dl_dir = root / "outputs" / "downloads"
                     dl_dir.mkdir(parents=True, exist_ok=True)
                     logger.info("Downloading video from URL: %s", video_path)
-                    dl_info = download_video(video_path, str(dl_dir), max_height=720)
+                    dl_info = download_video(video_path, str(dl_dir), max_height=1080)
                     if not isinstance(dl_info, dict) or not dl_info.get("video_path"):
                         raise RuntimeError("Video download did not return a file path")
                     resolved_vid = Path(dl_info["video_path"])

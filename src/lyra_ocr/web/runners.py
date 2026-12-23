@@ -64,7 +64,7 @@ def _make_default_runner(workspace_root: Path, engines: PipelineEngines) -> Pipe
                 video_path = existing[-1]
             else:
                 raw_mh = rec.options.get("max_height")
-                max_height = int(raw_mh) if raw_mh not in (None, "") else 720
+                max_height = int(raw_mh) if raw_mh not in (None, "") else 1080
                 dl_meta: dict[str, Any] = {}
                 video_path = _download_with_retry(
                     src.url,
@@ -134,7 +134,7 @@ def _make_ingest_runner(workspace_root: Path) -> PipelineRunner:
                 video_path = existing[-1]
             else:
                 raw_mh = rec.options.get("max_height")
-                max_height = int(raw_mh) if raw_mh not in (None, "") else 720
+                max_height = int(raw_mh) if raw_mh not in (None, "") else 1080
                 dl_meta = {}
                 video_path = _download_with_retry(
                     src.url,
