@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 from pathlib import Path
 from typing import Any, Callable
 
@@ -84,6 +85,8 @@ def download_video(
         "socket_timeout": 30,
         "progress_hooks": [progress_hook],
     }
+    if not shutil.which("deno") and shutil.which("node"):
+        options["js_runtimes"] = {"node": {}}
 
     emit({"stage": "resolving", "message": "Reading YouTube video information"})
     with yt_dlp.YoutubeDL(options) as ydl:

@@ -32,7 +32,10 @@ def test_download_video_format_string_unrestricted_ext(tmp_path: Path):
             p.write_bytes(b"dummy")
             return str(p)
 
-    with patch("yt_dlp.YoutubeDL", FakeYoutubeDL):
+    with patch("yt_dlp.YoutubeDL", FakeYoutubeDL), patch(
+        "lyra_ocr.video.downloader.shutil.which",
+        side_effect=lambda name: "/usr/bin/node" if name == "node" else None,
+    ):
         res = download_video("https://youtube.com/watch?v=abc123", str(tmp_path), max_height=720)
 
     # 1. Format string must not restrict bestvideo to [ext=mp4], because merge_output_format converts
@@ -41,11 +44,13 @@ def test_download_video_format_string_unrestricted_ext(tmp_path: Path):
     assert "bestvideo[height<=720]+bestaudio/best[height<=720]/best" in fmt
     assert captured_options.get("merge_output_format") == "mp4"
 
-    # 2. Result must record height and format_id, pass socket_timeout, and use yt-dlp default clients
+    # 2. Result must record height and format_id, pass socket_timeout, use yt-dlp default clients,
+    # and enable node JS runtime when deno is absent.
     assert res["height"] == 720
     assert res["format_id"] == "247+140"
     assert captured_options.get("socket_timeout") == 30
     assert "extractor_args" not in captured_options
+    assert captured_options.get("js_runtimes") == {"node": {}}
 
 
 def test_download_with_retry_does_not_retry_value_error_and_propagates_meta(tmp_path: Path):
