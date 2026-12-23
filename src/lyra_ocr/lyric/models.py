@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from copy import deepcopy
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
@@ -44,6 +45,10 @@ class LyricCue:
     layer_id: int | None = None
     lang: str = "und"
     words: list[dict[str, Any]] = field(default_factory=list)
+    text_source: str = "ocr"
+    timing_source: str = "ocr"
+    audio_evidence: str = "missing"
+    review_reasons: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -99,7 +104,11 @@ class LyricCue:
             text_quality=t_qual,
             layer_id=d.get("layer_id"),
             lang=str(d.get("lang", "und")),
-            words=list(d.get("words") or []),
+            words=deepcopy(list(d.get("words") or [])),
+            text_source=str(d.get("text_source", "ocr")),
+            timing_source=str(d.get("timing_source", "ocr")),
+            audio_evidence=str(d.get("audio_evidence", "missing")),
+            review_reasons=list(d.get("review_reasons") or []),
         )
 
 
@@ -132,6 +141,8 @@ class CorrectionConfig:
     min_gate_words: int = 3
     max_oov_ratio: float = 0.40
     repair_romaji: bool = False
+    enable_nlp_on_primary: bool = False
+    enable_nlp_on_secondary_en: bool = True
 
 
 @dataclass
@@ -151,4 +162,8 @@ class ReferenceConfig:
     enable_asr: bool = True
     enhanced_lrc: bool = False
     repair_romaji: bool = False
+    enable_asr_text_replacement: bool = False
+    vocal_lang: str = "auto"
+    enable_vocal_gap_audit: bool = True
+    min_whole_song_ocr_coverage: float = 0.35
 

@@ -13,7 +13,7 @@ from typing import Any
 from lyra_ocr.lyric.build import build_lrc_from_artifacts, build_lrc_from_video
 from lyra_ocr.lyric.export import format_lrc_timestamp, write_cues_json, write_lrc, write_lrc_layers
 
-from lyra_ocr.lyric.models import LrcMetadata, LyricCue
+from lyra_ocr.lyric.models import LrcMetadata, LyricCue, ReferenceConfig
 from lyra_ocr.web.base import _safe_resolve
 
 logger = logging.getLogger(__name__)
@@ -74,6 +74,13 @@ class LrcAPIMixin:
             self._send_error("Invalid JSON body: expected an object", 400)
             return
 
+        enable_asr = payload.get("enable_asr", ReferenceConfig.enable_asr)
+        enable_audio_align = payload.get("enable_audio_align", ReferenceConfig.enable_audio_align)
+        for option, value in (("enable_asr", enable_asr), ("enable_audio_align", enable_audio_align)):
+            if not isinstance(value, bool):
+                self._send_error(f"{option} must be a JSON boolean", 400)
+                return
+
         video_path = str(payload.get("video_path", "")).strip()
         art_dir_str = str(payload.get("artifact_dir", "")).strip()
         out_lrc_str = str(payload.get("out_lrc", "")).strip()
@@ -90,6 +97,11 @@ class LrcAPIMixin:
         use_reference = bool(payload.get("use_reference", False))
         no_caption_fallback = bool(payload.get("no_caption_fallback", False))
         enhanced = bool(payload.get("enhanced", False))
+        reference_config = ReferenceConfig(
+            enable_asr=enable_asr,
+            enable_audio_align=enable_audio_align,
+            vocal_lang=str(payload.get("vocal_lang") or "").strip() or "auto",
+        )
         reference_path_str = str(payload.get("reference_path", "")).strip()
 
         source_url = str(payload.get("source_url", "")).strip()
@@ -133,6 +145,7 @@ class LrcAPIMixin:
                     reference_text=reference_text or None,
                     use_online_reference=use_reference,
                     no_caption_fallback=no_caption_fallback,
+                    reference_config=reference_config,
                     source_url=source_url or None,
                     enhanced=enhanced,
                 )
@@ -182,6 +195,7 @@ class LrcAPIMixin:
                     reference_text=reference_text or None,
                     use_online_reference=use_reference,
                     no_caption_fallback=no_caption_fallback,
+                    reference_config=reference_config,
                     source_url=source_url or None,
                     enhanced=enhanced,
                 )

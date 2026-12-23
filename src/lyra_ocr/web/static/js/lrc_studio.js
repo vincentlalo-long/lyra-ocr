@@ -578,6 +578,7 @@ async function handleGenerateLrc() {
     video_path: videoPath || undefined,
     tracker: document.getElementById("lrcTrackerSelect").value,
     correct_method: document.getElementById("lrcCorrectSelect").value,
+    vocal_lang: document.getElementById("lrcVocalLangSelect").value,
     include_review: document.getElementById("lrcIncludeReview").checked,
     refine: document.getElementById("lrcRefineTiming").checked,
     offset_ms: parseInt(document.getElementById("lrcOffsetMs").value || "0", 10),

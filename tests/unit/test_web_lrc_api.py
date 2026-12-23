@@ -6,7 +6,8 @@ import urllib.request
 
 import pytest
 
-from lyra_ocr.lyric.models import CorrectionInfo, LyricCue
+from lyra_ocr.lyric.build import build_lrc_from_artifacts
+from lyra_ocr.lyric.models import CorrectionConfig, CorrectionInfo, LyricCue, ReferenceConfig
 from lyra_ocr.web.server import create_server
 
 
@@ -17,6 +18,21 @@ def http_request(url: str, data: dict | None = None, method: str | None = None):
     )
     with urllib.request.urlopen(req) as resp:
         return resp.status, json.loads(resp.read().decode("utf-8"))
+
+
+@pytest.fixture
+def lrc_api_url(tmp_path: Path):
+    import threading
+
+    server = create_server("127.0.0.1", 0, workspace_root=tmp_path)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        host, port = server.server_address
+        yield f"http://{host}:{port}/api/lrc"
+    finally:
+        server.shutdown()
+        server.server_close()
 
 
 def test_lyric_cue_from_dict_preserves_all_metadata():
@@ -44,6 +60,10 @@ def test_lyric_cue_from_dict_preserves_all_metadata():
         "text_quality": 0.91,
         "layer_id": 1,
         "lang": "en",
+        "text_source": "reference",
+        "timing_source": "asr",
+        "audio_evidence": "voiced",
+        "review_reasons": ["reference_uncertain"],
         "words": [
             {"word": "Sample", "start_ms": 1500, "end_ms": 2200},
             {"word": "Lyric", "start_ms": 2300, "end_ms": 3100},
@@ -72,6 +92,11 @@ def test_lyric_cue_from_dict_preserves_all_metadata():
     assert cue.lang == "en"
     assert len(cue.words) == 3
     assert cue.words[0]["word"] == "Sample"
+    assert cue.text_source == "reference"
+    assert cue.timing_source == "asr"
+    assert cue.audio_evidence == "voiced"
+    assert cue.review_reasons == ["reference_uncertain"]
+    assert LyricCue.from_dict(cue.to_dict()) == cue
 
     # Alias track_ids and segment_ids fallback
     cue2 = LyricCue.from_dict({
@@ -83,6 +108,37 @@ def test_lyric_cue_from_dict_preserves_all_metadata():
     })
     assert cue2.source_track_ids == [42]
     assert cue2.source_segment_ids == [7]
+
+
+def test_lyric_cue_legacy_defaults():
+    cue = LyricCue.from_dict({"start_ms": 1000, "end_ms": 2000, "text": "hello"})
+    assert cue.text_source == "ocr"
+    assert cue.timing_source == "ocr"
+    assert cue.audio_evidence == "missing"
+    assert cue.review_reasons == []
+    assert cue.ocr_confidence is None
+    cue.review_reasons.append("uncertain")
+    assert LyricCue(1000, 2000, "hello").review_reasons == []
+
+
+def test_lyric_cue_from_dict_deep_copies_words():
+    word = {"word": "hello", "start_ms": 1000, "end_ms": 2000, "metadata": {"scores": [0.9]}}
+    cue = LyricCue.from_dict({"start_ms": 1000, "end_ms": 2000, "text": "hello", "words": [word]})
+    cue.words[0]["start_ms"] = 1500
+    cue.words[0]["metadata"]["scores"].append(0.5)
+    assert word["start_ms"] == 1000
+    assert word["metadata"]["scores"] == [0.9]
+
+
+def test_lyric_enhancement_config_defaults():
+    correction = CorrectionConfig()
+    assert correction.enable_nlp_on_primary is False
+    assert correction.enable_nlp_on_secondary_en is True
+    reference = ReferenceConfig()
+    assert reference.enable_asr_text_replacement is False
+    assert reference.vocal_lang == "auto"
+    assert reference.enable_vocal_gap_audit is True
+    assert reference.min_whole_song_ocr_coverage == 0.35
 
 
 def test_web_save_preserves_words_qa_flags_and_enhanced_lrc(tmp_path: Path):
@@ -139,6 +195,10 @@ def test_web_save_preserves_words_qa_flags_and_enhanced_lrc(tmp_path: Path):
                     "qa_flags": ["verified", "edited"],
                     "ocr_confidence": 0.95,
                     "text_quality": 0.92,
+                    "text_source": "reference",
+                    "timing_source": "asr",
+                    "audio_evidence": "voiced",
+                    "review_reasons": ["reference_uncertain"],
                     "words": [
                         {"word": "Hello", "start_ms": 1000, "end_ms": 1800},
                         {"word": "world", "start_ms": 1900, "end_ms": 2500},
@@ -162,6 +222,10 @@ def test_web_save_preserves_words_qa_flags_and_enhanced_lrc(tmp_path: Path):
         assert saved_cue["qa_flags"] == ["verified", "edited"]
         assert saved_cue["ocr_confidence"] == 0.95
         assert saved_cue["text_quality"] == 0.92
+        assert saved_cue["text_source"] == "reference"
+        assert saved_cue["timing_source"] == "asr"
+        assert saved_cue["audio_evidence"] == "voiced"
+        assert saved_cue["review_reasons"] == ["reference_uncertain"]
         assert len(saved_cue["words"]) == 3
         assert saved_cue["words"][2]["word"] == "EDITED"
 
@@ -272,7 +336,78 @@ def test_web_save_can_disable_enhanced_lrc(tmp_path: Path):
         server.server_close()
 
 
-def test_web_generate_lrc_forwards_enhanced_flag(tmp_path: Path):
+def test_legacy_lrc_cache_preserves_web_edits(tmp_path: Path, lrc_api_url: str):
+    art_dir = tmp_path / "artifacts"
+    art_dir.mkdir()
+    (art_dir / "manifest.json").write_text(json.dumps({"video_id": "song"}), encoding="utf-8")
+    original_text = "Original lyric line"
+    tracks = {"tracks": [{
+        "track_id": 1,
+        "start_ms": 1000,
+        "end_ms": 3000,
+        "label": "lyric",
+        "decision": "accept",
+        "confidence": 0.98,
+        "features": {"dominant_text": original_text},
+    }]}
+    (art_dir / "tracks.json").write_text(json.dumps(tracks), encoding="utf-8")
+    out_lrc = tmp_path / "song.lrc"
+    out_cues = out_lrc.with_suffix(".cues.json")
+    assert build_lrc_from_artifacts(art_dir, out_lrc)["n_cues"] == 1
+
+    legacy_cues = json.loads(out_cues.read_text(encoding="utf-8"))
+    legacy_options = legacy_cues["options"]
+    for field in ("enable_nlp_on_primary", "enable_nlp_on_secondary_en"):
+        del legacy_options["correction_config"][field]
+    for field in ("enable_asr_text_replacement", "vocal_lang", "enable_vocal_gap_audit", "min_whole_song_ocr_coverage"):
+        del legacy_options["reference_config"][field]
+    for field in ("text_source", "timing_source", "audio_evidence", "review_reasons"):
+        del legacy_cues["cues"][0][field]
+    out_cues.write_text(json.dumps(legacy_cues), encoding="utf-8")
+
+    status, loaded = http_request(f"{lrc_api_url}?path=song.lrc")
+    assert status == 200
+    assert loaded["cues"][0]["text"] == original_text
+    edited_text = "Edited lyric line"
+    loaded["cues"][0]["text"] = edited_text
+    status, response = http_request(f"{lrc_api_url}/save", data={
+        "out_lrc": "song.lrc",
+        "cues": loaded["cues"],
+        "metadata": loaded["metadata"],
+    })
+    assert status == 200
+    assert response["ok"] is True
+    saved_lrc = out_lrc.read_bytes()
+    saved_cues = out_cues.read_bytes()
+    assert edited_text.encode("utf-8") in saved_lrc
+    assert json.loads(saved_cues)["cues"][0]["text"] == edited_text
+    assert json.loads(saved_cues)["options"] == legacy_options
+
+    result = build_lrc_from_artifacts(art_dir, out_lrc)
+    assert result["cached"] is True
+    assert out_lrc.read_bytes() == saved_lrc
+    assert out_cues.read_bytes() == saved_cues
+
+    result = build_lrc_from_artifacts(art_dir, out_lrc, reference_config=ReferenceConfig(vocal_lang="ja"))
+    assert result["cached"] is False
+    assert original_text in out_lrc.read_text(encoding="utf-8")
+    assert json.loads(out_cues.read_bytes())["cues"][0]["text"] == original_text
+
+
+@pytest.mark.parametrize("from_artifacts", [True, False], ids=["artifacts", "video"])
+@pytest.mark.parametrize(
+    ("audio_options", "enable_asr", "enable_audio_align", "vocal_lang"),
+    [
+        pytest.param({}, True, True, "auto", id="defaults"),
+        pytest.param(
+            {"vocal_lang": "ja", "enable_asr": False, "enable_audio_align": False},
+            False, False, "ja", id="explicit",
+        ),
+    ],
+)
+def test_web_generate_lrc_forwards_build_options(
+    tmp_path: Path, from_artifacts, audio_options, enable_asr, enable_audio_align, vocal_lang
+):
     from unittest.mock import patch
 
     server = create_server("127.0.0.1", 0, workspace_root=tmp_path)
@@ -283,12 +418,18 @@ def test_web_generate_lrc_forwards_enhanced_flag(tmp_path: Path):
         host, port = server.server_address
         base_url = f"http://{host}:{port}"
 
-        art_dir = tmp_path / "artifacts"
-        art_dir.mkdir()
-        (art_dir / "manifest.json").write_text(json.dumps({"video_id": "v1"}), encoding="utf-8")
-        (art_dir / "tracks.json").write_text(json.dumps({"tracks": []}), encoding="utf-8")
+        if from_artifacts:
+            art_dir = tmp_path / "artifacts"
+            art_dir.mkdir()
+            builder = "build_lrc_from_artifacts"
+            source = {"artifact_dir": str(art_dir)}
+        else:
+            video_path = tmp_path / "song.mp4"
+            video_path.touch()
+            builder = "build_lrc_from_video"
+            source = {"video_path": str(video_path)}
 
-        with patch("lyra_ocr.web.lrc_api.build_lrc_from_artifacts") as mock_build:
+        with patch(f"lyra_ocr.web.lrc_api.{builder}", autospec=True) as mock_build:
             mock_build.return_value = {
                 "ok": True,
                 "out_lrc": str(tmp_path / "artifacts" / "test.lrc"),
@@ -298,20 +439,38 @@ def test_web_generate_lrc_forwards_enhanced_flag(tmp_path: Path):
                 "n_cues": 0,
             }
 
-            gen_payload = {
-                "artifact_dir": str(art_dir),
-                "enhanced": True,
-            }
+            gen_payload = {**source, **audio_options, "enhanced": True}
             status, resp = http_request(f"{base_url}/api/lrc/generate", data=gen_payload, method="POST")
             assert status == 200
             assert resp.get("ok") is True
             mock_build.assert_called_once()
             _, kwargs = mock_build.call_args
             assert kwargs.get("enhanced") is True
+            config = kwargs["reference_config"]
+            assert isinstance(config, ReferenceConfig)
+            assert config.enable_asr is enable_asr
+            assert config.enable_audio_align is enable_audio_align
+            assert config.vocal_lang == vocal_lang
+            assert {"enable_asr", "enable_audio_align", "vocal_lang"}.isdisjoint(kwargs)
 
     finally:
         server.shutdown()
         server.server_close()
+
+
+@pytest.mark.parametrize("option", ["enable_asr", "enable_audio_align"])
+@pytest.mark.parametrize("invalid", ["false", 0, 1, None, [], {}])
+def test_web_generate_lrc_rejects_nonboolean_audio_options(tmp_path: Path, lrc_api_url: str, option, invalid):
+    from unittest.mock import patch
+    from urllib.error import HTTPError
+
+    with patch("lyra_ocr.web.lrc_api.build_lrc_from_artifacts") as mock_build:
+        mock_build.return_value = {"out_lrc": str(tmp_path / "song.lrc"), "out_cues_json": str(tmp_path / "song.cues.json")}
+        with pytest.raises(HTTPError) as error:
+            http_request(f"{lrc_api_url}/generate", data={"artifact_dir": ".", option: invalid})
+        assert error.value.code == 400
+        assert option in json.load(error.value)["error"]
+        mock_build.assert_not_called()
 
 
 def test_web_security_path_traversal_cors_and_file_type_guards(tmp_path: Path):

@@ -3,6 +3,7 @@ from pathlib import Path
 import pytest
 
 from lyra_ocr.cli import main
+from lyra_ocr.lyric.models import ReferenceConfig
 
 
 def test_cli_lrc_with_artifacts(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
@@ -153,6 +154,51 @@ def test_cli_lrc_enhanced_and_artist_flags(tmp_path: Path, monkeypatch):
     call_kwargs = mock_build.call_args.kwargs
     assert call_kwargs["artist"] == "Queen"
     assert call_kwargs["enhanced"] is True
+
+
+@pytest.mark.parametrize("from_artifacts", [True, False], ids=["artifacts", "video"])
+@pytest.mark.parametrize(
+    ("flags", "enable_asr", "enable_audio_align", "vocal_lang", "use_reference"),
+    [
+        pytest.param([], True, True, "auto", False, id="defaults"),
+        pytest.param(
+            ["--ocr-only", "--asr", "--audio-align", "--use-reference"],
+            False, False, "auto", False, id="ocr-only-overrides",
+        ),
+        pytest.param(
+            ["--no-asr", "--no-audio-align", "--vocal-lang", "ja", "--use-reference"],
+            False, False, "ja", True, id="disabled-audio-with-reference",
+        ),
+        pytest.param(["--no-asr"], False, True, "auto", False, id="asr-only-disabled"),
+        pytest.param(["--no-audio-align"], True, False, "auto", False, id="align-only-disabled"),
+    ],
+)
+def test_cli_lrc_forwards_reference_config(
+    tmp_path, monkeypatch, from_artifacts, flags, enable_asr, enable_audio_align, vocal_lang, use_reference
+):
+    from unittest.mock import MagicMock
+
+    out_lrc = tmp_path / "out.lrc"
+    mock_build = MagicMock(return_value={
+        "out_lrc": str(out_lrc), "n_cues": 1, "n_skipped": 0, "review_required": 0,
+    })
+    if from_artifacts:
+        monkeypatch.setattr("lyra_ocr.lyric.build.build_lrc_from_artifacts", mock_build)
+        source_args = ["--artifacts", str(tmp_path)]
+    else:
+        monkeypatch.setattr("lyra_ocr.lyric.build.build_lrc_from_video", mock_build)
+        source_args = [str(tmp_path / "song.mp4")]
+
+    assert main(["lrc", *source_args, "-o", str(out_lrc), *flags]) == 0
+    mock_build.assert_called_once()
+    kwargs = mock_build.call_args.kwargs
+    config = kwargs["reference_config"]
+    assert isinstance(config, ReferenceConfig)
+    assert config.enable_asr is enable_asr
+    assert config.enable_audio_align is enable_audio_align
+    assert config.vocal_lang == vocal_lang
+    assert kwargs["use_online_reference"] is use_reference
+    assert {"enable_asr", "enable_audio_align", "vocal_lang"}.isdisjoint(kwargs)
 
 
 def test_cli_lrc_requires_video_or_artifacts(capsys: pytest.CaptureFixture[str]):

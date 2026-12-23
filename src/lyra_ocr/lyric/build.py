@@ -82,6 +82,20 @@ logger = logging.getLogger(__name__)
 CAPTION_CACHE_TTL_SECONDS = 3600.0
 BUILD_CACHE_VERSION = 8
 
+# Defaults for keys added to the config signature without a cache version change.
+_LEGACY_CACHE_CONFIG_DEFAULTS = {
+    "correction_config": {
+        "enable_nlp_on_primary": CorrectionConfig.enable_nlp_on_primary,
+        "enable_nlp_on_secondary_en": CorrectionConfig.enable_nlp_on_secondary_en,
+    },
+    "reference_config": {
+        "enable_asr_text_replacement": ReferenceConfig.enable_asr_text_replacement,
+        "vocal_lang": ReferenceConfig.vocal_lang,
+        "enable_vocal_gap_audit": ReferenceConfig.enable_vocal_gap_audit,
+        "min_whole_song_ocr_coverage": ReferenceConfig.min_whole_song_ocr_coverage,
+    },
+}
+
 _HARD_REJECT_QA_FLAGS = frozenset({
     "intro_bounded_card",
     "intro_credit_pattern",
@@ -622,6 +636,11 @@ def build_lrc_from_artifacts(
         try:
             cached_cues = json.loads(cues_json_path.read_text(encoding="utf-8"))
             cached_opts = cached_cues.get("options")
+            if isinstance(cached_opts, dict):
+                for key, defaults in _LEGACY_CACHE_CONFIG_DEFAULTS.items():
+                    cached_config = cached_opts.get(key)
+                    if isinstance(cached_config, dict):
+                        cached_opts[key] = defaults | cached_config
             is_valid = (cached_opts == target_options)
             if video_path and cached_cues.get("video_path"):
                 if str(video_path) != str(cached_cues.get("video_path")):

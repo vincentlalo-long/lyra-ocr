@@ -360,6 +360,7 @@ def run_lrc(args: argparse.Namespace) -> int:
     """Export synchronized .lrc from a video or existing artifacts."""
     try:
         from lyra_ocr.lyric.build import build_lrc_from_artifacts, build_lrc_from_video
+        from lyra_ocr.lyric.models import ReferenceConfig
 
         video_path = args.video
         out_lrc = args.out
@@ -371,6 +372,13 @@ def run_lrc(args: argparse.Namespace) -> int:
 
         artist_arg = getattr(args, "artist", None) or None
         enhanced_arg = bool(getattr(args, "enhanced", False))
+        ocr_only = bool(getattr(args, "ocr_only", False))
+        use_online_reference = not ocr_only and bool(getattr(args, "use_reference", False))
+        reference_config = ReferenceConfig(
+            enable_asr=not ocr_only and getattr(args, "asr", True),
+            enable_audio_align=not ocr_only and getattr(args, "audio_align", True),
+            vocal_lang=getattr(args, "vocal_lang", "auto"),
+        )
 
         if artifacts_dir:
             result = build_lrc_from_artifacts(
@@ -384,8 +392,9 @@ def run_lrc(args: argparse.Namespace) -> int:
                 title=args.title or None,
                 artist=artist_arg,
                 force=bool(getattr(args, "force", False)),
-                use_online_reference=bool(getattr(args, "use_reference", False)),
+                use_online_reference=use_online_reference,
                 no_caption_fallback=bool(getattr(args, "no_caption_fallback", False)),
+                reference_config=reference_config,
                 enhanced=enhanced_arg,
             )
         else:
@@ -409,8 +418,9 @@ def run_lrc(args: argparse.Namespace) -> int:
                 correct_method=args.correct,
                 refine=bool(getattr(args, "refine", False)),
                 offset_ms=args.offset_ms,
-                use_online_reference=bool(getattr(args, "use_reference", False)),
+                use_online_reference=use_online_reference,
                 no_caption_fallback=bool(getattr(args, "no_caption_fallback", False)),
+                reference_config=reference_config,
                 enhanced=enhanced_arg,
             )
 
@@ -595,6 +605,10 @@ def main(argv: list[str] | None = None) -> int:
     p_lrc.add_argument("--offset-ms", type=int, default=0, help="LRC offset tag in ms (default: 0)")
     p_lrc.add_argument("--use-reference", action="store_true", default=False, help="Auto reference lyrics (LRCLIB then YouTube captions fallback)")
     p_lrc.add_argument("--no-caption-fallback", action="store_true", default=False, help="Disable YouTube caption fallback if LRCLIB reference is unavailable")
+    p_lrc.add_argument("--ocr-only", action="store_true", help="Disable ASR, audio alignment, and online reference lyrics")
+    p_lrc.add_argument("--asr", action=argparse.BooleanOptionalAction, default=True, help="Enable vocal ASR (default: enabled)")
+    p_lrc.add_argument("--audio-align", action=argparse.BooleanOptionalAction, default=True, help="Enable audio alignment (default: enabled)")
+    p_lrc.add_argument("--vocal-lang", metavar="CODE", default="auto", help="Sung language code, or auto (default: auto)")
     p_lrc.add_argument("--enhanced", action="store_true", default=False, help="Export enhanced LRC with word-level timestamps")
     p_lrc.add_argument("--force", action="store_true", help="Force rerun even if artifacts exist")
 
