@@ -215,7 +215,9 @@ def align_and_fill_plain_reference(
             best_cov = cov
             best_bundle = cand
 
-    if best_bundle is None or best_cov < cfg.min_whole_song_ocr_coverage:
+    if best_bundle is None or (
+        best_bundle.source != "manual" and best_cov < cfg.min_whole_song_ocr_coverage
+    ):
         return deepcopy(list(layer_cues)), AlignmentResult()
 
     working_cues = deepcopy(list(layer_cues))

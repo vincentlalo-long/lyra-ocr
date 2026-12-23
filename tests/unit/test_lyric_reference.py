@@ -1246,6 +1246,32 @@ def test_untimed_gap_fill_skips_overlapping_unmatched_interior_ocr_cue():
     ]
 
 
+def test_plain_manual_reference_below_coverage_gate_still_aligns():
+    from lyra_ocr.lyric.ref_align import align_and_fill_plain_reference
+
+    cues = [
+        LyricCue(1000, 3000, "hello darlng tonight", layer_id=1, lang="en"),
+        LyricCue(5000, 7000, "I will stay right here", layer_id=1, lang="en"),
+        LyricCue(9000, 11000, "waiting for the sunrise", layer_id=1, lang="en"),
+        LyricCue(13000, 15000, "dancing in the moonlight", layer_id=1, lang="en"),
+    ]
+    # Plain (untimed) manual reference covering 1/4 = 0.25 < 0.35
+    manual_ref = ReferenceBundle(
+        lines=[ReferenceLine(text="hello darling tonight")],
+        source="manual",
+        provider="manual",
+        language="en",
+    )
+    out_cues, align_res = align_and_fill_plain_reference(cues, [manual_ref])
+    assert align_res.replaced_count == 1
+    assert out_cues[0].text == "hello darling tonight"
+    assert [c.text for c in out_cues[1:]] == [
+        "I will stay right here",
+        "waiting for the sunrise",
+        "dancing in the moonlight",
+    ]
+
+
 
 
 

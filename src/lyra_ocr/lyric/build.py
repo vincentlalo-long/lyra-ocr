@@ -1292,6 +1292,15 @@ def build_lrc_from_artifacts(
             )
             if b and b.lines
         ]
+        if (
+            ref_candidates
+            and ref_ocr_lines
+            and _select_best_ref_bundle(ref_ocr_lines, ref_candidates)[1]
+            < reference_cfg.min_whole_song_ocr_coverage
+        ):
+            ref_candidates = []
+            if "reference_low_ocr_coverage" not in reference_warnings:
+                reference_warnings.append("reference_low_ocr_coverage")
         if not ref_candidates and not no_caption_fallback:
             from lyra_ocr.lyric.captions import (
                 fetch_youtube_caption_bundle,

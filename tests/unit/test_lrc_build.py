@@ -3565,3 +3565,110 @@ def test_build_lrc_reconciles_asr_unvoiced_and_clears_review_required(tmp_path: 
     assert "asr_unvoiced" not in cue["qa_flags"]
     assert "asr_unvoiced" not in cue["review_reasons"]
     assert cue["review_required"] is False
+
+
+def test_low_coverage_lrclib_triggers_youtube_caption_fallback(tmp_path: Path):
+    from lyra_ocr.lyric.reference import ReferenceBundle, ReferenceLine
+
+    artifacts_dir = tmp_path / "art_low_cov_cap"
+    artifacts_dir.mkdir()
+    (artifacts_dir / "manifest.json").write_text(
+        json.dumps(
+            {
+                "video_id": "dQw4w9WgXcQ",
+                "source_url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+                "metadata": {"title": "Song", "artist": "Art"},
+                "probe": {"duration": 60.0},
+            }
+        ),
+        encoding="utf-8",
+    )
+    tracks = {
+        "total_tracks": 4,
+        "tracks": [
+            {
+                "track_id": 1,
+                "start_ms": 1000,
+                "end_ms": 3000,
+                "label": "lyric",
+                "decision": "accept",
+                "confidence": 0.95,
+                "features": {"dominant_text": "hello darlng tonight", "lang": "en", "mean_centroid": [0.5, 0.85]},
+                "segments": [{"segment_id": 0, "start_ms": 1000, "end_ms": 3000, "text": "hello darlng tonight", "confidence": 0.95}],
+            },
+            {
+                "track_id": 2,
+                "start_ms": 5000,
+                "end_ms": 7000,
+                "label": "lyric",
+                "decision": "accept",
+                "confidence": 0.95,
+                "features": {"dominant_text": "I will stay right here", "lang": "en", "mean_centroid": [0.5, 0.85]},
+                "segments": [{"segment_id": 0, "start_ms": 5000, "end_ms": 7000, "text": "I will stay right here", "confidence": 0.95}],
+            },
+            {
+                "track_id": 3,
+                "start_ms": 9000,
+                "end_ms": 11000,
+                "label": "lyric",
+                "decision": "accept",
+                "confidence": 0.95,
+                "features": {"dominant_text": "waiting for the sunrise", "lang": "en", "mean_centroid": [0.5, 0.85]},
+                "segments": [{"segment_id": 0, "start_ms": 9000, "end_ms": 11000, "text": "waiting for the sunrise", "confidence": 0.95}],
+            },
+            {
+                "track_id": 4,
+                "start_ms": 13000,
+                "end_ms": 15000,
+                "label": "lyric",
+                "decision": "accept",
+                "confidence": 0.95,
+                "features": {"dominant_text": "dancing in the moonlight", "lang": "en", "mean_centroid": [0.5, 0.85]},
+                "segments": [{"segment_id": 0, "start_ms": 13000, "end_ms": 15000, "text": "dancing in the moonlight", "confidence": 0.95}],
+            },
+        ],
+    }
+    (artifacts_dir / "tracks.json").write_text(json.dumps(tracks), encoding="utf-8")
+
+    # LRCLIB returns only a low-coverage candidate (1/4 = 0.25 < 0.35)
+    low_cov_bundle = ReferenceBundle(
+        lines=[
+            ReferenceLine(text="hello darling tonight", start_ms=1000, end_ms=3000),
+            ReferenceLine(text="completely unrelated verse", start_ms=5000, end_ms=7000),
+            ReferenceLine(text="another wrong song line", start_ms=9000, end_ms=11000),
+            ReferenceLine(text="final mismatched chorus", start_ms=13000, end_ms=15000),
+        ],
+        source="lrclib_synced",
+        provider="lrclib",
+        language="en",
+    )
+    caption_bundle = ReferenceBundle(
+        lines=[
+            ReferenceLine(text="hello darling tonight", start_ms=1000, end_ms=3000),
+            ReferenceLine(text="I will stay right here", start_ms=5000, end_ms=7000),
+            ReferenceLine(text="waiting for the sunrise", start_ms=9000, end_ms=11000),
+            ReferenceLine(text="dancing in the moonlight", start_ms=13000, end_ms=15000),
+        ],
+        source="youtube_captions",
+        provider="youtube",
+        language="en",
+    )
+
+    out_lrc = tmp_path / "caption_fallback.lrc"
+    with (
+        patch("lyra_ocr.lyric.build.fetch_reference_candidates", return_value=[low_cov_bundle]),
+        patch("lyra_ocr.lyric.captions.fetch_youtube_caption_bundle", return_value=caption_bundle) as mock_caption,
+    ):
+        res = build_lrc_from_artifacts(
+            artifacts_dir,
+            out_lrc,
+            use_online_reference=True,
+            no_caption_fallback=False,
+            force=True,
+        )
+
+    mock_caption.assert_called_once()
+    assert res["reference_source"] == "youtube_captions"
+    assert res["n_reference_matches"] >= 1
+    assert "reference_low_ocr_coverage" in res["reference_warnings"]
+    assert "hello darling tonight" in out_lrc.read_text(encoding="utf-8")
