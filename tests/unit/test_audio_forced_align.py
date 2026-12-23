@@ -22,7 +22,14 @@ def test_align_cues_with_audio_refines_onset_and_populates_words():
     # Visual OCR cue had slight lag: start_ms = 1250, end_ms = 3200
     cues = [LyricCue(start_ms=1250, end_ms=3200, text="hello world today", layer_id=1)]
 
-    aligned = align_cues_with_audio(cues, audio, sample_rate=sr, max_drift_ms=1200)
+    aligned = align_cues_with_audio(
+        cues,
+        audio,
+        sample_rate=sr,
+        max_drift_ms=1200,
+        is_isolated_vocals=True,
+        generate_fallback_words=True,
+    )
     assert len(aligned) == 1
     cue = aligned[0]
     # Onset refined closer to 1000ms
@@ -44,7 +51,9 @@ def test_align_cues_with_audio_drift_gate_rejects_distant_onset():
     # Cue is at 6000ms (drift = 5000ms > 1200ms)
     cues = [LyricCue(start_ms=6000, end_ms=8000, text="distant phrase", layer_id=1)]
 
-    aligned = align_cues_with_audio(cues, audio, sample_rate=sr, max_drift_ms=1200)
+    aligned = align_cues_with_audio(
+        cues, audio, sample_rate=sr, max_drift_ms=1200, is_isolated_vocals=True
+    )
     # Drift gate blocks shifting start_ms
     assert aligned[0].start_ms == 6000
 
@@ -131,5 +140,79 @@ def test_align_cues_with_audio_reclamps_asr_words_after_layer_monotonicity_trim(
         assert aligned[0].start_ms <= w["start_ms"] <= w["end_ms"] <= aligned[0].end_ms
     assert aligned[0].words[1]["start_ms"] == 2200
     assert aligned[0].words[1]["end_ms"] == 2600
+
+
+def test_forced_align_two_0_1000ms_cues_zero_audio_no_zero_ms_words():
+    cues = [
+        LyricCue(0, 1000, "hello dear friend", layer_id=1, lang="en"),
+        LyricCue(0, 1000, "second line here", layer_id=1, lang="en"),
+    ]
+    align_cues_with_audio(cues, np.zeros(32000, dtype=np.float32), generate_fallback_words=True)
+    assert cues[0].start_ms < cues[0].end_ms <= cues[1].start_ms < cues[1].end_ms
+    for c in cues:
+        assert len(c.words) == 3
+        for w in c.words:
+            assert c.start_ms <= w["start_ms"] < w["end_ms"] <= c.end_ms
+
+
+def test_forced_align_skips_words_when_generate_fallback_false_and_preserves_asr_start():
+    cue = LyricCue(
+        5000,
+        7000,
+        "hello world",
+        qa_flags=["asr_word_aligned"],
+        words=[
+            {"word": "hello", "start_ms": 5000, "end_ms": 6000},
+            {"word": "world", "start_ms": 6000, "end_ms": 7000},
+        ],
+    )
+    plain_cue = LyricCue(8000, 9500, "plain lyric line", layer_id=1, lang="en")
+    align_cues_with_audio(
+        [cue, plain_cue],
+        np.ones(160000, dtype=np.float32) * 0.2,
+        is_isolated_vocals=True,
+        generate_fallback_words=False,
+    )
+    assert cue.start_ms == 5000
+    assert plain_cue.words == []
+
+
+def test_forced_align_skips_onset_shift_on_raw_mix_and_respects_window_pad_ms():
+    sr = 16000
+    audio = np.zeros(sr * 6, dtype=np.float32)
+    # Vocal tone starts at 1000ms
+    audio[16 * 1000 : 16 * 3000] = _generate_tone(800.0, 2.0, sr=sr, amp=0.5)
+
+    # Raw mix (is_isolated_vocals=False): must NOT shift start_ms
+    raw_cue = LyricCue(start_ms=1300, end_ms=3000, text="hello world", layer_id=1, lang="en")
+    align_cues_with_audio([raw_cue], audio, sample_rate=sr, is_isolated_vocals=False)
+    assert raw_cue.start_ms == 1300
+    assert raw_cue.words == []
+
+    # Isolated vocals with small window_pad_ms=100: cannot shift further back than 100ms
+    narrow_cue = LyricCue(start_ms=1300, end_ms=3000, text="hello world", layer_id=1, lang="en")
+    align_cues_with_audio(
+        [narrow_cue],
+        audio,
+        sample_rate=sr,
+        window_pad_ms=100,
+        max_drift_ms=1200,
+        is_isolated_vocals=True,
+    )
+    assert narrow_cue.start_ms >= 1200
+
+
+def test_forced_align_drops_words_when_duration_insufficient():
+    sr = 16000
+    audio = np.zeros(sr * 2, dtype=np.float32)
+    # 2ms span cannot hold 4 words with start_ms < end_ms
+    cues = [
+        LyricCue(start_ms=1000, end_ms=1002, text="one two three four", layer_id=1, lang="en"),
+        LyricCue(start_ms=1002, end_ms=2000, text="next line", layer_id=1, lang="en"),
+    ]
+    align_cues_with_audio(cues, audio, sample_rate=sr, generate_fallback_words=True)
+    assert cues[0].words == []
+    assert len(cues[1].words) == 2
+
 
 

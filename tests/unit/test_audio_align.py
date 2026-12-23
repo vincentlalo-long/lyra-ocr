@@ -37,7 +37,7 @@ def test_align_cues_with_audio_cjk_proportional_word_timings():
     audio[16 * 1000 : 16 * 3000] = _generate_tone(800.0, 2.0, sr=sr, amp=0.5)
 
     cues = [LyricCue(start_ms=1000, end_ms=3000, text="その鼓動", layer_id=1, lang="ja")]
-    aligned = align_cues_with_audio(cues, audio, sample_rate=sr)
+    aligned = align_cues_with_audio(cues, audio, sample_rate=sr, generate_fallback_words=True)
 
     assert len(aligned) == 1
     cue = aligned[0]

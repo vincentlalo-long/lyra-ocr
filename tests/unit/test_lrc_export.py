@@ -433,3 +433,77 @@ def test_write_lrc_layers_und_latn_export(tmp_path: Path):
     assert (tmp_path / "multi.en.lrc").exists()
     assert {layer["lang"] for layer in multi_res["layers"]} == {"und-Latn", "en"}
 
+
+def test_enhanced_lrc_cjk_preserves_text_verbatim_without_spaces(tmp_path: Path):
+    import re
+
+    cue = LyricCue(
+        1000,
+        3000,
+        "愛してる",
+        lang="ja",
+        words=[
+            {"word": ch, "start_ms": 1000 + i * 400, "end_ms": 1400 + i * 400}
+            for i, ch in enumerate("愛してる")
+        ],
+    )
+    out = tmp_path / "ja.lrc"
+    write_lrc(out, [cue], LrcMetadata(), enhanced=True)
+    line = [l for l in out.read_text(encoding="utf-8").splitlines() if l.startswith("[00:01")][0]
+    assert "<00:01.00>愛<00:01.40>し<00:01.80>て<00:02.20>る" in line
+    stripped = re.sub(r"\[[^\]]+\]|<[^>]+>", "", line)
+    assert stripped == "愛してる"
+
+
+def test_enhanced_lrc_falls_back_to_line_level_on_mismatch_or_zero_ms_word(tmp_path: Path):
+    cues = [
+        LyricCue(
+            1000,
+            3000,
+            "Goodbye world",
+            lang="en",
+            words=[
+                {"word": "Hello", "start_ms": 1000, "end_ms": 1800},
+                {"word": "world", "start_ms": 1900, "end_ms": 3000},
+            ],
+        ),
+        LyricCue(
+            4000,
+            6000,
+            "Zero duration word",
+            lang="en",
+            words=[
+                {"word": "Zero", "start_ms": 4000, "end_ms": 4000},
+                {"word": "duration", "start_ms": 4000, "end_ms": 5000},
+                {"word": "word", "start_ms": 5000, "end_ms": 6000},
+            ],
+        ),
+    ]
+    out = tmp_path / "fallback.lrc"
+    write_lrc(out, cues, LrcMetadata(), enhanced=True)
+    lines = [l for l in out.read_text(encoding="utf-8").splitlines() if l.startswith("[00:0")]
+    assert lines == [
+        "[00:01.00]Goodbye world",
+        "[00:04.00]Zero duration word",
+    ]
+
+
+def test_write_lrc_layers_returns_exported_cues_and_consolidate_flag(tmp_path: Path):
+    out_file = tmp_path / "song.lrc"
+    en_cues = [
+        LyricCue(start_ms=i * 2000, end_ms=i * 2000 + 1500, text=f"English line {i}", layer_id=0, lang="en")
+        for i in range(10)
+    ]
+    ghost_cues = [
+        LyricCue(start_ms=50000, end_ms=52000, text="Ghost line", layer_id=1, lang="ja")
+    ]
+    res = write_lrc_layers(out_file, en_cues + ghost_cues, LrcMetadata(), consolidate=True)
+    assert "cues" in res
+    assert len(res["cues"]) == 10
+    assert all(c.lang == "en" for c in res["cues"])
+
+    out_no_cons = tmp_path / "no_cons.lrc"
+    res2 = write_lrc_layers(out_no_cons, en_cues[:2], LrcMetadata(), consolidate=False)
+    assert len(res2["cues"]) == 2
+
+

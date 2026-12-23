@@ -11,7 +11,13 @@ from pathlib import Path
 from typing import Any
 
 from lyra_ocr.lyric.build import build_lrc_from_artifacts, build_lrc_from_video
-from lyra_ocr.lyric.export import format_lrc_timestamp, write_cues_json, write_lrc, write_lrc_layers
+from lyra_ocr.lyric.export import (
+    cue_words_match_text,
+    format_lrc_timestamp,
+    write_cues_json,
+    write_lrc,
+    write_lrc_layers,
+)
 
 from lyra_ocr.lyric.models import LrcMetadata, LyricCue, ReferenceConfig
 from lyra_ocr.web.base import _safe_resolve
@@ -425,7 +431,10 @@ class LrcAPIMixin:
                 for c in raw_cues:
                     if not isinstance(c, dict):
                         continue
-                    cues.append(LyricCue.from_dict(c))
+                    cue = LyricCue.from_dict(c)
+                    if cue.words and not cue_words_match_text(cue.text, cue.words):
+                        cue.words = []
+                    cues.append(cue)
                 meta_dict = payload.get("metadata") or {}
                 meta = LrcMetadata(
                     title=str(meta_dict.get("title", "")),
@@ -449,6 +458,7 @@ class LrcAPIMixin:
                 else:
                     enhanced = bool((existing_cues_data.get("options") or {}).get("enhanced", False))
                 export_res = write_lrc_layers(out_lrc, cues, meta, enhanced=enhanced)
+                exported_cues = export_res.get("cues", cues)
                 layers_meta = export_res.get("layers", [])
                 primary_lang = export_res.get("primary", {}).get("lang", "")
 
@@ -461,7 +471,7 @@ class LrcAPIMixin:
 
                 write_cues_json(
                     cues_json_path,
-                    cues,
+                    exported_cues,
                     meta,
                     video_id=str(payload.get("video_id", existing_cues_data.get("video_id", out_lrc.stem))),
                     video_path=video_path,

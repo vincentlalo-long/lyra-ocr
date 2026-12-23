@@ -3,12 +3,90 @@ from __future__ import annotations
 import json
 import re
 from collections import defaultdict
+from collections.abc import Mapping
+from numbers import Integral
 from pathlib import Path
 from typing import Any
 
 from lyra_ocr.lang import vote_layer_lang
 from lyra_ocr.lyric.grouping import consolidate_language_layers
 from lyra_ocr.lyric.models import LyricCue, LrcMetadata
+
+_WORD_CHAR_RE = re.compile(r"[\w\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7af]", re.UNICODE)
+
+
+def _is_valid_int(val: object) -> bool:
+    return isinstance(val, Integral) and not isinstance(val, bool)
+
+
+def format_enhanced_line(
+    text: str,
+    words: list[dict[str, Any]],
+    *,
+    min_start_ms: int = 0,
+) -> str | None:
+    """Attach <mm:ss.xx> tags onto verbatim text spans without injecting spaces.
+
+    Returns None when words are empty, have invalid timings (start_ms >= end_ms),
+    or do not sequentially match the lexical content of text.
+    """
+    cleaned_text = text.replace("\r", " ").replace("\n", " ").strip()
+    if not cleaned_text or not words:
+        return None
+
+    parts: list[str] = []
+    pos = 0
+    prev_w_start = -1
+
+    for w in words:
+        if not isinstance(w, Mapping):
+            return None
+        w_text = str(w.get("word", "")).strip()
+        if not w_text:
+            return None
+        w_start = w.get("start_ms")
+        w_end = w.get("end_ms")
+        if not (_is_valid_int(w_start) and _is_valid_int(w_end)):
+            return None
+        w_start_i = int(w_start)
+        w_end_i = int(w_end)
+        if w_start_i < 0 or w_start_i >= w_end_i or w_start_i < prev_w_start:
+            return None
+        prev_w_start = w_start_i
+
+        w_len = len(w_text)
+        w_low = w_text.lower()
+        match_pos = -1
+        scan = pos
+        while scan + w_len <= len(cleaned_text):
+            cand = cleaned_text[scan : scan + w_len]
+            if cand == w_text or cand.lower() == w_low:
+                match_pos = scan
+                break
+            if _WORD_CHAR_RE.match(cleaned_text[scan]):
+                return None
+            scan += 1
+        if match_pos < 0:
+            return None
+
+        if match_pos > pos:
+            parts.append(cleaned_text[pos:match_pos])
+        tag_ms = max(min_start_ms, w_start_i)
+        parts.append(f"{format_enhanced_tag(tag_ms)}{cleaned_text[match_pos : match_pos + w_len]}")
+        pos = match_pos + w_len
+
+    tail = cleaned_text[pos:]
+    if tail:
+        if _WORD_CHAR_RE.search(tail):
+            return None
+        parts.append(tail)
+
+    return "".join(parts)
+
+
+def cue_words_match_text(text: str, words: list[dict[str, Any]]) -> bool:
+    """Return True iff words have valid positive timings and match text verbatim."""
+    return format_enhanced_line(text, words) is not None
 
 
 
@@ -73,16 +151,11 @@ def write_lrc(
             continue
         seen.add(key)
 
+        line_content = cleaned_text
         if enhanced and cue.words:
-            tagged_words = []
-            for w in cue.words:
-                w_tag = format_enhanced_tag(w.get("start_ms", current_start_ms))
-                w_text = str(w.get("word", "")).strip()
-                if w_text:
-                    tagged_words.append(f"{w_tag}{w_text}")
-            line_content = " ".join(tagged_words) if tagged_words else cleaned_text
-        else:
-            line_content = cleaned_text
+            formatted = format_enhanced_line(cleaned_text, cue.words, min_start_ms=current_start_ms)
+            if formatted is not None:
+                line_content = formatted
 
         cue_lines.append(f"{format_lrc_timestamp(current_start_ms)}{line_content}")
 
@@ -135,13 +208,15 @@ def write_lrc_layers(
     *,
     enhanced: bool = False,
     preferred_lang: str = "auto",
+    consolidate: bool = True,
 ) -> dict[str, Any]:
     """Write name.lrc (primary) + name.<lang>.lrc per lyric layer.
 
     Returns:
     {
         "primary": {"lang": ..., "path": ...},
-        "layers": [{"layer_id": ..., "lang": ..., "path": ..., "n_cues": ...}]
+        "layers": [{"layer_id": ..., "lang": ..., "path": ..., "n_cues": ...}],
+        "cues": [...],  # exact consolidated/filtered cue list exported
     }
     """
     out = Path(out_path)
@@ -159,9 +234,11 @@ def write_lrc_layers(
                     "n_cues": 0,
                 }
             ],
+            "cues": [],
         }
 
-    cues = consolidate_language_layers(cues)
+    if consolidate:
+        cues = consolidate_language_layers(cues)
 
     # Group cues by layer_id
     by_layer: dict[Any, list[LyricCue]] = defaultdict(list)
@@ -182,7 +259,7 @@ def write_lrc_layers(
     # If only 1 layer, write single name.lrc without .<lang>.lrc
     if len(by_layer) <= 1:
         single_layer_id = next(iter(by_layer)) if by_layer else 0
-        single_cues = by_layer[single_layer_id] if by_layer else []
+        single_cues = list(by_layer[single_layer_id]) if by_layer else []
         single_lang = vote_layer_lang([c.lang for c in single_cues if c.lang]) or "und"
         write_lrc(out, single_cues, metadata, enhanced=enhanced)
         return {
@@ -195,6 +272,7 @@ def write_lrc_layers(
                     "n_cues": len(single_cues),
                 }
             ],
+            "cues": single_cues,
         }
 
     # Consolidate by language so each language produces exactly 1 .<lang>.lrc file (no -2, -3 suffixes)
@@ -236,6 +314,11 @@ def write_lrc_layers(
     # 3. Write primary name.lrc
     write_lrc(out, primary_layer["cues"], metadata, enhanced=enhanced)
 
+    exported_cues = sorted(
+        [c for it in layer_items for c in it["cues"]],
+        key=lambda c: (c.start_ms, c.end_ms),
+    )
+
     return {
         "primary": {"lang": primary_layer["lang"], "path": str(out)},
         "layers": [
@@ -247,6 +330,7 @@ def write_lrc_layers(
             }
             for it in layer_items
         ],
+        "cues": exported_cues,
     }
 
 

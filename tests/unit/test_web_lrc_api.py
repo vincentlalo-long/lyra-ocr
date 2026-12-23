@@ -534,3 +534,65 @@ def test_web_security_path_traversal_cors_and_file_type_guards(tmp_path: Path):
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_web_save_clears_stale_words_and_syncs_cues_json(tmp_path: Path, lrc_api_url: str):
+    out_lrc = tmp_path / "reconcile.lrc"
+    out_cues = tmp_path / "reconcile.cues.json"
+
+    # 10 English cues (one with edited text and stale words) + 1 ghost ja cue that write_lrc_layers filters out
+    cues_payload = [
+        {
+            "start_ms": 1000,
+            "end_ms": 3000,
+            "text": "Edited lyric text",
+            "layer_id": 0,
+            "lang": "en",
+            "words": [
+                {"word": "Original", "start_ms": 1000, "end_ms": 1800},
+                {"word": "lyric", "start_ms": 1900, "end_ms": 3000},
+            ],
+        }
+    ] + [
+        {
+            "start_ms": (i + 2) * 2000,
+            "end_ms": (i + 2) * 2000 + 1500,
+            "text": f"Line number {i}",
+            "layer_id": 0,
+            "lang": "en",
+        }
+        for i in range(9)
+    ] + [
+        {
+            "start_ms": 50000,
+            "end_ms": 52000,
+            "text": "ゴースト",
+            "layer_id": 1,
+            "lang": "ja",
+        }
+    ]
+
+    status, resp = http_request(
+        f"{lrc_api_url}/save",
+        data={
+            "out_lrc": str(out_lrc),
+            "cues": cues_payload,
+            "metadata": {"title": "Sync Test"},
+            "enhanced": True,
+        },
+        method="POST",
+    )
+    assert status == 200
+    assert resp.get("ok") is True
+
+    # Stale words must be cleared and not written as enhanced tags
+    lrc_text = out_lrc.read_text(encoding="utf-8")
+    assert "[00:01.00]Edited lyric text" in lrc_text
+    assert "<00:01.00>Original" not in lrc_text
+
+    # .cues.json must have stale words cleared AND match the filtered/exported cues from write_lrc_layers
+    saved = json.loads(out_cues.read_text(encoding="utf-8"))
+    assert len(saved["cues"]) == 10
+    assert saved["cues"][0]["text"] == "Edited lyric text"
+    assert saved["cues"][0]["words"] == []
+
