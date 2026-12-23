@@ -532,17 +532,18 @@ def run_phase1_pipeline(
         max_gap_ms=2000,
         tracker_name=tracker,
     )
+    sample_interval_ms = int(1000 / max(0.1, float(fps)))
     tracks = merge_fragmented_tracks(
         tracks,
         video_duration_ms=v_dur_ms,
         frame_width=meta["width"],
         frame_height=meta["height"],
+        sample_interval_ms=sample_interval_ms,
     )
 
     # 7. Classification
     check_cancel()
     report("classifying", 90.0, "rule-based classification")
-    sample_interval_ms = int(1000 / max(0.1, float(fps)))
     classify_all_tracks(
         tracks=tracks,
         metadata={

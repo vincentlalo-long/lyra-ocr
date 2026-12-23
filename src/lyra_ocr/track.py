@@ -471,6 +471,12 @@ def _merge_occurrences(dst: TextTrack, src: TextTrack) -> None:
             dst.n_text_changes = max(0, len(dst.segments) - 1)
 
 
+def _track_avg_confidence(track: TextTrack) -> float:
+    if track.occurrences:
+        return sum(o.confidence for o in track.occurrences) / len(track.occurrences)
+    return float((track.features or {}).get("avg_confidence", 0.0) or 0.0)
+
+
 def merge_fragmented_tracks(
     tracks: list[TextTrack],
     video_duration_ms: int = 0,
@@ -480,17 +486,18 @@ def merge_fragmented_tracks(
     iou_threshold: float = 0.35,
     centroid_threshold: float = 0.04,
     text_similarity_threshold: float = 0.90,
+    sample_interval_ms: int = 0,
 ) -> list[TextTrack]:
     """Conservatively merge track fragments caused by short detection gaps.
 
-    A merge requires the same spatial region *and* either near-identical text or
-    a tiny OCR fragment, with a temporal gap no larger than ``max_gap_ms``. This
-    removes 1-frame flicker fragments without collapsing repeated chorus lines
-    that are separated by a longer gap.
+    A merge requires the same spatial region *and* either near-identical text,
+    a tiny OCR fragment, or a single-frame fade-in/fade-out OCR glitch adjacent
+    to a higher-confidence multi-frame track at the same bounding box.
     """
     if not tracks:
         return []
 
+    eff_max_gap_ms = max(max_gap_ms, int(round(sample_interval_ms * 1.25))) if sample_interval_ms > 0 else max_gap_ms
     ordered = sorted(tracks, key=lambda t: (t.start_ms, t.track_id))
     groups: list[TextTrack] = []
 
@@ -503,11 +510,12 @@ def merge_fragmented_tracks(
 
         for group in reversed(groups):
             gap = track.start_ms - group.end_ms
-            if gap > max_gap_ms or gap < -max_gap_ms:
+            if gap > eff_max_gap_ms or gap < -eff_max_gap_ms:
                 continue
 
+            iou = bbox_iou(track.bbox, group.bbox)
             spatial_match = (
-                bbox_iou(track.bbox, group.bbox) >= iou_threshold
+                iou >= iou_threshold
                 or centroid_distance(track.bbox, group.bbox, frame_width, frame_height)
                 <= centroid_threshold
             )
@@ -522,7 +530,21 @@ def merge_fragmented_tracks(
                 and (text_sim >= 0.70 or (bool(t1) and bool(t2) and (t1 in t2 or t2 in t1)))
             )
 
-            if spatial_match and (text_sim >= text_similarity_threshold or tiny_fragment):
+            # Single-frame boundary fade/crossfade OCR glitch adjacent to a higher-confidence
+            # multi-frame track at the exact same subtitle box.
+            is_fade_glitch = False
+            if gap >= 0 and iou >= 0.70 and text_sim >= 0.45:
+                n_group = len(group.occurrences)
+                n_track = len(track.occurrences)
+                if (n_group == 1 and n_track >= 2) or (n_track == 1 and n_group >= 2):
+                    single_tr, multi_tr = (group, track) if n_group == 1 else (track, group)
+                    if (
+                        _track_avg_confidence(single_tr) < _track_avg_confidence(multi_tr)
+                        and _segments_text_overlap_score(track_text, group_text) > 0.0
+                    ):
+                        is_fade_glitch = True
+
+            if (spatial_match and (text_sim >= text_similarity_threshold or tiny_fragment)) or is_fade_glitch:
                 _merge_occurrences(group, track)
                 merged = True
                 break

@@ -184,7 +184,7 @@ def test_tracker_invalid_schema_missing_text():
         tracker.update(invalid_frame)
 
 
-def make_occurrence(frame_id, timestamp_ms, text, bbox=(100, 100, 400, 150)):
+def make_occurrence(frame_id, timestamp_ms, text, bbox=(100, 100, 400, 150), confidence=0.95):
     from lyra_ocr.track import DetectionOccurrence
 
     return DetectionOccurrence(
@@ -194,7 +194,7 @@ def make_occurrence(frame_id, timestamp_ms, text, bbox=(100, 100, 400, 150)):
         bbox=list(bbox),
         text_raw=text,
         text_norm=text,
-        confidence=0.95,
+        confidence=confidence,
         model_id="PP-OCRv6_rec_small",
         script="latin",
     )
@@ -310,3 +310,72 @@ def test_text_track_to_dict_includes_occurrences():
     assert d["occurrences"][0]["frame_id"] == 1
     assert d["occurrences"][0]["text_raw"] == "Hello"
     assert d["num_occurrences"] == 1
+
+
+def test_merge_fragmented_tracks_absorbs_single_frame_fade_in_and_fade_out_glitches():
+    from lyra_ocr.track import TextTrack, merge_fragmented_tracks
+
+    # Fade-in glitch at 1fps (1000ms apart) at exact same bbox, lower confidence
+    fade_in = TextTrack(
+        track_id=1,
+        start_ms=59000,
+        end_ms=59000,
+        bbox=[268, 0, 373, 16],
+        occurrences=[make_occurrence(59, 59000, "Hel1o w0rld!", bbox=[268, 0, 373, 16], confidence=0.72)],
+    )
+    main_tr = TextTrack(
+        track_id=2,
+        start_ms=60000,
+        end_ms=61000,
+        bbox=[268, 0, 372, 15],
+        occurrences=[
+            make_occurrence(60, 60000, "Hello world!", bbox=[268, 0, 372, 15], confidence=0.95),
+            make_occurrence(61, 61000, "Hello world!", bbox=[268, 0, 372, 15], confidence=0.93),
+        ],
+    )
+    fade_out = TextTrack(
+        track_id=3,
+        start_ms=62000,
+        end_ms=62000,
+        bbox=[268, 0, 372, 15],
+        occurrences=[make_occurrence(62, 62000, "He1lo wor1d", bbox=[268, 0, 372, 15], confidence=0.70)],
+    )
+
+    merged = merge_fragmented_tracks(
+        [fade_in, main_tr, fade_out],
+        video_duration_ms=120000,
+        sample_interval_ms=1000,
+    )
+    assert len(merged) == 1
+    assert merged[0].start_ms == 59000
+    assert merged[0].end_ms == 62000
+    assert merged[0].features["dominant_text"] == "Hello world!"
+
+
+def test_merge_fragmented_tracks_does_not_absorb_distinct_single_frame_lyric():
+    from lyra_ocr.track import TextTrack, merge_fragmented_tracks
+
+    distinct_1f = TextTrack(
+        track_id=1,
+        start_ms=10000,
+        end_ms=10000,
+        bbox=[100, 100, 400, 150],
+        occurrences=[make_occurrence(10, 10000, "Wake up now", bbox=[100, 100, 400, 150], confidence=0.80)],
+    )
+    next_2f = TextTrack(
+        track_id=2,
+        start_ms=11000,
+        end_ms=12000,
+        bbox=[100, 100, 400, 150],
+        occurrences=[
+            make_occurrence(11, 11000, "Dancing through the night", bbox=[100, 100, 400, 150], confidence=0.95),
+            make_occurrence(12, 12000, "Dancing through the night", bbox=[100, 100, 400, 150], confidence=0.94),
+        ],
+    )
+
+    merged = merge_fragmented_tracks(
+        [distinct_1f, next_2f],
+        video_duration_ms=120000,
+        sample_interval_ms=1000,
+    )
+    assert len(merged) == 2
