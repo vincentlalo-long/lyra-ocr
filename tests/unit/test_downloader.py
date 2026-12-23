@@ -41,10 +41,11 @@ def test_download_video_format_string_unrestricted_ext(tmp_path: Path):
     assert "bestvideo[height<=720]+bestaudio/best[height<=720]/best" in fmt
     assert captured_options.get("merge_output_format") == "mp4"
 
-    # 2. Result must record height and format_id and pass socket_timeout
+    # 2. Result must record height and format_id, pass socket_timeout, and use yt-dlp default clients
     assert res["height"] == 720
     assert res["format_id"] == "247+140"
     assert captured_options.get("socket_timeout") == 30
+    assert "extractor_args" not in captured_options
 
 
 def test_download_with_retry_does_not_retry_value_error_and_propagates_meta(tmp_path: Path):

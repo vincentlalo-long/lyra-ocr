@@ -83,11 +83,6 @@ def download_video(
         "restrictfilenames": True,
         "socket_timeout": 30,
         "progress_hooks": [progress_hook],
-        "extractor_args": {
-            "youtube": {
-                "player_client": ["android", "ios", "web"],
-            }
-        },
     }
 
     emit({"stage": "resolving", "message": "Reading YouTube video information"})
