@@ -267,6 +267,7 @@ def resolve_vocal_language(
     audio_16k: np.ndarray | None = None,
     vocal_profile: np.ndarray | None = None,
     metadata: dict[str, Any] | None = None,
+    detected_audio_lang: str | None = None,
 ) -> str | None:
     """Resolve a Whisper language from cue votes, peak vocal audio, and language metadata.
 
@@ -298,7 +299,12 @@ def resolve_vocal_language(
         if isinstance(value, str) and (metadata_lang := _normalize_whisper_lang(value)) is not None:
             break
 
-    audio_lang = _detect_peak_vocal_language(audio_16k, vocal_profile) if audio_16k is not None else None
+    if detected_audio_lang is not None:
+        audio_lang = _normalize_whisper_lang(detected_audio_lang)
+    elif audio_16k is not None:
+        audio_lang = _detect_peak_vocal_language(audio_16k, vocal_profile)
+    else:
+        audio_lang = None
     if audio_lang is not None:
         if metadata_lang is not None:
             return audio_lang if metadata_lang == audio_lang else None
@@ -422,6 +428,94 @@ def _run_whisper_transcribe(
     return segments, detected_lang, info_duration
 
 
+def _compute_asr_audio_hash(audio_input: str | np.ndarray) -> str:
+    if isinstance(audio_input, np.ndarray):
+        digest = hashlib.sha256(b"pcm-f32\x00")
+        digest.update(audio_input)
+    else:
+        with Path(audio_input).open("rb") as source:
+            digest = hashlib.file_digest(source, lambda: hashlib.sha256(b"file\x00"))
+    return digest.hexdigest()
+
+
+def _asr_transcription_settings(cfg: ASRAlignmentThresholds) -> dict[str, float | int]:
+    return {
+        "whisper_no_speech_prob_max": cfg.whisper_no_speech_prob_max,
+        "whisper_fallback_min_segments": cfg.whisper_fallback_min_segments,
+        "whisper_fallback_min_words": cfg.whisper_fallback_min_words,
+        "whisper_fallback_min_duration_sec": cfg.whisper_fallback_min_duration_sec,
+    }
+
+
+def _is_asr_cache_reusable(
+    cached: ASRTranscript | None,
+    *,
+    audio_hash: str,
+    audio_source_label: str,
+    model_size: str,
+    transcription_settings: dict[str, float | int],
+    audio_dur_sec: float | None,
+    cfg: ASRAlignmentThresholds,
+) -> bool:
+    if cached is None:
+        return False
+    if not (
+        cached.cache_version == _ASR_CACHE_VERSION
+        and cached.audio_hash == audio_hash
+        and cached.audio_source == audio_source_label
+        and cached.model_size == model_size
+        and cached.transcription_settings == transcription_settings
+    ):
+        return False
+    return (
+        audio_dur_sec is None
+        or audio_dur_sec < cfg.whisper_cache_long_audio_min_sec
+        or len(cached.segments) > cfg.whisper_cache_min_segments_long_audio
+    )
+
+
+def load_cached_asr_language(
+    audio_source: str | Path | np.ndarray,
+    cache_dir: str | Path,
+    *,
+    model_size: str = "small",
+    audio_source_label: str = "",
+    thresholds: ASRAlignmentThresholds | None = None,
+) -> str | None:
+    """Return the normalized language from a valid cached asr_transcript.json, or None."""
+    cache_file = Path(cache_dir) / "asr_transcript.json"
+    if not cache_file.is_file():
+        return None
+    cfg = thresholds or DEFAULT_ASR_ALIGNMENT_THRESHOLDS
+    audio_dur_sec: float | None = None
+    if isinstance(audio_source, np.ndarray):
+        audio_input: str | np.ndarray = np.ascontiguousarray(audio_source, dtype=np.float32).reshape(-1)
+        if audio_input.size == 0:
+            return None
+        audio_dur_sec = float(audio_input.size) / _AUDIO_SAMPLE_RATE
+    else:
+        p = Path(audio_source)
+        if not p.is_file():
+            return None
+        audio_input = str(p)
+    audio_hash = _compute_asr_audio_hash(audio_input)
+    cached = load_asr_transcript(cache_file)
+    if not _is_asr_cache_reusable(
+        cached,
+        audio_hash=audio_hash,
+        audio_source_label=audio_source_label,
+        model_size=model_size,
+        transcription_settings=_asr_transcription_settings(cfg),
+        audio_dur_sec=audio_dur_sec,
+        cfg=cfg,
+    ):
+        return None
+    assert cached is not None
+    if not cached.language or not _asr_cache_matches_language(cached, cached.requested_language):
+        return None
+    return _normalize_whisper_lang(cached.language)
+
+
 def transcribe_audio_words(
     audio_source: str | Path | np.ndarray,
     *,
@@ -435,12 +529,7 @@ def transcribe_audio_words(
     """Transcribe audio into word-level timestamps using faster-whisper, with disk caching."""
     cfg = thresholds or DEFAULT_ASR_ALIGNMENT_THRESHOLDS
     whisper_lang = _normalize_whisper_lang(language)
-    transcription_settings = {
-        "whisper_no_speech_prob_max": cfg.whisper_no_speech_prob_max,
-        "whisper_fallback_min_segments": cfg.whisper_fallback_min_segments,
-        "whisper_fallback_min_words": cfg.whisper_fallback_min_words,
-        "whisper_fallback_min_duration_sec": cfg.whisper_fallback_min_duration_sec,
-    }
+    transcription_settings = _asr_transcription_settings(cfg)
 
     audio_dur_sec: float | None = None
     if isinstance(audio_source, np.ndarray):
@@ -458,13 +547,7 @@ def transcribe_audio_words(
     cache_file = Path(cache_dir) / "asr_transcript.json" if cache_dir else None
     audio_hash = ""
     if cache_file is not None:
-        if isinstance(audio_input, np.ndarray):
-            digest = hashlib.sha256(b"pcm-f32\x00")
-            digest.update(audio_input)
-        else:
-            with Path(audio_input).open("rb") as source:
-                digest = hashlib.file_digest(source, lambda: hashlib.sha256(b"file\x00"))
-        audio_hash = digest.hexdigest()
+        audio_hash = _compute_asr_audio_hash(audio_input)
 
         cached = None if force else load_asr_transcript(cache_file)
         if (
@@ -477,10 +560,14 @@ def transcribe_audio_words(
             and cached.transcription_settings == transcription_settings
             and _asr_cache_matches_language(cached, whisper_lang)
         ):
-            if (
-                audio_dur_sec is None
-                or audio_dur_sec < cfg.whisper_cache_long_audio_min_sec
-                or len(cached.segments) > cfg.whisper_cache_min_segments_long_audio
+            if _is_asr_cache_reusable(
+                cached,
+                audio_hash=audio_hash,
+                audio_source_label=audio_source_label,
+                model_size=model_size,
+                transcription_settings=transcription_settings,
+                audio_dur_sec=audio_dur_sec,
+                cfg=cfg,
             ):
                 return cached
             logger.info(

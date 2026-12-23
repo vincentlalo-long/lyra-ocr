@@ -215,4 +215,67 @@ def test_forced_align_drops_words_when_duration_insufficient():
     assert len(cues[1].words) == 2
 
 
+@pytest.mark.parametrize("timing_source", ["reference", "cross_layer", "primary_layer", "asr"])
+def test_forced_align_skips_onset_shift_for_non_ocr_timing_source(timing_source: str):
+    sr = 16000
+    audio = np.zeros(sr * 6, dtype=np.float32)
+    audio[16 * 1000 : 16 * 3000] = _generate_tone(800.0, 2.0, sr=sr, amp=0.5)
+
+    non_ocr = LyricCue(
+        start_ms=1250,
+        end_ms=3200,
+        text="hello world today",
+        layer_id=1,
+        timing_source=timing_source,
+    )
+    ocr = LyricCue(
+        start_ms=1250,
+        end_ms=3200,
+        text="hello world today",
+        layer_id=2,
+        timing_source="ocr",
+    )
+
+    align_cues_with_audio([non_ocr, ocr], audio, sample_rate=sr, max_drift_ms=1200, is_isolated_vocals=True)
+    assert non_ocr.start_ms == 1250
+    assert abs(ocr.start_ms - 1000) <= 150
+
+
+def test_clamp_cue_words_clears_asr_flags_when_dropping_words():
+    sr = 16000
+    audio = np.zeros(sr * 6, dtype=np.float32)
+
+    # Insufficient span (2ms for 3 words)
+    short_cue = LyricCue(
+        start_ms=1000,
+        end_ms=1002,
+        text="one two three",
+        layer_id=1,
+        qa_flags=["asr_aligned", "asr_word_aligned", "primary_layer_timed"],
+        words=[
+            {"word": "one", "start_ms": 1000, "end_ms": 1100},
+            {"word": "two", "start_ms": 1100, "end_ms": 1200},
+            {"word": "three", "start_ms": 1200, "end_ms": 1300},
+        ],
+    )
+    # Valid cue span, but word collapses to w_start >= w_end after clamping to end_ms=1500
+    collapsed_cue = LyricCue(
+        start_ms=2000,
+        end_ms=2500,
+        text="first second",
+        layer_id=1,
+        qa_flags=["asr_aligned", "asr_word_aligned", "custom_flag"],
+        words=[
+            {"word": "first", "start_ms": 2000, "end_ms": 2300},
+            {"word": "second", "start_ms": 2600, "end_ms": 2900},
+        ],
+    )
+
+    align_cues_with_audio([short_cue, collapsed_cue], audio, sample_rate=sr)
+    assert short_cue.words == []
+    assert short_cue.qa_flags == ["primary_layer_timed"]
+    assert collapsed_cue.words == []
+    assert collapsed_cue.qa_flags == ["custom_flag"]
+
+
 

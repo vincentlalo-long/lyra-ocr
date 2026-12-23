@@ -1410,6 +1410,30 @@ def test_fetch_reference_candidates_caches_top_k_and_upgrades_single_cache(tmp_p
     assert len(cands_upgraded_cached) == 2
 
 
+def test_fill_reference_gaps_sets_provenance_and_review_required():
+    cues = [
+        LyricCue(start_ms=1000, end_ms=4000, text="First line here"),
+        LyricCue(start_ms=10000, end_ms=13000, text="Third line here"),
+    ]
+    ref_bundle = ReferenceBundle(
+        lines=[
+            ReferenceLine(text="First line here", start_ms=1000, end_ms=4000),
+            ReferenceLine(text="Recovered second line", start_ms=5500, end_ms=8500),
+            ReferenceLine(text="Third line here", start_ms=10000, end_ms=13000),
+        ],
+        source="lrclib_synced",
+    )
+    merged, gap_res = fill_reference_gaps(cues, ref_bundle, duration_ms=15000)
+
+    assert gap_res.n_filled == 1
+    filled = merged[1]
+    assert filled.text == "Recovered second line"
+    assert filled.text_source == "reference"
+    assert filled.timing_source == "reference"
+    assert filled.review_required is True
+    assert filled.review_reasons == ["reference_gap_fill"]
+
+
 
 
 

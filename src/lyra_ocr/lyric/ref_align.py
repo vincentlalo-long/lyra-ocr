@@ -606,7 +606,7 @@ def fill_reference_gaps(
                 raw_text=ref_clean,
                 confidence=confidence,
                 decision="accept",
-                review_required=False,
+                review_required=True,
                 correction=CorrectionInfo(
                     method="reference_gap_fill",
                     changed=True,
@@ -614,6 +614,9 @@ def fill_reference_gaps(
                     diff=f"gap_fill: '{ref_clean}'",
                 ),
                 qa_flags=["caption_gap_fill"] if is_caption else [],
+                text_source="reference",
+                timing_source="reference",
+                review_reasons=["reference_gap_fill"],
             )
         )
         existing_signatures.add((cand_start, _squash(ref_clean)))

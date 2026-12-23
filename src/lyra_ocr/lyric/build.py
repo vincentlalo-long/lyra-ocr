@@ -21,13 +21,16 @@ from lyra_ocr.audio import (
     transcribe_audio_words,
     vocal_active_ratio,
 )
-from lyra_ocr.audio.asr import is_asr_compatible_layer, resolve_vocal_language
+from lyra_ocr.audio.asr import (
+    is_asr_compatible_layer,
+    load_cached_asr_language,
+    resolve_vocal_language,
+)
 from lyra_ocr.audio.extract import extract_audio_for_vad_and_asr
 from lyra_ocr.classify import (
-    CHAT_CONTENT_RE,
-    SUPPLEMENTARY_KEYWORDS,
     is_boundary_distractor_text,
     is_split_title_fragment,
+    matches_supplementary_keyword,
 )
 from lyra_ocr.config import (
     DEFAULT_ASR_ALIGNMENT_THRESHOLDS,
@@ -41,6 +44,8 @@ from lyra_ocr.lang import detect_line_lang, get_language_profile, vote_layer_lan
 from lyra_ocr.layers import refresh_dict_tracks_layers
 from lyra_ocr.lyric.export import write_cues_json, write_lrc, write_lrc_layers
 from lyra_ocr.lyric.grouping import (
+    _merge_cue_into_target,
+    _should_merge_duplicate_cue,
     consolidate_language_layers,
     dedupe_and_group,
     merge_duplicate_layers,
@@ -78,6 +83,7 @@ from lyra_ocr.lyric.select import (
     select_cues,
 )
 from lyra_ocr.lyric.text_repair import oov_ratio, text_quality
+from lyra_ocr.track import string_similarity
 
 logger = logging.getLogger(__name__)
 CAPTION_CACHE_TTL_SECONDS = 3600.0
@@ -130,11 +136,36 @@ _HARD_REJECT_SKIP_REASONS = frozenset({
 })
 
 
+def _is_track_in_boundary_window(
+    track: dict[str, Any],
+    *,
+    duration_ms: int = 0,
+    cfg: ClassificationThresholds = DEFAULT_CLASSIFICATION_THRESHOLDS,
+) -> bool:
+    features = track.get("features") if isinstance(track.get("features"), dict) else {}
+    start_ratio = features.get("start_time_ratio")
+    end_ratio = features.get("end_time_ratio")
+    if start_ratio is None or end_ratio is None:
+        if duration_ms <= 0:
+            return False
+        t_start = float(track.get("start_ms", 0))
+        t_end = float(track.get("end_ms", t_start))
+        start_ratio = t_start / duration_ms
+        end_ratio = t_end / duration_ms
+    return (
+        float(start_ratio) <= cfg.intro_signoff_window_ratio
+        or float(start_ratio) >= (1.0 - cfg.outro_signoff_window_ratio)
+        or float(end_ratio) >= (1.0 - cfg.outro_signoff_window_ratio)
+    )
+
+
 def _is_hard_rejected_track(
     track: dict[str, Any],
     dom_text: str,
     skipped_reasons: set[str],
     skipped_items: list[dict[str, Any]] | tuple[dict[str, Any], ...] = (),
+    *,
+    duration_ms: int = 0,
 ) -> bool:
     """Return True if a track was blocked by metadata, credit, watermark, human-reject, or quality-gate rules."""
     features = track.get("features") or {}
@@ -160,10 +191,18 @@ def _is_hard_rejected_track(
     if "supplementary/social/credit" in str(track.get("reason", "")).lower():
         return True
     stripped = dom_text.strip()
-    dom_lower = stripped.lower()
-    if stripped.startswith("@") or any(kw in dom_lower for kw in SUPPLEMENTARY_KEYWORDS):
+    if stripped.startswith("@"):
         return True
-    if CHAT_CONTENT_RE.search(stripped):
+    in_lyric_layer = isinstance(features, dict) and features.get("layer_kind") == "lyric"
+    in_boundary_window = _is_track_in_boundary_window(track, duration_ms=duration_ms)
+    if (
+        matches_supplementary_keyword(
+            stripped,
+            in_lyric_layer=in_lyric_layer,
+            in_boundary_window=in_boundary_window,
+        )
+        is not None
+    ):
         return True
     return False
 
@@ -346,6 +385,7 @@ def audit_and_recover_missing_lyrics(
     include_review: bool = False,
     min_vocal_gap_ms: int = 8000,
     min_vocal_gap_ratio: float = 0.35,
+    duration_ms: int = 0,
 ) -> tuple[list[LyricCue], list[str]]:
     """Audit parallel major layers and long vocal gaps, rescue dropped tracks, and flag remaining gaps."""
     has_vocal_profile = vocal_profile is not None and len(vocal_profile) > 0
@@ -456,7 +496,11 @@ def audit_and_recover_missing_lyrics(
                         cand_text,
                         skipped_reasons_by_tid.get(tid_str, set()),
                         skipped_items=skipped_items_by_tid.get(tid_str, ()),
+                        duration_ms=duration_ms,
                     ):
+                        continue
+                    tr_decision = str(track.get("decision") or "review")
+                    if not include_review and tr_decision == "review":
                         continue
 
                     features = track.get("features") or {}
@@ -559,6 +603,7 @@ def audit_and_recover_missing_lyrics(
                         cand_text,
                         skipped_reasons_by_tid.get(tid_str, set()),
                         skipped_items=skipped_items_by_tid.get(tid_str, ()),
+                        duration_ms=duration_ms,
                     ):
                         continue
                     features = track.get("features") or {}
@@ -980,6 +1025,7 @@ def _reexport_cached_lrc(
     cues_json_path: Path,
     *,
     eff_enhanced: bool,
+    preferred_lang: str | None = None,
 ) -> dict[str, Any]:
     """Rewrite LRC files from cached .cues.json when only the enhanced export flag toggled."""
     cue_objs = [
@@ -995,16 +1041,26 @@ def _reexport_cached_lrc(
         by=str(meta_dict.get("by", "Lyra OCR")),
         offset_ms=int(meta_dict.get("offset_ms", 0)),
     )
+    eff_preferred_lang = (preferred_lang or "").strip()
+    if not eff_preferred_lang:
+        eff_preferred_lang = str(cached_cues.get("preferred_lang") or "").strip()
+    if not eff_preferred_lang and isinstance(cached_cues.get("options"), dict):
+        cached_rc = cached_cues["options"].get("reference_config")
+        if isinstance(cached_rc, dict):
+            eff_preferred_lang = str(cached_rc.get("vocal_lang") or "").strip()
+    eff_preferred_lang = eff_preferred_lang or "auto"
     export_res = write_lrc_layers(
         out_path,
         cue_objs,
         cached_meta,
         enhanced=eff_enhanced,
+        preferred_lang=eff_preferred_lang,
         consolidate=False,
     )
     layers_meta = export_res.get("layers", cached_cues.get("layers", []))
     primary_lang = export_res.get("primary", {}).get("lang", cached_cues.get("primary_lang", ""))
     cached_cues["enhanced"] = eff_enhanced
+    cached_cues["preferred_lang"] = eff_preferred_lang
     if isinstance(cached_cues.get("options"), dict) and "enhanced" in cached_cues["options"]:
         cached_cues["options"]["enhanced"] = eff_enhanced
     cached_cues["layers"] = layers_meta
@@ -1030,6 +1086,171 @@ def _reexport_cached_lrc(
         "primary_lang": primary_lang,
         "cached": True,
     }
+
+
+def _canonical_lang_bucket(lang: str) -> str:
+    raw = (lang or "").strip()
+    if not raw:
+        return "und"
+    if raw.lower() == "ja-latn":
+        return "ja-Latn"
+    return raw.lower()
+
+
+def _group_ocr_lines_by_lang(prelim_pairs: list[tuple[str, str]]) -> dict[str, list[str]]:
+    buckets: dict[str, list[str]] = defaultdict(list)
+    for lang, txt in prelim_pairs:
+        cleaned = (txt or "").strip()
+        if cleaned:
+            buckets[_canonical_lang_bucket(lang)].append(cleaned)
+    return dict(buckets)
+
+
+def _eligible_ocr_buckets(ocr_buckets: dict[str, list[str]]) -> dict[str, list[str]]:
+    if not ocr_buckets:
+        return {}
+    known_large = {k: v for k, v in ocr_buckets.items() if k != "und" and len(v) >= 5}
+    if known_large:
+        return known_large
+    any_large = {k: v for k, v in ocr_buckets.items() if len(v) >= 5}
+    if any_large:
+        return any_large
+    return dict(ocr_buckets)
+
+
+def _pick_fetch_ocr_lines(
+    ocr_buckets: dict[str, list[str]],
+    vocal_lang: str | None,
+    *,
+    repair_romaji: bool,
+) -> list[str]:
+    if not ocr_buckets:
+        return []
+    # Avoid letting LRCLIB's 0.15 raw-script overlap filter kill ja candidates
+    # before pykakasi romanization when only ja-Latn OCR is available.
+    if repair_romaji and "ja-Latn" in _eligible_ocr_buckets(ocr_buckets) and len(ocr_buckets.get("ja", [])) < 5:
+        if vocal_lang is None or _canonical_lang_bucket(vocal_lang) in ("ja", "ja-Latn"):
+            return []
+    if vocal_lang:
+        vl = _canonical_lang_bucket(vocal_lang)
+        if vl != "ja-Latn" and len(ocr_buckets.get(vl, [])) >= 5:
+            return list(ocr_buckets[vl])
+    known = sorted(
+        ((k, v) for k, v in ocr_buckets.items() if k != "und" and len(v) >= 5),
+        key=lambda item: len(item[1]),
+        reverse=True,
+    )
+    if len(known) == 1:
+        return list(known[0][1])
+    if len(known) >= 2:
+        if len(known[0][1]) > len(known[1][1]):
+            return list(known[0][1])
+        return []
+    if len(ocr_buckets) == 1:
+        only_lang, only_lines = next(iter(ocr_buckets.items()))
+        if only_lang == "ja-Latn" and repair_romaji:
+            return []
+        return list(only_lines)
+    return [line for lines in ocr_buckets.values() for line in lines]
+
+
+def _select_best_ref_bundle_for_buckets(
+    ocr_buckets: dict[str, list[str]],
+    candidates: list[ReferenceBundle],
+    *,
+    repair_romaji: bool = False,
+) -> tuple[ReferenceBundle | None, float]:
+    """Rank candidates using the best compatible OCR language bucket (romanizing ja for ja-Latn)."""
+    if not candidates:
+        return None, 0.0
+    if not ocr_buckets:
+        return _select_best_ref_bundle([], candidates)
+
+    best_bundle: ReferenceBundle | None = None
+    best_rank: tuple[float, int, int] = (-1.0, -1, -1)
+    best_cov = 0.0
+    for cand in candidates:
+        if not cand or not cand.lines:
+            continue
+        cand_cov = 0.0
+        for bucket_lang, bucket_texts in ocr_buckets.items():
+            if not bucket_texts:
+                continue
+            if bucket_lang == "und":
+                cov = compute_ocr_reference_coverage(
+                    bucket_texts, [line.text for line in cand.lines]
+                )
+            else:
+                selected = select_reference_lines(
+                    cand,
+                    bucket_lang,
+                    repair_romaji=repair_romaji,
+                )
+                if not selected or not selected.lines:
+                    continue
+                cov = compute_ocr_reference_coverage(
+                    bucket_texts, [line.text for line in selected.lines]
+                )
+            if cov > cand_cov:
+                cand_cov = cov
+        rank = (cand_cov, 1 if cand.synced else 0, len(cand.lines))
+        if rank > best_rank:
+            best_rank = rank
+            best_cov = cand_cov
+            best_bundle = cand
+    return best_bundle, best_cov
+
+
+def _sort_and_flicker_dedupe_layer(
+    layer_cues: list[LyricCue],
+    *,
+    asr_transcript: Any = None,
+) -> list[LyricCue]:
+    """Sort a single layer chronologically and merge overlapping/fade flicker duplicates."""
+    ordered = sorted(layer_cues, key=lambda c: (c.start_ms, c.end_ms))
+    if len(ordered) <= 1:
+        return ordered
+    cfg = DEFAULT_GROUPING_THRESHOLDS
+    deduped: list[LyricCue] = []
+    for cue in ordered:
+        max_dissimilar_start = -1
+        intervening_by_id: dict[int, bool] = {}
+        for existing in reversed(deduped):
+            intervening_by_id[id(existing)] = max_dissimilar_start > existing.start_ms
+            if (
+                existing.start_ms < cue.start_ms
+                and string_similarity(existing.text, cue.text) < cfg.dedupe_text_similarity
+                and existing.start_ms > max_dissimilar_start
+            ):
+                max_dissimilar_start = existing.start_ms
+
+        matched: LyricCue | None = None
+        for existing in deduped:
+            min_dur = min(
+                max(0, existing.end_ms - existing.start_ms),
+                max(0, cue.end_ms - cue.start_ms),
+            )
+            max_flicker_gap = (
+                max(cfg.merge_overlap_gap_ms, cfg.fade_max_gap_ms)
+                if min_dur <= cfg.fade_max_dur_ms
+                else cfg.merge_overlap_gap_ms
+            )
+            if (cue.start_ms - existing.end_ms) > max_flicker_gap:
+                continue
+            if _should_merge_duplicate_cue(
+                existing,
+                cue,
+                asr_transcript,
+                cfg,
+                has_intervening_same_layer_cue=intervening_by_id[id(existing)],
+            ):
+                matched = existing
+                break
+        if matched is not None:
+            _merge_cue_into_target(matched, cue, cfg)
+        else:
+            deduped.append(cue)
+    return sorted(deduped, key=lambda c: (c.start_ms, c.end_ms))
 
 
 def _select_best_ref_bundle(
@@ -1160,8 +1381,19 @@ def build_lrc_from_artifacts(
                         cached_enhanced = cached_rc.get("enhanced_lrc")
                 cached_enhanced_bool = bool(cached_enhanced) if cached_enhanced is not None else False
                 if cached_enhanced_bool != eff_enhanced:
+                    cached_pref_lang = str(cached_cues.get("preferred_lang") or "").strip()
+                    if (
+                        not cached_pref_lang
+                        and reference_cfg.vocal_lang
+                        and reference_cfg.vocal_lang.strip().lower() != "auto"
+                    ):
+                        cached_pref_lang = reference_cfg.vocal_lang.strip()
                     return _reexport_cached_lrc(
-                        cached_cues, out_path, cues_json_path, eff_enhanced=eff_enhanced
+                        cached_cues,
+                        out_path,
+                        cues_json_path,
+                        eff_enhanced=eff_enhanced,
+                        preferred_lang=cached_pref_lang or "auto",
                     )
                 return {
                     "video_id": cached_cues.get("video_id", out_path.stem),
@@ -1248,24 +1480,39 @@ def build_lrc_from_artifacts(
         except Exception as exc:
             logger.warning("Audio processing failed for %s: %s", eff_video_path, exc)
 
+    cached_asr_lang: str | None = None
+    if (
+        reference_cfg.enable_asr
+        and asr_audio is not None
+        and reference_cfg.vocal_lang.strip().lower() == "auto"
+    ):
+        cached_asr_lang = load_cached_asr_language(
+            asr_audio,
+            art_path,
+            audio_source_label=asr_source or "",
+        )
     vocal_lang = resolve_vocal_language(
         tracks_langs,
         explicit_lang=reference_cfg.vocal_lang,
         audio_16k=asr_audio if reference_cfg.enable_asr else None,
         vocal_profile=vocal_profile,
         metadata=meta,
+        detected_audio_lang=cached_asr_lang,
     )
 
-    if vocal_lang:
-        matching_ocr = [txt for lang, txt in prelim_pairs if lang.lower() == vocal_lang.lower()]
-        ref_ocr_lines = matching_ocr if len(matching_ocr) >= 5 else [txt for _, txt in prelim_pairs]
-    else:
-        ref_ocr_lines = [txt for _, txt in prelim_pairs]
+    ocr_buckets = _group_ocr_lines_by_lang(prelim_pairs)
+    eligible_buckets = _eligible_ocr_buckets(ocr_buckets)
+    ref_ocr_lines = _pick_fetch_ocr_lines(
+        ocr_buckets,
+        vocal_lang,
+        repair_romaji=reference_cfg.repair_romaji,
+    )
 
     reference_lines: list[str] = []
     reference_source = ""
     reference_warnings: list[str] = []
     ref_candidates: list[ReferenceBundle] = []
+    preselected: tuple[ReferenceBundle | None, float] | None = None
     if reference_text and reference_text.strip():
         lines = parse_reference_text(reference_text, source="manual")
         manual_bundle = ReferenceBundle(lines=lines, source="manual", provider="manual")
@@ -1292,15 +1539,17 @@ def build_lrc_from_artifacts(
             )
             if b and b.lines
         ]
-        if (
-            ref_candidates
-            and ref_ocr_lines
-            and _select_best_ref_bundle(ref_ocr_lines, ref_candidates)[1]
-            < reference_cfg.min_whole_song_ocr_coverage
-        ):
-            ref_candidates = []
-            if "reference_low_ocr_coverage" not in reference_warnings:
-                reference_warnings.append("reference_low_ocr_coverage")
+        if ref_candidates and eligible_buckets:
+            preselected = _select_best_ref_bundle_for_buckets(
+                eligible_buckets,
+                ref_candidates,
+                repair_romaji=reference_cfg.repair_romaji,
+            )
+            if preselected[1] < reference_cfg.min_whole_song_ocr_coverage:
+                ref_candidates = []
+                preselected = None
+                if "reference_low_ocr_coverage" not in reference_warnings:
+                    reference_warnings.append("reference_low_ocr_coverage")
         if not ref_candidates and not no_caption_fallback:
             from lyra_ocr.lyric.captions import (
                 fetch_youtube_caption_bundle,
@@ -1345,6 +1594,7 @@ def build_lrc_from_artifacts(
                     )
                 if caption_bundle.lines:
                     ref_candidates = [caption_bundle]
+                    preselected = None
                 else:
                     reference_warnings.extend(caption_bundle.warnings)
             else:
@@ -1352,14 +1602,20 @@ def build_lrc_from_artifacts(
         if ref_candidates:
             reference_lines = [l.text for l in ref_candidates[0].lines]
 
-    # Validate online reference candidates against preliminary OCR lines before
+    # Validate online reference candidates against preliminary OCR language buckets before
     # letting select_cues use a candidate to rescue non_lyric tracks.
     primary_ref_bundle: ReferenceBundle | None = None
     if ref_candidates:
-        best_pre, best_pre_cov = _select_best_ref_bundle(ref_ocr_lines, ref_candidates)
+        if preselected is None:
+            preselected = _select_best_ref_bundle_for_buckets(
+                eligible_buckets,
+                ref_candidates,
+                repair_romaji=reference_cfg.repair_romaji,
+            )
+        best_pre, best_pre_cov = preselected
         if best_pre is not None and (
             best_pre.source == "manual"
-            or not ref_ocr_lines
+            or not eligible_buckets
             or best_pre_cov >= reference_cfg.min_whole_song_ocr_coverage
         ):
             primary_ref_bundle = best_pre
@@ -1459,6 +1715,11 @@ def build_lrc_from_artifacts(
         layer_groups: dict[Any, list[LyricCue]] = defaultdict(list)
         for c in cues:
             layer_groups[c.layer_id].append(c)
+        for lid in list(layer_groups.keys()):
+            layer_groups[lid] = _sort_and_flicker_dedupe_layer(
+                layer_groups[lid],
+                asr_transcript=asr_for_lang_ops,
+            )
 
         norm_vocal = (vocal_lang or "").strip().lower()
         ordered_layer_ids = sorted(
@@ -1470,7 +1731,10 @@ def build_lrc_from_artifacts(
                 -len(layer_groups[lid]),
             ),
         )
-        primary_layer_cues = _select_primary_layer_cues(cues, vocal_lang)
+        primary_layer_cues = _select_primary_layer_cues(
+            [c for lc in layer_groups.values() for c in lc],
+            vocal_lang,
+        )
 
         processed_cues: list[LyricCue] = []
         for layer_id in ordered_layer_ids:
@@ -1619,6 +1883,7 @@ def build_lrc_from_artifacts(
         vocal_profile=vocal_profile if reference_cfg.enable_vocal_gap_audit else None,
         asr_transcript=asr_transcript,
         include_review=include_review,
+        duration_ms=duration_ms,
     )
     reference_warnings.extend(audit_warnings)
 
@@ -1668,11 +1933,13 @@ def build_lrc_from_artifacts(
         reference_source = ""
 
     # 7. Export LRC and write the exact exported cue list to .cues.json
+    eff_preferred_lang = vocal_lang or "auto"
     export_res = write_lrc_layers(
         out_path,
         cues,
         metadata,
         enhanced=eff_enhanced,
+        preferred_lang=eff_preferred_lang,
         consolidate=False,
     )
     exported_cues = export_res.get("cues", cues)
@@ -1707,6 +1974,7 @@ def build_lrc_from_artifacts(
         layers=layers_meta,
         primary_lang=primary_lang,
         enhanced=eff_enhanced,
+        preferred_lang=eff_preferred_lang,
     )
 
     return {

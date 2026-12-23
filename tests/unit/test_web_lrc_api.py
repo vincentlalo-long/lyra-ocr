@@ -651,6 +651,57 @@ def test_web_save_no_consolidate_preserves_ref_metadata_and_keeps_lrc_consistent
     assert saved["reference_warnings"] == ["gap_overlap"]
 
 
+def test_web_save_preserves_preferred_lang_from_existing_cues_and_payload(tmp_path: Path, lrc_api_url: str):
+    out_lrc = tmp_path / "pref_save.lrc"
+    out_cues = tmp_path / "pref_save.cues.json"
+    out_cues.write_text(
+        json.dumps({
+            "video_id": "vid_pref",
+            "preferred_lang": "en",
+            "cues": [],
+            "metadata": {"title": "Pref Song"},
+        }),
+        encoding="utf-8",
+    )
+    cues_payload = [
+        {"start_ms": 1000, "end_ms": 3000, "text": "夜空の星", "layer_id": 1, "lang": "ja"},
+        {"start_ms": 1000, "end_ms": 3000, "text": "Stars tonight", "layer_id": 2, "lang": "en"},
+    ]
+    status, resp = http_request(
+        f"{lrc_api_url}/save",
+        data={
+            "out_lrc": str(out_lrc),
+            "cues": cues_payload,
+            "metadata": {"title": "Pref Song"},
+        },
+        method="POST",
+    )
+    assert status == 200
+    assert resp["ok"] is True
+    saved = json.loads(out_cues.read_text(encoding="utf-8"))
+    assert saved["preferred_lang"] == "en"
+    assert saved["primary_lang"] == "en"
+    assert "Stars tonight" in out_lrc.read_text(encoding="utf-8")
+
+    # Explicit payload preferred_lang overrides existing value
+    status2, resp2 = http_request(
+        f"{lrc_api_url}/save",
+        data={
+            "out_lrc": str(out_lrc),
+            "cues": cues_payload,
+            "preferred_lang": "ja",
+            "metadata": {"title": "Pref Song"},
+        },
+        method="POST",
+    )
+    assert status2 == 200
+    assert resp2["ok"] is True
+    saved2 = json.loads(out_cues.read_text(encoding="utf-8"))
+    assert saved2["preferred_lang"] == "ja"
+    assert saved2["primary_lang"] == "ja"
+    assert "夜空の星" in out_lrc.read_text(encoding="utf-8")
+
+
 def test_web_save_writes_raw_lrc_text_when_cues_omitted(tmp_path: Path, lrc_api_url: str):
     out_lrc = tmp_path / "raw_only.lrc"
     raw = "[00:02.00]Manual raw lyric\n"

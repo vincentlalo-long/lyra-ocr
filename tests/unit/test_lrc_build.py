@@ -1782,7 +1782,9 @@ def test_audit_and_recover_missing_lyrics_rescues_dropped_parallel_track_and_fla
         {"track_id": 902, "segment_id": None, "reason": "non_lyric", "label": "non_lyric", "decision": "reject", "text": "Official Channel Watermark"},
     ]
 
-    recovered_cues, warnings = audit_and_recover_missing_lyrics(cues, tracks, skipped)
+    recovered_cues, warnings = audit_and_recover_missing_lyrics(
+        cues, tracks, skipped, include_review=True
+    )
 
     rescued = [c for c in recovered_cues if c.source_track_ids == [901]]
     assert len(rescued) == 1
@@ -2006,7 +2008,7 @@ def test_build_lrc_from_artifacts_audits_and_recovers_parallel_lyrics(tmp_path: 
     (artifacts_dir / "tracks.json").write_text(json.dumps({"tracks": tracks_list}), encoding="utf-8")
 
     out_lrc = tmp_path / "audit_out.lrc"
-    res = build_lrc_from_artifacts(artifacts_dir, out_lrc, include_review=False, force=True)
+    res = build_lrc_from_artifacts(artifacts_dir, out_lrc, include_review=True, force=True)
 
     cues_json = json.loads((tmp_path / "audit_out.cues.json").read_text(encoding="utf-8"))
     rescued_cues = [c for c in cues_json["cues"] if c["source_track_ids"] == [302]]
@@ -2459,7 +2461,9 @@ def test_audit_and_recover_missing_lyrics_runs_quality_gate_and_consolidates_seg
         {"track_id": 503, "reason": "review", "label": "lyric", "decision": "review", "text": "君ノ声モ 届カナイヨ"},
     ]
 
-    out_cues, warnings = audit_and_recover_missing_lyrics(cues, tracks, skipped)
+    out_cues, warnings = audit_and_recover_missing_lyrics(
+        cues, tracks, skipped, include_review=True
+    )
     rescued_tids = {tid for c in out_cues for tid in c.source_track_ids}
     assert 501 not in rescued_tids
     assert 502 not in rescued_tids
@@ -2595,7 +2599,9 @@ def test_audit_and_recover_missing_lyrics_cleans_skipped_per_segment_id():
         {"track_id": 801, "segment_id": 1, "reason": "review", "label": "lyric", "decision": "review", "text": "Unrescued segment one"},
     ]
 
-    out_cues, _ = audit_and_recover_missing_lyrics(cues, tracks, skipped)
+    out_cues, _ = audit_and_recover_missing_lyrics(
+        cues, tracks, skipped, include_review=True
+    )
     assert any(801 in c.source_track_ids for c in out_cues)
     # Only segment 0 was rescued; segment 1 must remain in skipped
     assert [(s["track_id"], s["segment_id"]) for s in skipped] == [(801, 1)]
@@ -3672,3 +3678,516 @@ def test_low_coverage_lrclib_triggers_youtube_caption_fallback(tmp_path: Path):
     assert res["n_reference_matches"] >= 1
     assert "reference_low_ocr_coverage" in res["reference_warnings"]
     assert "hello darling tonight" in out_lrc.read_text(encoding="utf-8")
+
+
+def test_build_lrc_sorts_and_flicker_dedupes_before_monotonic_dp_reference_alignment(tmp_path: Path):
+    from lyra_ocr.lyric.reference import ReferenceBundle, ReferenceLine, align_reference as real_align_ref
+
+    artifacts_dir = tmp_path / "art_sort_dedupe"
+    artifacts_dir.mkdir()
+    (artifacts_dir / "manifest.json").write_text(
+        json.dumps({"video_id": "sort_dedupe", "probe": {"duration": 30.0, "width": 1280, "height": 720}}),
+        encoding="utf-8",
+    )
+    # Intentionally out of order + overlapping flicker duplicate on the same band
+    tracks = {
+        "tracks": [
+            {
+                "track_id": 2,
+                "start_ms": 8000,
+                "end_ms": 11000,
+                "label": "lyric",
+                "decision": "accept",
+                "confidence": 0.95,
+                "bbox": [300, 600, 980, 640],
+                "features": {"dominant_text": "Second line of the song", "layer_id": 1, "lang": "en", "mean_centroid": [0.5, 0.86]},
+                "segments": [{"segment_id": 0, "start_ms": 8000, "end_ms": 11000, "text": "Second line of the song", "confidence": 0.95}],
+            },
+            {
+                "track_id": 1,
+                "start_ms": 2000,
+                "end_ms": 5000,
+                "label": "lyric",
+                "decision": "accept",
+                "confidence": 0.95,
+                "bbox": [300, 600, 980, 640],
+                "features": {"dominant_text": "First line of the song", "layer_id": 1, "lang": "en", "mean_centroid": [0.5, 0.86]},
+                "segments": [{"segment_id": 0, "start_ms": 2000, "end_ms": 5000, "text": "First line of the song", "confidence": 0.95}],
+            },
+            {
+                "track_id": 3,
+                "start_ms": 2150,
+                "end_ms": 4900,
+                "label": "lyric",
+                "decision": "accept",
+                "confidence": 0.82,
+                "bbox": [300, 600, 980, 640],
+                "features": {"dominant_text": "First line of the song", "layer_id": 1, "lang": "en", "mean_centroid": [0.5, 0.86]},
+                "segments": [{"segment_id": 0, "start_ms": 2150, "end_ms": 4900, "text": "First line of the song", "confidence": 0.82}],
+            },
+        ]
+    }
+    (artifacts_dir / "tracks.json").write_text(json.dumps(tracks), encoding="utf-8")
+
+    ref_text = "[00:02.00]First line of the song\n[00:08.00]Second line of the song\n"
+    observed_inputs: list[list[tuple[int, str]]] = []
+
+    def spy_align(cues_in, ref_in, **kwargs):
+        observed_inputs.append([(c.start_ms, c.text) for c in cues_in])
+        return real_align_ref(cues_in, ref_in, **kwargs)
+
+    out_lrc = tmp_path / "sort_dedupe.lrc"
+    with patch("lyra_ocr.lyric.build.align_reference", side_effect=spy_align):
+        build_lrc_from_artifacts(artifacts_dir, out_lrc, reference_text=ref_text, force=True)
+
+    assert len(observed_inputs) == 1
+    assert observed_inputs[0] == [
+        (2000, "First line of the song"),
+        (8000, "Second line of the song"),
+    ]
+
+
+def test_build_lrc_romaji_and_bilingual_coverage_gating(tmp_path: Path):
+    from lyra_ocr.lyric.models import ReferenceConfig
+    from lyra_ocr.lyric.reference import ReferenceBundle, ReferenceLine
+
+    # Case A: ja-Latn-only OCR with repair_romaji=True must not drop ja candidate before romanization
+    art_rom = tmp_path / "art_romaji_cov"
+    art_rom.mkdir()
+    (art_rom / "manifest.json").write_text(
+        json.dumps({"video_id": "rom_cov", "probe": {"duration": 60.0, "width": 1280, "height": 720}}),
+        encoding="utf-8",
+    )
+    rom_lines = [
+        "yozora no hoshi wo miagete",
+        "kaze ga hoho wo nadete yuku",
+        "tooi kioku ga yomigaeru",
+        "yume no tsuzuki wo oikake",
+        "ashita e mukau tabiji",
+        "kimi no koe ga hibiiteru",
+    ]
+    ja_lines = [
+        "夜空の星を見上げて",
+        "風が頬を撫でてゆく",
+        "遠い記憶が蘇る",
+        "夢の続きを追いかけ",
+        "明日へ向かう旅路",
+        "君の声が響いてる",
+    ]
+    rom_tracks = [
+        {
+            "track_id": i + 1,
+            "start_ms": (i + 1) * 4000,
+            "end_ms": (i + 1) * 4000 + 3000,
+            "label": "lyric",
+            "decision": "accept",
+            "confidence": 0.95,
+            "bbox": [300, 560, 980, 600],
+            "features": {"dominant_text": line, "layer_id": 1, "lang": "ja-Latn", "mean_centroid": [0.5, 0.80]},
+            "segments": [{"segment_id": 0, "start_ms": (i + 1) * 4000, "end_ms": (i + 1) * 4000 + 3000, "text": line, "confidence": 0.95}],
+        }
+        for i, line in enumerate(rom_lines)
+    ]
+    (art_rom / "tracks.json").write_text(json.dumps({"tracks": rom_tracks}), encoding="utf-8")
+
+    ja_bundle = ReferenceBundle(
+        lines=[
+            ReferenceLine(text=line, start_ms=(i + 1) * 4000, end_ms=(i + 1) * 4000 + 3000)
+            for i, line in enumerate(ja_lines)
+        ],
+        source="lrclib_synced",
+        provider="lrclib",
+        language="ja",
+    )
+    out_rom = tmp_path / "rom_cov.lrc"
+    with patch("lyra_ocr.lyric.build.fetch_reference_candidates", return_value=[ja_bundle]) as mock_fetch:
+        res_rom = build_lrc_from_artifacts(
+            art_rom,
+            out_rom,
+            use_online_reference=True,
+            no_caption_fallback=True,
+            reference_config=ReferenceConfig(repair_romaji=True, min_whole_song_ocr_coverage=0.50),
+            force=True,
+        )
+    # Must NOT pass raw ja-Latn lines that would fail the 0.15 cross-script overlap gate
+    assert mock_fetch.call_args.kwargs.get("ocr_lines") is None
+    assert "reference_low_ocr_coverage" not in res_rom["reference_warnings"]
+    assert res_rom["reference_source"] in ("lrclib_synced", "lrclib_romanized")
+
+    # Case B: Bilingual ja + en OCR with vocal_lang=None evaluates coverage per bucket
+    art_bi = tmp_path / "art_bi_cov"
+    art_bi.mkdir()
+    (art_bi / "manifest.json").write_text(
+        json.dumps({"video_id": "bi_cov", "probe": {"duration": 60.0, "width": 1280, "height": 720}}),
+        encoding="utf-8",
+    )
+    en_lines = [
+        "Looking up at stars tonight",
+        "Breeze is brushing past my face",
+        "Distant memories return",
+        "Chasing dreams beyond the sky",
+        "Walking down tomorrow road",
+        "Your voice echoes in my heart",
+    ]
+    ja_ocr_lines = list(ja_lines)
+    ja_ocr_lines[0] = "夜空の星を見上けて"  # 1-char typo so reference alignment records a match
+    bi_tracks = []
+    for i in range(6):
+        s, e = (i + 1) * 4000, (i + 1) * 4000 + 3000
+        bi_tracks.append({
+            "track_id": 10 + i,
+            "start_ms": s,
+            "end_ms": e,
+            "label": "lyric",
+            "decision": "accept",
+            "confidence": 0.95,
+            "bbox": [300, 500, 980, 540],
+            "features": {"dominant_text": ja_ocr_lines[i], "layer_id": 1, "lang": "ja", "mean_centroid": [0.5, 0.72]},
+            "segments": [{"segment_id": 0, "start_ms": s, "end_ms": e, "text": ja_ocr_lines[i], "confidence": 0.95}],
+        })
+        bi_tracks.append({
+            "track_id": 20 + i,
+            "start_ms": s,
+            "end_ms": e,
+            "label": "lyric",
+            "decision": "accept",
+            "confidence": 0.95,
+            "bbox": [300, 600, 980, 640],
+            "features": {"dominant_text": en_lines[i], "layer_id": 2, "lang": "en", "mean_centroid": [0.5, 0.86]},
+            "segments": [{"segment_id": 0, "start_ms": s, "end_ms": e, "text": en_lines[i], "confidence": 0.95}],
+        })
+    (art_bi / "tracks.json").write_text(json.dumps({"tracks": bi_tracks}), encoding="utf-8")
+
+    out_bi = tmp_path / "bi_cov.lrc"
+    with (
+        patch("lyra_ocr.lyric.build.resolve_vocal_language", return_value=None),
+        patch("lyra_ocr.lyric.build.fetch_reference_candidates", return_value=[ja_bundle]),
+    ):
+        res_bi = build_lrc_from_artifacts(
+            art_bi,
+            out_bi,
+            use_online_reference=True,
+            no_caption_fallback=True,
+            reference_config=ReferenceConfig(min_whole_song_ocr_coverage=0.75),
+            force=True,
+        )
+    # ja bucket alone matches 1.0 >= 0.75 even though mixed ja+en would be 0.5 < 0.75
+    assert "reference_low_ocr_coverage" not in res_bi["reference_warnings"]
+    assert res_bi["reference_source"] == "lrclib_synced"
+
+
+def test_is_hard_rejected_track_uses_word_bounded_keywords_and_allows_chat():
+    from lyra_ocr.lyric.build import _is_hard_rejected_track
+
+    # Mid-song lyric-layer ambiguous keyword ("out now") must NOT be hard-rejected
+    mid_song_lyric = {
+        "track_id": 1,
+        "start_ms": 60000,
+        "end_ms": 63000,
+        "decision": "review",
+        "features": {
+            "layer_kind": "lyric",
+            "start_time_ratio": 0.50,
+            "end_time_ratio": 0.525,
+        },
+    }
+    assert _is_hard_rejected_track(mid_song_lyric, "get out now into the night", set()) is False
+
+    # Same ambiguous keyword inside intro/outro boundary window IS hard-rejected
+    boundary_track = {
+        "track_id": 2,
+        "start_ms": 1000,
+        "end_ms": 4000,
+        "decision": "review",
+        "features": {
+            "layer_kind": "lyric",
+            "start_time_ratio": 0.01,
+            "end_time_ratio": 0.03,
+        },
+    }
+    assert _is_hard_rejected_track(boundary_track, "album out now", set()) is True
+
+    # Substring false positive must NOT match word-bounded keyword
+    assert _is_hard_rejected_track(mid_song_lyric, "subscribes to the rhythm", set()) is False
+    # Exact keyword still hard-rejected even mid-song in lyric layer
+    assert _is_hard_rejected_track(mid_song_lyric, "please subscribe here", set()) is True
+
+    # CHAT_CONTENT_RE matches route to review, NOT hard-reject
+    assert _is_hard_rejected_track(mid_song_lyric, "wait for me!!", set()) is False
+    assert _is_hard_rejected_track(mid_song_lyric, "cross the stream tonight", set()) is False
+    assert _is_hard_rejected_track(mid_song_lyric, "hello :)", set()) is False
+
+
+def test_audit_and_recover_missing_lyrics_branch1_respects_include_review():
+    from lyra_ocr.lyric.build import audit_and_recover_missing_lyrics
+    from lyra_ocr.lyric.models import LyricCue
+
+    cues: list[LyricCue] = []
+    for i in range(10):
+        s = (i + 1) * 5000
+        e = s + 2500
+        cues.append(LyricCue(start_ms=s, end_ms=e, text=f"日本語の歌詞{i}", layer_id=1, lang="ja", y_center=0.72, source_track_ids=[i + 1]))
+        if i not in (2, 4):  # gaps at 15000..17500 and 25000..27500; leaves 8 en cues (>= major_layer_min_cues)
+            cues.append(LyricCue(start_ms=s, end_ms=e, text=f"English line {i}", layer_id=2, lang="en", y_center=0.88, source_track_ids=[100 + i]))
+
+    tracks = [
+        {
+            "track_id": 701,
+            "start_ms": 15000,
+            "end_ms": 17500,
+            "label": "lyric",
+            "decision": "review",
+            "confidence": 0.90,
+            "features": {"dominant_text": "Review only line here", "layer_id": 2, "mean_centroid": [0.5, 0.88]},
+            "segments": [{"segment_id": 0, "start_ms": 15000, "end_ms": 17500, "text": "Review only line here", "confidence": 0.90}],
+        },
+        {
+            "track_id": 702,
+            "start_ms": 25000,
+            "end_ms": 27500,
+            "label": "lyric",
+            "decision": "accept",
+            "confidence": 0.92,
+            "features": {"dominant_text": "Accepted parallel line", "layer_id": 2, "mean_centroid": [0.5, 0.88]},
+            "segments": [{"segment_id": 0, "start_ms": 25000, "end_ms": 27500, "text": "Accepted parallel line", "confidence": 0.92}],
+        },
+    ]
+    skipped_no_rev = [
+        {"track_id": 701, "segment_id": 0, "reason": "review", "label": "lyric", "decision": "review", "text": "Review only line here"},
+        {"track_id": 702, "segment_id": 0, "reason": "sparse", "label": "lyric", "decision": "accept", "text": "Accepted parallel line"},
+    ]
+
+    out_no_rev, warn_no_rev = audit_and_recover_missing_lyrics(cues, tracks, skipped_no_rev, include_review=False)
+    rescued_tids_no_rev = {tid for c in out_no_rev for tid in c.source_track_ids}
+    assert 701 not in rescued_tids_no_rev
+    assert 702 in rescued_tids_no_rev
+    assert "missing_parallel_cue: lang=en at 15.0s..17.5s" in warn_no_rev
+
+    skipped_with_rev = [dict(s) for s in skipped_no_rev]
+    out_with_rev, _ = audit_and_recover_missing_lyrics(cues, tracks, skipped_with_rev, include_review=True)
+    rescued_tids_with_rev = {tid for c in out_with_rev for tid in c.source_track_ids}
+    assert 701 in rescued_tids_with_rev
+    assert 702 in rescued_tids_with_rev
+
+
+def test_build_lrc_respects_vocal_lang_in_primary_lrc_and_reexport(tmp_path: Path):
+    from lyra_ocr.lyric.models import ReferenceConfig
+
+    artifacts_dir = tmp_path / "art_pref_lang"
+    artifacts_dir.mkdir()
+    (artifacts_dir / "manifest.json").write_text(
+        json.dumps({"video_id": "pref_lang", "probe": {"duration": 80.0, "width": 1280, "height": 720}}),
+        encoding="utf-8",
+    )
+    ja_lines = [
+        "夜空の星を見上げて", "風が頬を撫でてゆく", "遠い記憶が蘇る", "夢の続きを追いかけ",
+        "明日へ向かう旅路",
+    ]
+    en_lines = [
+        "Looking up at stars tonight", "Breeze is brushing past my face", "Distant memories return",
+        "Chasing dreams beyond the sky", "Walking down tomorrow road", "Your voice echoes in my heart",
+        "Morning light breaks through dark", "Wiping tears and moving on", "Extra English line nine",
+        "Extra English line ten",
+    ]
+    tracks = []
+    for i, line in enumerate(ja_lines):
+        s, e = (i + 1) * 5000, (i + 1) * 5000 + 3000
+        tracks.append({
+            "track_id": 100 + i,
+            "start_ms": s,
+            "end_ms": e,
+            "label": "lyric",
+            "decision": "accept",
+            "confidence": 0.96,
+            "bbox": [300, 500, 980, 540],
+            "features": {"dominant_text": line, "layer_id": 1, "lang": "ja", "mean_centroid": [0.5, 0.72]},
+            "segments": [{"segment_id": 0, "start_ms": s, "end_ms": e, "text": line, "confidence": 0.96}],
+        })
+    for i, line in enumerate(en_lines):
+        s, e = (i + 1) * 5000, (i + 1) * 5000 + 3000
+        tracks.append({
+            "track_id": 200 + i,
+            "start_ms": s,
+            "end_ms": e,
+            "label": "lyric",
+            "decision": "accept",
+            "confidence": 0.96,
+            "bbox": [300, 600, 980, 640],
+            "features": {"dominant_text": line, "layer_id": 2, "lang": "en", "mean_centroid": [0.5, 0.86]},
+            "segments": [{"segment_id": 0, "start_ms": s, "end_ms": e, "text": line, "confidence": 0.96}],
+        })
+    (artifacts_dir / "tracks.json").write_text(json.dumps({"tracks": tracks}), encoding="utf-8")
+
+    out_lrc = tmp_path / "pref.lrc"
+    ref_cfg = ReferenceConfig(vocal_lang="en", enable_asr=False, enable_audio_align=False)
+    res1 = build_lrc_from_artifacts(artifacts_dir, out_lrc, reference_config=ref_cfg, enhanced=False, force=True)
+    assert res1["primary_lang"] == "en"
+    assert "Looking up at stars tonight" in out_lrc.read_text(encoding="utf-8")
+
+    # Toggling enhanced triggers _reexport_cached_lrc; primary_lang must stay "en"
+    res2 = build_lrc_from_artifacts(artifacts_dir, out_lrc, reference_config=ref_cfg, enhanced=True, force=False)
+    assert res2["cached"] is True
+    assert res2["primary_lang"] == "en"
+    assert "Looking up at stars tonight" in out_lrc.read_text(encoding="utf-8")
+
+
+def test_build_lrc_reuses_cached_asr_lang_without_whisper_tiny_lid(tmp_path: Path):
+    import hashlib
+    from lyra_ocr.audio.asr import ASRSegment, ASRTranscript, save_asr_transcript
+    from lyra_ocr.config import DEFAULT_ASR_ALIGNMENT_THRESHOLDS
+    from lyra_ocr.lyric.models import ReferenceConfig
+
+    artifacts_dir = tmp_path / "art_cached_lid"
+    artifacts_dir.mkdir()
+    v_file = tmp_path / "cached_lid.mp4"
+    v_file.touch()
+    (artifacts_dir / "manifest.json").write_text(
+        json.dumps({"video_id": "cached_lid", "video_path": str(v_file), "probe": {"duration": 20.0, "width": 1280, "height": 720}}),
+        encoding="utf-8",
+    )
+    tracks = {
+        "tracks": [
+            {
+                "track_id": 1,
+                "start_ms": 2000,
+                "end_ms": 5000,
+                "label": "lyric",
+                "decision": "accept",
+                "confidence": 0.96,
+                "bbox": [300, 500, 980, 540],
+                "features": {"dominant_text": "夜空の星を見上げて", "layer_id": 1, "lang": "ja", "mean_centroid": [0.5, 0.72]},
+                "segments": [{"segment_id": 0, "start_ms": 2000, "end_ms": 5000, "text": "夜空の星を見上げて", "confidence": 0.96}],
+            },
+            {
+                "track_id": 2,
+                "start_ms": 2000,
+                "end_ms": 5000,
+                "label": "lyric",
+                "decision": "accept",
+                "confidence": 0.96,
+                "bbox": [300, 600, 980, 640],
+                "features": {"dominant_text": "Looking at the stars", "layer_id": 2, "lang": "en", "mean_centroid": [0.5, 0.86]},
+                "segments": [{"segment_id": 0, "start_ms": 2000, "end_ms": 5000, "text": "Looking at the stars", "confidence": 0.96}],
+            },
+        ]
+    }
+    (artifacts_dir / "tracks.json").write_text(json.dumps(tracks), encoding="utf-8")
+
+    asr_audio = np.ones(16000 * 2, dtype=np.float32) * 0.25
+    digest = hashlib.sha256(b"pcm-f32\x00")
+    digest.update(np.ascontiguousarray(asr_audio, dtype=np.float32).reshape(-1))
+    cfg = DEFAULT_ASR_ALIGNMENT_THRESHOLDS
+    cached_tr = ASRTranscript(
+        segments=[ASRSegment(text="夜空の星を見上げて", start_ms=2000, end_ms=5000, language="ja")],
+        language="ja",
+        model_size="small",
+        audio_hash=digest.hexdigest(),
+        audio_source="demucs",
+        requested_language="ja",
+        transcription_settings={
+            "whisper_no_speech_prob_max": cfg.whisper_no_speech_prob_max,
+            "whisper_fallback_min_segments": cfg.whisper_fallback_min_segments,
+            "whisper_fallback_min_words": cfg.whisper_fallback_min_words,
+            "whisper_fallback_min_duration_sec": cfg.whisper_fallback_min_duration_sec,
+        },
+    )
+    save_asr_transcript(cached_tr, artifacts_dir / "asr_transcript.json")
+
+    out_lrc = tmp_path / "cached_lid.lrc"
+    audio_res = {"vad_audio": None, "asr_audio": asr_audio, "vad_source": None, "asr_source": "demucs"}
+    with (
+        patch("lyra_ocr.lyric.build.extract_audio_for_vad_and_asr", return_value=audio_res),
+        patch("lyra_ocr.audio.asr._detect_peak_vocal_language", side_effect=AssertionError("must not invoke tiny LID")) as mock_lid,
+        patch("lyra_ocr.lyric.build.transcribe_audio_words", return_value=cached_tr),
+    ):
+        res = build_lrc_from_artifacts(
+            artifacts_dir,
+            out_lrc,
+            video_path=v_file,
+            reference_config=ReferenceConfig(vocal_lang="auto", enable_asr=True, enable_audio_align=False),
+            force=True,
+        )
+    mock_lid.assert_not_called()
+    assert res["primary_lang"] == "ja"
+
+
+def test_build_lrc_primary_layer_cues_deduped_before_guided_wrap_merge(tmp_path: Path):
+    artifacts_dir = tmp_path / "art_primary_dedupe_wrap"
+    artifacts_dir.mkdir()
+    (artifacts_dir / "manifest.json").write_text(
+        json.dumps({"video_id": "pdw", "probe": {"duration": 30.0, "width": 1280, "height": 720}}),
+        encoding="utf-8",
+    )
+    tracks = {
+        "tracks": [
+            # Primary ja line + overlapping flicker duplicate on the same band
+            {
+                "track_id": 1,
+                "start_ms": 2000,
+                "end_ms": 5000,
+                "label": "lyric",
+                "decision": "accept",
+                "confidence": 0.96,
+                "bbox": [300, 500, 980, 540],
+                "features": {"dominant_text": "夜空の星を見上げて", "layer_id": 1, "lang": "ja", "mean_centroid": [0.5, 0.72]},
+                "segments": [{"segment_id": 0, "start_ms": 2000, "end_ms": 5000, "text": "夜空の星を見上げて", "confidence": 0.96}],
+            },
+            {
+                "track_id": 2,
+                "start_ms": 2150,
+                "end_ms": 4900,
+                "label": "lyric",
+                "decision": "accept",
+                "confidence": 0.80,
+                "bbox": [300, 500, 980, 540],
+                "features": {"dominant_text": "夜空の星を見上げて", "layer_id": 1, "lang": "ja", "mean_centroid": [0.5, 0.72]},
+                "segments": [{"segment_id": 0, "start_ms": 2150, "end_ms": 4900, "text": "夜空の星を見上げて", "confidence": 0.80}],
+            },
+            # Wrapped 2-line English translation corresponding to the single primary cue
+            {
+                "track_id": 3,
+                "start_ms": 2000,
+                "end_ms": 5000,
+                "label": "lyric",
+                "decision": "accept",
+                "confidence": 0.95,
+                "bbox": [300, 595, 980, 625],
+                "features": {"dominant_text": "Looking up at", "layer_id": 2, "lang": "en", "mean_centroid": [0.5, 0.84]},
+                "segments": [{"segment_id": 0, "start_ms": 2000, "end_ms": 5000, "text": "Looking up at", "confidence": 0.95}],
+            },
+            {
+                "track_id": 4,
+                "start_ms": 2000,
+                "end_ms": 5000,
+                "label": "lyric",
+                "decision": "accept",
+                "confidence": 0.95,
+                "bbox": [300, 635, 980, 665],
+                "features": {"dominant_text": "the stars tonight", "layer_id": 2, "lang": "en", "mean_centroid": [0.5, 0.90]},
+                "segments": [{"segment_id": 0, "start_ms": 2000, "end_ms": 5000, "text": "the stars tonight", "confidence": 0.95}],
+            },
+        ]
+    }
+    (artifacts_dir / "tracks.json").write_text(json.dumps(tracks), encoding="utf-8")
+
+    # Provide bilingual manual ref so both ja and en enter step-5 dedupe_and_group;
+    # flicker dup in primary must NOT cause _resolve_primary_guided_pair to split the wrapped en pair.
+    ref_text = "[00:02.00]夜空の星を見上げて\n[00:02.00]Looking up at the stars tonight\n"
+    out_lrc = tmp_path / "pdw.lrc"
+    build_lrc_from_artifacts(artifacts_dir, out_lrc, reference_text=ref_text, force=True)
+
+    cues_data = json.loads((tmp_path / "pdw.cues.json").read_text(encoding="utf-8"))
+    en_cues = [c for c in cues_data["cues"] if c.get("lang") == "en"]
+    assert len(en_cues) == 1
+    assert en_cues[0]["text"] == "Looking up at the stars tonight"
+    assert "primary_layer_timed" not in en_cues[0].get("qa_flags", [])
+
+
+def test_pick_fetch_ocr_lines_ignores_stray_ja_latn_on_dominant_es_song():
+    from lyra_ocr.lyric.build import _pick_fetch_ocr_lines
+
+    es_lines = [f"Linea en espanol numero {i}" for i in range(30)]
+    buckets = {"es": es_lines, "ja-Latn": ["kaze no uta"]}
+
+    assert _pick_fetch_ocr_lines(buckets, None, repair_romaji=True) == es_lines
+    assert _pick_fetch_ocr_lines(buckets, "es", repair_romaji=True) == es_lines

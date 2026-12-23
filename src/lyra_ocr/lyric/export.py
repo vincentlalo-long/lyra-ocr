@@ -353,6 +353,7 @@ def write_cues_json(
     layers: list[dict[str, Any]] | None = None,
     primary_lang: str = "",
     enhanced: bool | None = None,
+    preferred_lang: str | None = None,
 ) -> None:
     out = Path(out_path)
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -393,6 +394,8 @@ def write_cues_json(
         "cues": [c.to_dict() for c in cues],
         "skipped": skipped,
     }
+    if preferred_lang is not None:
+        data["preferred_lang"] = preferred_lang
 
     def _json_default(obj: Any) -> Any:
         if hasattr(obj, "item"):

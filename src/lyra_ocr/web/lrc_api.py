@@ -454,7 +454,23 @@ class LrcAPIMixin:
                     enhanced = bool(existing_cues_data["enhanced"])
                 else:
                     enhanced = bool((existing_cues_data.get("options") or {}).get("enhanced", False))
-                export_res = write_lrc_layers(out_lrc, cues, meta, enhanced=enhanced, consolidate=False)
+                preferred_lang = (
+                    str(payload.get("preferred_lang") or "").strip()
+                    or str(existing_cues_data.get("preferred_lang") or "").strip()
+                )
+                if not preferred_lang and isinstance(existing_cues_data.get("options"), dict):
+                    cached_rc = existing_cues_data["options"].get("reference_config")
+                    if isinstance(cached_rc, dict):
+                        preferred_lang = str(cached_rc.get("vocal_lang") or "").strip()
+                preferred_lang = preferred_lang or "auto"
+                export_res = write_lrc_layers(
+                    out_lrc,
+                    cues,
+                    meta,
+                    enhanced=enhanced,
+                    preferred_lang=preferred_lang,
+                    consolidate=False,
+                )
                 exported_cues = export_res.get("cues", cues)
                 layers_meta = export_res.get("layers", [])
                 primary_lang = export_res.get("primary", {}).get("lang", "")
@@ -489,6 +505,7 @@ class LrcAPIMixin:
                     layers=layers_meta,
                     primary_lang=primary_lang,
                     enhanced=enhanced,
+                    preferred_lang=preferred_lang,
                 )
 
             self._send_json({"ok": True, "saved_to": str(out_lrc)})

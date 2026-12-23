@@ -58,12 +58,21 @@ def _tokenize_words(text: str, *, lang: str = "und") -> list[str]:
     )
 
 
+def _drop_cue_words(cue: LyricCue) -> None:
+    cue.words = []
+    cue.qa_flags = [
+        flag for flag in cue.qa_flags if flag not in {"asr_aligned", "asr_word_aligned"}
+    ]
+
+
 def _clamp_cue_words(cue: LyricCue) -> None:
     """Clamp cue.words timestamps into [cue.start_ms, cue.end_ms] enforcing start_ms < end_ms."""
+    if not cue.words:
+        return
     c_start = int(cue.start_ms)
     c_end = int(cue.end_ms)
-    if c_end <= c_start or not cue.words or (c_end - c_start) < len(cue.words):
-        cue.words = []
+    if c_end <= c_start or (c_end - c_start) < len(cue.words):
+        _drop_cue_words(cue)
         return
 
     clamped: list[dict[str, Any]] = []
@@ -72,7 +81,7 @@ def _clamp_cue_words(cue: LyricCue) -> None:
         w_start = max(prev_end, min(c_end, max(c_start, int(w.get("start_ms", c_start)))))
         w_end = min(c_end, max(w_start, int(w.get("end_ms", w_start))))
         if w_start >= w_end:
-            cue.words = []
+            _drop_cue_words(cue)
             return
         updated = dict(w)
         updated["start_ms"] = w_start
@@ -177,10 +186,10 @@ def align_cues_with_audio(
     audio_len_ms = int(len(audio_16k) / sample_rate * 1000)
     pad_ms = min(max(0, int(window_pad_ms)), max(0, int(max_drift_ms)))
 
-    # 1. Acoustic onset refinement (isolated vocals only, never shifting ASR-aligned cues)
+    # 1. Acoustic onset refinement (isolated vocals only, never shifting non-OCR or ASR-aligned cues)
     for cue in cues:
         has_asr_timing = "asr_aligned" in cue.qa_flags or "asr_word_aligned" in cue.qa_flags
-        if is_isolated_vocals and not has_asr_timing and pad_ms > 0:
+        if is_isolated_vocals and cue.timing_source == "ocr" and not has_asr_timing and pad_ms > 0:
             search_start_ms = max(0, cue.start_ms - pad_ms)
             search_end_ms = min(audio_len_ms, cue.start_ms + pad_ms)
 
