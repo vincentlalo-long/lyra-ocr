@@ -134,11 +134,13 @@ def select_cues(
     reference_source: str = "",
     reference_config: ReferenceConfig | None = None,
     sample_interval_ms: int = 1000,
+    vocal_lang: str | None = None,
 ) -> tuple[list[LyricCue], list[dict[str, Any]]]:
     accepted_cues: list[LyricCue] = []
     skipped_records: list[dict[str, Any]] = []
     cfg = config if config is not None else CorrectionConfig(method=correct_method)
     ref_cfg = reference_config if reference_config is not None else ReferenceConfig()
+    norm_vocal_lang = (vocal_lang or "").strip().lower()
     # Quality/OOV scoring and medoid clustering both need corpus frequencies.
     corpus_vocab: dict[str, int] = build_corpus_vocab(tracks, human_labels=human_labels)
 
@@ -162,6 +164,14 @@ def select_cues(
             features = {}
         layer_id = features.get("layer_id")
         track_lang = features.get("lang") or features.get("line_lang") or "und"
+        if not norm_vocal_lang or norm_vocal_lang in ("auto", "und"):
+            is_primary_sung_lang = True
+        else:
+            is_primary_sung_lang = (
+                not track_lang
+                or track_lang == "und"
+                or track_lang.strip().lower() == norm_vocal_lang
+            )
 
         # Spatial info
         bbox = track.get("bbox", [])
@@ -260,7 +270,16 @@ def select_cues(
                 and valid_rescue_source
                 and eff_seg_dur >= 1000
                 and not any(f in qa_flags for f in blocked_rescue_flags)
-                and (len(seg_text_raw.split()) >= 2 or any("\u4e00" <= ch <= "\u9fff" for ch in seg_text_raw))
+                and (
+                    len(seg_text_raw.split()) >= 2
+                    or any(
+                        ("\u3040" <= ch <= "\u30ff")
+                        or ("\u3400" <= ch <= "\u4dbf")
+                        or ("\u4e00" <= ch <= "\u9fff")
+                        or ("\uac00" <= ch <= "\ud7af")
+                        for ch in seg_text_raw
+                    )
+                )
                 and eff_ref_lines
             ):
                 # For Romaji or Romanized references, compare space-stripped strings to tolerate word boundary variations
@@ -270,10 +289,9 @@ def select_cues(
                         (line_similarity(raw_no_space, re.sub(r"\s+", "", rl.lower())) for rl in eff_ref_lines),
                         default=0.0,
                     )
-                    threshold = min(0.75, ref_cfg.replace_similarity)
                 else:
                     best_sim = best_reference_similarity(seg_text_raw, eff_ref_lines)
-                    threshold = ref_cfg.replace_similarity
+                threshold = ref_cfg.replace_similarity
 
                 if best_sim >= threshold:
                     seg_label = "lyric"
@@ -327,7 +345,12 @@ def select_cues(
                 corr_info = CorrectionInfo(method="human", changed=True, confidence=1.0)
             else:
                 final_text, raw_text, corr_info = correct_text(
-                    track, tracks, cfg, vocab=corpus_vocab, segment=seg if seg_id is not None else None
+                    track,
+                    tracks,
+                    cfg,
+                    vocab=corpus_vocab,
+                    segment=seg if seg_id is not None else None,
+                    is_primary_sung_lang=is_primary_sung_lang,
                 )
 
             if not final_text.strip():
@@ -357,8 +380,18 @@ def select_cues(
                 and quality >= cfg.min_text_quality_hard
             )
             is_human_accept = has_human_label and seg_label == "lyric" and seg_decision == "accept"
-            if seg_human_text or is_human_accept or reference_match >= 0.55:
+            if seg_human_text or is_human_accept:
                 gate_reason = ""
+            elif reference_match >= 0.55:
+                gate_reason = (
+                    "low_ocr_confidence"
+                    if (
+                        not valid_rescue_source
+                        and seg_conf is not None
+                        and seg_conf < cfg.min_ocr_confidence
+                    )
+                    else ""
+                )
             elif is_non_en:
                 gate_reason = (
                     "low_ocr_confidence"
@@ -416,6 +449,7 @@ def select_cues(
                 text_quality=round(float(quality), 4),
                 layer_id=layer_id,
                 lang=track_lang,
+                text_source="ocr_repaired" if corr_info.changed else "ocr",
             )
             accepted_cues.append(cue)
 

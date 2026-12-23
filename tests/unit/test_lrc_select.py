@@ -809,3 +809,164 @@ def test_human_accept_bypasses_quality_gate_and_survives_boundary_filter():
     )
     assert len(kept) == 1
     assert kept[0].decision == "human_accept"
+
+
+def test_select_cues_preserves_none_ocr_confidence():
+    track = {
+        "track_id": 201,
+        "start_ms": 1000,
+        "end_ms": 3000,
+        "label": "lyric",
+        "decision": "accept",
+        "features": {"dominant_text": "I walk in like thunder", "lang": "en"},
+        "segments": [
+            {"segment_id": 0, "start_ms": 1000, "end_ms": 3000, "text": "I walk in like thunder"}
+        ],
+    }
+    cues, skipped = select_cues([track], human_labels={})
+    assert len(cues) == 1
+    assert cues[0].ocr_confidence is None
+    assert skipped == []
+
+
+def test_select_cues_sets_text_source_ocr_vs_ocr_repaired():
+    from lyra_ocr.lyric.models import CorrectionConfig
+
+    tracks = [
+        {
+            "track_id": 202,
+            "start_ms": 1000,
+            "end_ms": 3000,
+            "label": "lyric",
+            "decision": "accept",
+            "confidence": 0.95,
+            "features": {"dominant_text": "I walk in like thunder", "lang": "en"},
+            "segments": [
+                {"segment_id": 0, "start_ms": 1000, "end_ms": 3000, "text": "I walk in like thunder", "confidence": 0.95}
+            ],
+        },
+        {
+            "track_id": 203,
+            "start_ms": 4000,
+            "end_ms": 6000,
+            "label": "lyric",
+            "decision": "accept",
+            "confidence": 0.95,
+            "features": {"dominant_text": "goin rourd town", "lang": "en"},
+            "segments": [
+                {"segment_id": 0, "start_ms": 4000, "end_ms": 6000, "text": "goin rourd town", "confidence": 0.95}
+            ],
+        },
+    ]
+    cues, _ = select_cues(
+        tracks,
+        human_labels={},
+        config=CorrectionConfig(method="dictionary", enable_nlp_on_primary=True),
+    )
+    by_tid = {c.source_track_ids[0]: c for c in cues}
+    assert by_tid[202].text_source == "ocr"
+    assert by_tid[203].correction.changed is True
+    assert by_tid[203].text_source == "ocr_repaired"
+
+
+def test_select_cues_allows_pure_kana_non_lyric_rescue():
+    from lyra_ocr.lyric.models import ReferenceConfig
+
+    track = {
+        "track_id": 204,
+        "start_ms": 10000,
+        "end_ms": 13000,
+        "label": "non_lyric",
+        "decision": "review",
+        "confidence": 0.92,
+        "features": {"dominant_text": "ありがとう", "lang": "ja"},
+        "segments": [
+            {"segment_id": 0, "start_ms": 10000, "end_ms": 13000, "text": "ありがとう", "confidence": 0.92}
+        ],
+    }
+    cues, skipped = select_cues(
+        [track],
+        human_labels={},
+        reference_lines=["ありがとう"],
+        reference_source="lrclib_synced",
+        reference_config=ReferenceConfig(rescue_non_lyric=True),
+    )
+    assert len(cues) == 1
+    assert cues[0].text == "ありがとう"
+    assert "reference_rescue" in cues[0].qa_flags
+
+
+def test_select_cues_romaji_rescue_respects_replace_similarity_without_075_ceiling():
+    from lyra_ocr.lyric.models import ReferenceConfig
+
+    # Space-stripped similarity between "konoyorunokxxx" and "konoyorunokaze" is ~0.786 (above 0.75, below 0.85)
+    track = {
+        "track_id": 205,
+        "start_ms": 10000,
+        "end_ms": 13000,
+        "label": "non_lyric",
+        "decision": "review",
+        "confidence": 0.90,
+        "features": {"dominant_text": "kono yoru no kxxx", "lang": "ja-Latn"},
+        "segments": [
+            {"segment_id": 0, "start_ms": 10000, "end_ms": 13000, "text": "kono yoru no kxxx", "confidence": 0.90}
+        ],
+    }
+    cues, skipped = select_cues(
+        [track],
+        human_labels={},
+        reference_lines=["kono yoru no kaze"],
+        reference_source="lrclib_romanized",
+        reference_config=ReferenceConfig(rescue_non_lyric=True, replace_similarity=0.85),
+    )
+    assert cues == []
+    assert len(skipped) == 1
+
+
+def test_select_cues_untrusted_reference_match_does_not_bypass_min_ocr_confidence():
+    track = {
+        "track_id": 206,
+        "start_ms": 10000,
+        "end_ms": 13000,
+        "label": "lyric",
+        "decision": "accept",
+        "confidence": 0.30,
+        "features": {"dominant_text": "I walk in like thunder", "lang": "en"},
+        "segments": [
+            {"segment_id": 0, "start_ms": 10000, "end_ms": 13000, "text": "I walk in like thunder", "confidence": 0.30}
+        ],
+    }
+    cues, skipped = select_cues(
+        [track],
+        human_labels={},
+        reference_lines=["I walk in like thunder"],
+        reference_source="youtube_captions",
+    )
+    assert cues == []
+    assert len(skipped) == 1
+    assert skipped[0]["reason"] == "low_ocr_confidence"
+
+
+def test_select_cues_vocal_lang_gates_secondary_en_symspell():
+    track = {
+        "track_id": 207,
+        "start_ms": 1000,
+        "end_ms": 4000,
+        "label": "lyric",
+        "decision": "accept",
+        "confidence": 0.95,
+        "features": {"dominant_text": "walking rourd the town", "lang": "en"},
+        "segments": [
+            {"segment_id": 0, "start_ms": 1000, "end_ms": 4000, "text": "walking rourd the town", "confidence": 0.95}
+        ],
+    }
+    # When vocal_lang is None or "auto", SymSpell stays off by default
+    cues_none, _ = select_cues([track], human_labels={}, vocal_lang=None)
+    cues_auto, _ = select_cues([track], human_labels={}, vocal_lang="auto")
+    assert cues_none[0].text == "walking rourd the town"
+    assert cues_auto[0].text == "walking rourd the town"
+
+    # When vocal_lang is "ja" and track_lang is "en", secondary EN SymSpell runs
+    cues_sec, _ = select_cues([track], human_labels={}, vocal_lang="ja")
+    assert cues_sec[0].text == "walking round the town"
+    assert cues_sec[0].text_source == "ocr_repaired"

@@ -13,7 +13,8 @@ def test_correct_text_none():
     }
     cfg = CorrectionConfig(method="none")
     final, raw, info = correct_text(track, [track], cfg)
-    assert final == "BETTER TEXT"
+    assert final == "RAW TEXT"
+    assert raw == "RAW TEXT"
     assert info.method == "none"
     assert not info.changed
 
@@ -205,7 +206,7 @@ def test_correct_text_repairs_concatenations_with_nlp():
             {"text_norm": "Iwalk in like thunder, nothinginmy way", "confidence": 0.96}
         ],
     }
-    cfg = CorrectionConfig(method="dictionary")
+    cfg = CorrectionConfig(method="dictionary", enable_nlp_on_primary=True)
     final, raw, info = correct_text(track, [], cfg)
     assert final == "I walk in like thunder, nothing in my way"
     assert raw == "Iwalk in like thunder, nothinginmy way"
@@ -441,6 +442,61 @@ def test_select_cues_und_latn_bypasses_english_oov_gate():
     assert len(skipped) == 1
     assert skipped[0]["track_id"] == 11
     assert skipped[0]["reason"] == "low_ocr_confidence"
+
+
+def test_correct_text_none_does_not_swap_to_higher_conf_variant():
+    track = {
+        "features": {"dominant_text": "I love you", "avg_confidence": 0.85},
+        "occurrences": [{"text_norm": "I lose you", "confidence": 0.99}],
+    }
+    text, raw, info = correct_text(track, [track], CorrectionConfig(method="none"))
+    assert text == "I love you" and raw == "I love you" and info.changed is False
+
+
+def test_correct_text_does_not_levenshtein_mutate_vietnamese():
+    tr1 = {
+        "features": {"dominant_text": "người trong tình đêm", "lang": "vi"},
+        "occurrences": [{"text_norm": "người trong tình đêm", "confidence": 0.9}],
+    }
+    tr2 = {
+        "features": {"dominant_text": "ngược dòng tĩnh đời", "lang": "vi"},
+        "occurrences": [{"text_norm": "ngược dòng tĩnh đời", "confidence": 0.9}],
+    }
+    text, _, _ = correct_text(tr2, [tr1, tr1, tr1, tr1, tr2], CorrectionConfig(method="dictionary"))
+    assert text == "ngược dòng tĩnh đời"
+
+
+def test_correct_text_disables_symspell_on_primary_en_enables_on_secondary_en():
+    tr = {
+        "features": {"dominant_text": "goin rourd town", "lang": "en"},
+        "occurrences": [{"text_norm": "goin rourd town", "confidence": 0.9}],
+    }
+    t_prim, _, _ = correct_text(tr, [tr], CorrectionConfig(method="dictionary"), is_primary_sung_lang=True)
+    t_sec, _, _ = correct_text(tr, [tr], CorrectionConfig(method="dictionary"), is_primary_sung_lang=False)
+    assert t_prim == "goin rourd town"
+    assert "round" in t_sec
+
+
+def test_correct_text_filters_occurrences_by_time_span_when_segment_id_is_none():
+    seg = {
+        "segment_id": None,
+        "start_ms": 1000,
+        "end_ms": 3000,
+        "text": "first line",
+        "confidence": 0.80,
+    }
+    track = {
+        "track_id": 5,
+        "features": {"dominant_text": "second line", "lang": "en"},
+        "occurrences": [
+            {"segment_id": 0, "timestamp_ms": 2000, "text_norm": "first line", "confidence": 0.85},
+            {"segment_id": 1, "timestamp_ms": 5000, "text_norm": "second line", "confidence": 0.99},
+            {"segment_id": 1, "timestamp_ms": 6000, "text_norm": "second line", "confidence": 0.99},
+        ],
+    }
+    text, raw, _ = correct_text(track, [track], CorrectionConfig(method="consensus"), segment=seg)
+    assert text == "first line"
+    assert raw == "first line"
 
 
 

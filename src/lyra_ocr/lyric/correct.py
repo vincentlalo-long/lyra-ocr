@@ -193,6 +193,7 @@ def correct_text(
     *,
     vocab: Counter[str] | None = None,
     segment: dict[str, Any] | None = None,
+    is_primary_sung_lang: bool = True,
 ) -> tuple[str, str, CorrectionInfo]:
     variants: list[tuple[str, float]] = []
 
@@ -218,7 +219,7 @@ def correct_text(
             if target_seg_id is not None and occ_seg_id is not None:
                 if occ_seg_id != target_seg_id:
                     continue
-            elif occ_seg_id is None and seg_start is not None and seg_end is not None:
+            elif seg_start is not None and seg_end is not None:
                 occ_ts = occ.get("timestamp_ms", -1)
                 if occ_ts is None:
                     occ_ts = -1
@@ -265,15 +266,14 @@ def correct_text(
     if not variants:
         return "", "", CorrectionInfo(method="none", changed=False)
 
-    raw_text = variants[0][0]
+    raw_text, raw_conf = variants[0]
 
     # Method: none
     if config.method == "none":
-        best_text, best_conf = max(variants, key=lambda v: v[1])
-        return best_text, raw_text, CorrectionInfo(
+        return raw_text, raw_text, CorrectionInfo(
             method="none",
             changed=False,
-            confidence=best_conf,
+            confidence=raw_conf,
         )
 
     t_feat = track.get("features") if isinstance(track, dict) else getattr(track, "features", {})
@@ -358,7 +358,10 @@ def correct_text(
 
         return tok
 
-    corrected = re.sub(r"\b\w+\b", _replace_token, medoid)
+    if track_lang == "en":
+        corrected = re.sub(r"\b\w+\b", _replace_token, medoid)
+    else:
+        corrected = medoid
     cleaned_final = _normalize_string(corrected)
     if not cleaned_final:
         cleaned_final = medoid
@@ -368,7 +371,12 @@ def correct_text(
     if symspell_allowed and track_lang == "en" and "allow_symspell" in track_feats:
         symspell_allowed = bool(track_feats["allow_symspell"])
 
-    if config.enable_nlp and symspell_allowed and not _is_cjk(cleaned_final):
+    nlp_policy_allowed = (
+        (not is_primary_sung_lang and track_lang == "en" and config.enable_nlp_on_secondary_en)
+        or (is_primary_sung_lang and config.enable_nlp_on_primary)
+    )
+
+    if config.enable_nlp and symspell_allowed and nlp_policy_allowed and not _is_cjk(cleaned_final):
         repaired = repair_text(
             cleaned_final,
             config=RepairConfig(

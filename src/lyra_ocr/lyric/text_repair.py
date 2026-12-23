@@ -30,6 +30,7 @@ _URL_RE = re.compile(r"(?:https?://|www\.)\S+", re.IGNORECASE)
 _TOKEN_RE = re.compile(
     rf"[{_LATIN_RANGE}]+"
     rf"(?:['\u2019\-][{_LATIN_RANGE}]+)*"
+    rf"['\u2019]?"
 )
 _LATIN_TOKEN_RE = re.compile(rf"^[{_LATIN_RANGE}]+$")
 _CJK_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]")
@@ -416,17 +417,17 @@ def repair_romaji_confusables(text: str) -> str:
 
         fixed = re.sub(
             r"([Rr])([Nn])(?=[aeiouAEIOU])",
-            lambda m: "M" if (m.group(1).isupper() and m.group(2).isupper()) else "m",
+            lambda m: "M" if m.group(1).isupper() else "m",
             tok,
         )
         fixed = re.sub(
             r"([Vv])([Vv])",
-            lambda m: "W" if (m.group(1).isupper() and m.group(2).isupper()) else "w",
+            lambda m: "W" if m.group(1).isupper() else "w",
             fixed,
         )
         fixed = re.sub(
             r"([Cc])([Ll])(?=[aeiouAEIOU])",
-            lambda m: "D" if (m.group(1).isupper() and m.group(2).isupper()) else "d",
+            lambda m: "D" if m.group(1).isupper() else "d",
             fixed,
         )
         if has_lower:
