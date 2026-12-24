@@ -209,10 +209,14 @@ def align_cues_with_audio(
                         candidate_frames = np.where(env >= threshold)[0]
                         if len(candidate_frames) > 0:
                             first_frame = int(candidate_frames[0])
-                            candidate_onset_ms = int(search_start_ms + first_frame * hop_ms)
-                            drift = abs(candidate_onset_ms - cue.start_ms)
-                            if drift <= max_drift_ms:
-                                onset_refined_ms = candidate_onset_ms
+                            # Ignore energy already active at the very start of the search
+                            # window: that is usually the tail of the previous vocal line,
+                            # not a fresh onset for this cue.
+                            if first_frame > 0:
+                                candidate_onset_ms = int(search_start_ms + first_frame * hop_ms)
+                                drift = abs(candidate_onset_ms - cue.start_ms)
+                                if drift <= max_drift_ms:
+                                    onset_refined_ms = candidate_onset_ms
 
             if abs(onset_refined_ms - cue.start_ms) <= max_drift_ms:
                 cue.start_ms = int(onset_refined_ms)

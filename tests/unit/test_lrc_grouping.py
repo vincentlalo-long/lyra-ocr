@@ -2042,7 +2042,7 @@ def test_translation_wrap_uses_primary_layer_cue_count():
     ]
 
 
-def test_synchronize_parallel_layer_timestamps_three_layers_uses_median():
+def test_synchronize_parallel_layer_timestamps_three_layers_uses_preferred_or_median():
     from lyra_ocr.lyric.layer_consolidation import synchronize_parallel_layer_timestamps
 
     cues = [
@@ -2050,11 +2050,18 @@ def test_synchronize_parallel_layer_timestamps_three_layers_uses_median():
         LyricCue(start_ms=57000, end_ms=62500, text="tsuki ga kirei", layer_id=2, lang="ja-Latn"),
         LyricCue(start_ms=57000, end_ms=62500, text="the moon is lovely", layer_id=3, lang="en"),
     ]
-    res = synchronize_parallel_layer_timestamps(cues, preferred_lang="ja")
-    assert [(c.lang, c.start_ms, c.end_ms) for c in res] == [
+    res_median = synchronize_parallel_layer_timestamps(cues)
+    assert [(c.lang, c.start_ms, c.end_ms) for c in res_median] == [
         ("ja", 57000, 62500),
         ("ja-Latn", 57000, 62500),
         ("en", 57000, 62500),
+    ]
+
+    res_pref = synchronize_parallel_layer_timestamps(cues, preferred_lang="ja")
+    assert [(c.lang, c.start_ms, c.end_ms) for c in res_pref] == [
+        ("ja", 58000, 63000),
+        ("ja-Latn", 58000, 63000),
+        ("en", 58000, 63000),
     ]
 
 
@@ -2106,5 +2113,8 @@ def test_synchronize_parallel_layer_timestamps_equal_count_no_overlap_syncs_by_i
         LyricCue(start_ms=48280, end_ms=49440, text="senbonzakura", layer_id=2, lang="ja-Latn"),
         LyricCue(start_ms=48280, end_ms=49440, text="a thousand cherry trees", layer_id=3, lang="en"),
     ]
-    res = synchronize_parallel_layer_timestamps(cues, preferred_lang="ja")
+    res = synchronize_parallel_layer_timestamps(cues)
     assert all((c.start_ms, c.end_ms) == (48280, 49440) for c in res)
+
+    res_pref = synchronize_parallel_layer_timestamps(cues, preferred_lang="ja")
+    assert all((c.start_ms, c.end_ms) == (46480, 47780) for c in res_pref)

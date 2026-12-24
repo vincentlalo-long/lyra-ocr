@@ -551,6 +551,24 @@ def synchronize_parallel_layer_timestamps(
     for lid in layer_ids:
         by_layer[lid].sort(key=lambda i: (cues[i].start_ms, cues[i].end_ms, i))
 
+    def _pick_target_span(result: list[LyricCue], group: list[int], pref: str) -> tuple[int, int]:
+        if pref:
+            pref_matches = [
+                i for i in group if (result[i].lang or "").lower() == pref
+            ]
+            if len(pref_matches) == 1:
+                anchor = result[pref_matches[0]]
+                return anchor.start_ms, max(anchor.start_ms + 300, anchor.end_ms)
+        starts = sorted(result[i].start_ms for i in group)
+        ends = sorted(result[i].end_ms for i in group)
+        if len(group) >= 3:
+            target_start = starts[len(starts) // 2]
+            target_end = ends[len(ends) // 2]
+        else:
+            target_start = starts[0]
+            target_end = max(target_start + 300, ends[0])
+        return target_start, max(target_start + 300, target_end)
+
     # Fast exact path: when every layer has the exact same cue count and every
     # index-aligned row falls within max_delta_ms, sync all rows directly by index.
     # This handles fast-scrolling karaoke lines whose OCR boxes briefly drift apart
@@ -571,23 +589,7 @@ def synchronize_parallel_layer_timestamps(
                 pref = ""
             result = [c for c in cues]
             for row in rows:
-                starts = sorted(result[i].start_ms for i in row)
-                ends = sorted(result[i].end_ms for i in row)
-                if len(row) >= 3:
-                    target_start = starts[len(starts) // 2]
-                    target_end = ends[len(ends) // 2]
-                else:
-                    pref_matches = [
-                        i for i in row if pref and (result[i].lang or "").lower() == pref
-                    ]
-                    if len(pref_matches) == 1:
-                        anchor = result[pref_matches[0]]
-                        target_start = anchor.start_ms
-                        target_end = anchor.end_ms
-                    else:
-                        target_start = starts[0]
-                        target_end = max(target_start + 300, ends[0])
-                target_end = max(target_start + 300, target_end)
+                target_start, target_end = _pick_target_span(result, row, pref)
                 for i in row:
                     c = result[i]
                     if c.start_ms != target_start or c.end_ms != target_end:
@@ -676,25 +678,7 @@ def synchronize_parallel_layer_timestamps(
 
     result = [c for c in cues]
     for comp in valid_comps:
-        starts = sorted(result[i].start_ms for i in comp)
-        ends = sorted(result[i].end_ms for i in comp)
-
-        if len(comp) >= 3:
-            target_start = starts[len(starts) // 2]
-            target_end = ends[len(ends) // 2]
-        else:
-            pref_matches = [
-                i for i in comp if pref and (result[i].lang or "").lower() == pref
-            ]
-            if len(pref_matches) == 1:
-                anchor = result[pref_matches[0]]
-                target_start = anchor.start_ms
-                target_end = anchor.end_ms
-            else:
-                target_start = starts[0]
-                target_end = max(target_start + 300, ends[0])
-
-        target_end = max(target_start + 300, target_end)
+        target_start, target_end = _pick_target_span(result, comp, pref)
 
         # Ensure snapping does not invert order with neighbors in any layer
         safe = True

@@ -278,4 +278,23 @@ def test_clamp_cue_words_clears_asr_flags_when_dropping_words():
     assert collapsed_cue.qa_flags == ["custom_flag"]
 
 
+def test_align_cues_with_audio_ignores_energy_already_active_at_window_start():
+    sr = 16000
+    audio = np.zeros(sr * 6, dtype=np.float32)
+    # Previous vocal line tail is still active right at 1000ms..4000ms
+    audio[sr * 1 : sr * 4] = _generate_tone(600.0, 3.0, sr=sr, amp=0.5)
+
+    # Cue OCR start is 3000ms -> search window [2000ms, 4000ms] starts mid-energy (first_frame == 0)
+    cue = LyricCue(start_ms=3000, end_ms=5000, text="next line", layer_id=1)
+    aligned = align_cues_with_audio(
+        [cue],
+        audio,
+        sample_rate=sr,
+        window_pad_ms=1000,
+        max_drift_ms=1200,
+        is_isolated_vocals=True,
+    )
+    assert aligned[0].start_ms == 3000
+
+
 
