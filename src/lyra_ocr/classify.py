@@ -835,8 +835,13 @@ def classify_track(
     # Rule 6b: Isolated single-observation text.
     # A real subtitle/lyric line persists across several sampled frames; a
     # one-frame detection is background noise or transient scene text, unless
-    # it is a full multi-word phrase within the lyric reading zone.
+    # it is a full multi-word phrase within the lyric reading zone (and not
+    # outside confirmed lyric layers when the video already has lyric layers).
     if len(track.occurrences) <= 1 and n_text_changes == 0 and not is_corner:
+        has_confirmed_lyric_layer = any(
+            (t.features or {}).get("layer_kind") == "lyric"
+            for t in (all_tracks or ())
+        )
         if (
             word_count >= cfg.single_frame_min_words
             and in_reading_zone
@@ -844,6 +849,16 @@ def classify_track(
             and has_text
             and not only_intro_outro
         ):
+            if has_confirmed_lyric_layer and not in_lyric_layer:
+                res = ClassificationResult(
+                    label="non_lyric",
+                    confidence=0.65,
+                    reason="Single-frame sparse text outside confirmed lyric layers",
+                    decision="review",
+                    qa_flags=["single_frame_outside_lyric_layer"],
+                )
+                track.classification = res
+                return res
             res = ClassificationResult(
                 label="lyric",
                 confidence=0.85,

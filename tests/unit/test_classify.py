@@ -108,6 +108,56 @@ def test_classify_intro_title_card():
     assert "title" in result.reason.lower() or "intro" in result.reason.lower()
 
 
+def test_classify_rule6b_routes_single_frame_sparse_text_outside_lyric_layer_to_review():
+    from lyra_ocr.classify import classify_track
+
+    lyric_layer_track = create_mock_track(
+        track_id=1,
+        start_ms=30000,
+        end_ms=33000,
+        texts=["君ノ声モ届カナイヨ", "君ノ声モ届カナイヨ"],
+        bbox=[300, 10, 900, 50],
+        video_duration_ms=200000,
+    )
+    lyric_layer_track.features["layer_kind"] = "lyric"
+    lyric_layer_track.features["layer_id"] = 1
+
+    sparse_scene_text = create_mock_track(
+        track_id=2,
+        start_ms=64000,
+        end_ms=64000,
+        texts=["るうほくるみ"],
+        bbox=[447, 258, 666, 325],
+        video_duration_ms=200000,
+    )
+    sparse_scene_text.features["layer_kind"] = "sparse"
+    sparse_scene_text.features["layer_id"] = 10
+
+    res = classify_track(
+        sparse_scene_text,
+        video_duration_ms=200000,
+        frame_width=1920,
+        frame_height=1080,
+        sample_interval_ms=1000,
+        all_tracks=[lyric_layer_track, sparse_scene_text],
+    )
+    assert res.label == "non_lyric"
+    assert res.decision == "review"
+    assert "single_frame_outside_lyric_layer" in res.qa_flags
+
+    # Without any confirmed lyric layers, standalone single-frame phrase still accepts.
+    solo_res = classify_track(
+        sparse_scene_text,
+        video_duration_ms=200000,
+        frame_width=1920,
+        frame_height=1080,
+        sample_interval_ms=1000,
+        all_tracks=[sparse_scene_text],
+    )
+    assert solo_res.label == "lyric"
+    assert solo_res.decision == "accept"
+
+
 def test_classify_opening_lyric_line_is_not_an_intro_card():
     """A turnover-split track can start at t=0; position alone must not reject it.
 
