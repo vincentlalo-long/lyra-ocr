@@ -24,6 +24,7 @@ __all__ = [
     "consolidate_language_layers",
     "merge_duplicate_layers",
     "share_solitary_cross_layer_cues",
+    "synchronize_parallel_layer_timestamps",
 ]
 
 
@@ -518,3 +519,200 @@ def share_solitary_cross_layer_cues(
     combined = list(cues) + added
     combined.sort(key=_cue_sort_key)
     return combined
+
+
+def synchronize_parallel_layer_timestamps(
+    cues: list[LyricCue],
+    *,
+    max_delta_ms: int = 3000,
+    min_overlap_ratio: float = 0.35,
+    preferred_lang: str | None = None,
+) -> list[LyricCue]:
+    """Snap strictly 1-to-1 parallel cues across layers to a shared timestamp.
+
+    Uses mutual best temporal overlap between distinct layers to form connected
+    components. Only components with at most 1 cue per layer and at least 2 cues
+    total are synchronized, so 1-to-many or asymmetric cues stay untouched.
+    For 3+ layers, snaps to the exact median start_ms/end_ms; for 2 layers,
+    prefers ``preferred_lang`` when present, otherwise uses the earlier start_ms.
+    """
+    if not cues:
+        return cues
+
+    by_layer: dict[Any, list[int]] = defaultdict(list)
+    for idx, cue in enumerate(cues):
+        if cue.layer_id is not None:
+            by_layer[cue.layer_id].append(idx)
+
+    layer_ids = list(by_layer.keys())
+    if len(layer_ids) < 2:
+        return cues
+
+    for lid in layer_ids:
+        by_layer[lid].sort(key=lambda i: (cues[i].start_ms, cues[i].end_ms, i))
+
+    # Fast exact path: when every layer has the exact same cue count and every
+    # index-aligned row falls within max_delta_ms, sync all rows directly by index.
+    # This handles fast-scrolling karaoke lines whose OCR boxes briefly drift apart
+    # with little/no temporal overlap.
+    counts = {len(by_layer[lid]) for lid in layer_ids}
+    if len(counts) == 1:
+        n_rows = next(iter(counts))
+        rows: list[list[int]] = [
+            [by_layer[lid][r] for lid in layer_ids] for r in range(n_rows)
+        ]
+        if all(
+            (max(cues[i].start_ms for i in row) - min(cues[i].start_ms for i in row))
+            <= max_delta_ms
+            for row in rows
+        ):
+            pref = (preferred_lang or "").strip().lower()
+            if pref == "auto":
+                pref = ""
+            result = [c for c in cues]
+            for row in rows:
+                starts = sorted(result[i].start_ms for i in row)
+                ends = sorted(result[i].end_ms for i in row)
+                if len(row) >= 3:
+                    target_start = starts[len(starts) // 2]
+                    target_end = ends[len(ends) // 2]
+                else:
+                    pref_matches = [
+                        i for i in row if pref and (result[i].lang or "").lower() == pref
+                    ]
+                    if len(pref_matches) == 1:
+                        anchor = result[pref_matches[0]]
+                        target_start = anchor.start_ms
+                        target_end = anchor.end_ms
+                    else:
+                        target_start = starts[0]
+                        target_end = max(target_start + 300, ends[0])
+                target_end = max(target_start + 300, target_end)
+                for i in row:
+                    c = result[i]
+                    if c.start_ms != target_start or c.end_ms != target_end:
+                        result[i] = replace(c, start_ms=target_start, end_ms=target_end)
+            result.sort(key=_cue_sort_key)
+            return result
+
+    # Build neighbor index map for monotonic ordering safety checks
+    neighbors: dict[int, tuple[int | None, int | None]] = {}
+    for lid in layer_ids:
+        idxs = by_layer[lid]
+        for pos, idx in enumerate(idxs):
+            prev_idx = idxs[pos - 1] if pos > 0 else None
+            next_idx = idxs[pos + 1] if pos + 1 < len(idxs) else None
+            neighbors[idx] = (prev_idx, next_idx)
+
+    def _pair_score(i: int, j: int) -> tuple[int, int] | None:
+        a = cues[i]
+        b = cues[j]
+        if abs(a.start_ms - b.start_ms) > max_delta_ms:
+            return None
+        overlap = min(a.end_ms, b.end_ms) - max(a.start_ms, b.start_ms)
+        if overlap <= 0:
+            return None
+        min_dur = max(1, min(a.end_ms - a.start_ms, b.end_ms - b.start_ms))
+        if (overlap / min_dur) < min_overlap_ratio:
+            return None
+        return (overlap, -abs(a.start_ms - b.start_ms))
+
+    # For each cue and each other layer, find its best overlapping match
+    best_match: dict[tuple[int, Any], int] = {}
+    for lid_a in layer_ids:
+        for i in by_layer[lid_a]:
+            for lid_b in layer_ids:
+                if lid_b == lid_a:
+                    continue
+                best_j = None
+                best_sc: tuple[int, int] | None = None
+                for j in by_layer[lid_b]:
+                    sc = _pair_score(i, j)
+                    if sc is not None and (best_sc is None or sc > best_sc):
+                        best_sc = sc
+                        best_j = j
+                if best_j is not None:
+                    best_match[(i, lid_b)] = best_j
+
+    # Union-Find over mutual best matches only
+    parent = {i: i for i in range(len(cues))}
+
+    def find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def union(a: int, b: int) -> None:
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            parent[rb] = ra
+
+    for (i, lid_b), j in best_match.items():
+        lid_a = cues[i].layer_id
+        if best_match.get((j, lid_a)) == i:
+            union(i, j)
+
+    components: dict[int, list[int]] = defaultdict(list)
+    for lid in layer_ids:
+        for i in by_layer[lid]:
+            components[find(i)].append(i)
+
+    # Filter strictly 1-to-1 components and sort chronologically
+    valid_comps: list[list[int]] = []
+    for comp in components.values():
+        if len(comp) < 2:
+            continue
+        seen_layers = {cues[i].layer_id for i in comp}
+        if len(seen_layers) != len(comp):
+            continue
+        valid_comps.append(comp)
+
+    valid_comps.sort(key=lambda comp: min(cues[i].start_ms for i in comp))
+
+    pref = (preferred_lang or "").strip().lower()
+    if pref == "auto":
+        pref = ""
+
+    result = [c for c in cues]
+    for comp in valid_comps:
+        starts = sorted(result[i].start_ms for i in comp)
+        ends = sorted(result[i].end_ms for i in comp)
+
+        if len(comp) >= 3:
+            target_start = starts[len(starts) // 2]
+            target_end = ends[len(ends) // 2]
+        else:
+            pref_matches = [
+                i for i in comp if pref and (result[i].lang or "").lower() == pref
+            ]
+            if len(pref_matches) == 1:
+                anchor = result[pref_matches[0]]
+                target_start = anchor.start_ms
+                target_end = anchor.end_ms
+            else:
+                target_start = starts[0]
+                target_end = max(target_start + 300, ends[0])
+
+        target_end = max(target_start + 300, target_end)
+
+        # Ensure snapping does not invert order with neighbors in any layer
+        safe = True
+        for i in comp:
+            prev_idx, next_idx = neighbors.get(i, (None, None))
+            if prev_idx is not None and result[prev_idx].start_ms > target_start:
+                safe = False
+                break
+            if next_idx is not None and result[next_idx].start_ms < target_start:
+                safe = False
+                break
+        if not safe:
+            continue
+
+        for i in comp:
+            c = result[i]
+            if c.start_ms != target_start or c.end_ms != target_end:
+                result[i] = replace(c, start_ms=target_start, end_ms=target_end)
+
+    result.sort(key=_cue_sort_key)
+    return result

@@ -50,6 +50,7 @@ from lyra_ocr.lyric.grouping import (
     dedupe_and_group,
     merge_duplicate_layers,
     share_solitary_cross_layer_cues,
+    synchronize_parallel_layer_timestamps,
 )
 
 from lyra_ocr.lyric.models import CorrectionConfig, LrcMetadata, LyricCue, ReferenceConfig
@@ -1932,7 +1933,8 @@ def build_lrc_from_artifacts(
     if not n_reference_matches and not n_reference_gap_fills:
         reference_source = ""
 
-    # 7. Export LRC and write the exact exported cue list to .cues.json
+    # 7. Synchronize 1-to-1 parallel cue timestamps across layers, export LRC, and save .cues.json
+    cues = synchronize_parallel_layer_timestamps(cues, preferred_lang=vocal_lang)
     eff_preferred_lang = vocal_lang or "auto"
     export_res = write_lrc_layers(
         out_path,

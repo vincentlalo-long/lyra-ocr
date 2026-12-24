@@ -21,6 +21,7 @@ from lyra_ocr.lyric.layer_consolidation import (
     consolidate_language_layers,
     merge_duplicate_layers,
     share_solitary_cross_layer_cues,
+    synchronize_parallel_layer_timestamps,
 )
 from lyra_ocr.lyric.models import LyricCue, _word_timing_fits_span
 from lyra_ocr.track import string_similarity
@@ -31,6 +32,7 @@ __all__ = [
     "merge_duplicate_layers",
     "resolve_simultaneous_multiline_cues",
     "share_solitary_cross_layer_cues",
+    "synchronize_parallel_layer_timestamps",
 ]
 
 
