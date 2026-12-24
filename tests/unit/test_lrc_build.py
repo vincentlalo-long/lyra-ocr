@@ -1524,7 +1524,7 @@ def test_filter_boundary_unvoiced_and_distractor_cues_strips_silent_intro_outro_
     assert len(skipped) == 4
     assert all(item["reason"] == "boundary_unvoiced_or_credit" for item in skipped)
 
-    # Also verify ASR-only boundary gate when vocal_profile is None
+    # Verify ASR-only boundary miss (when vocal_profile is None) flags review instead of deleting
     cues_asr_only = [
         LyricCue(start_ms=5000, end_ms=9000, text="Unvoiced by ASR gate", ocr_confidence=0.98, source_track_ids=[10]),
         LyricCue(start_ms=22000, end_ms=26000, text="Sung opening line", ocr_confidence=0.98, source_track_ids=[11]),
@@ -1540,9 +1540,11 @@ def test_filter_boundary_unvoiced_and_distractor_cues_strips_silent_intro_outro_
         vocal_profile=None,
         include_review=False,
     )
-    assert [c.text for c in kept_asr] == ["Sung opening line"]
-    assert len(skipped_asr) == 1
-    assert skipped_asr[0]["reason"] == "boundary_unvoiced_or_credit"
+    assert [c.text for c in kept_asr] == ["Unvoiced by ASR gate", "Sung opening line"]
+    assert skipped_asr == []
+    assert kept_asr[0].review_required is True
+    assert "boundary_unvoiced_or_credit" in kept_asr[0].qa_flags
+    assert kept_asr[1].review_required is False
 
 
 def test_filter_boundary_keeps_outro_lyric_when_vad_active_even_if_asr_ends_early():
