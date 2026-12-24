@@ -86,3 +86,47 @@ def test_download_with_retry_does_not_retry_value_error_and_propagates_meta(tmp_
     assert p == vid_file
     assert meta_out["title"] == "Song Title"
     assert meta_out["duration"] == 210
+
+
+def test_download_video_uses_optional_cookie_env_vars(tmp_path: Path, monkeypatch):
+    captured_options = {}
+
+    class FakeYoutubeDL:
+        def __init__(self, options):
+            captured_options.clear()
+            captured_options.update(options)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc_val, exc_tb):
+            pass
+
+        def extract_info(self, url, download=True):
+            return {"id": "xyz", "title": "Cookie Test"}
+
+        def prepare_filename(self, info):
+            p = tmp_path / "Cookie_Test [xyz].mp4"
+            p.write_bytes(b"dummy")
+            return str(p)
+
+    cookie_file = tmp_path / "cookies.txt"
+    cookie_file.write_text("# Netscape HTTP Cookie File\n", encoding="utf-8")
+
+    monkeypatch.setenv("LYRA_YTDLP_COOKIES_FILE", str(cookie_file))
+    monkeypatch.delenv("LYRA_YTDLP_COOKIES_FROM_BROWSER", raising=False)
+    with patch("yt_dlp.YoutubeDL", FakeYoutubeDL):
+        download_video("https://youtube.com/watch?v=xyz", str(tmp_path))
+    assert captured_options.get("cookiefile") == str(cookie_file)
+    assert "cookiesfrombrowser" not in captured_options
+
+    monkeypatch.delenv("LYRA_YTDLP_COOKIES_FILE", raising=False)
+    monkeypatch.setenv("LYRA_YTDLP_COOKIES_FROM_BROWSER", "firefox")
+    with patch("yt_dlp.YoutubeDL", FakeYoutubeDL):
+        download_video("https://youtube.com/watch?v=xyz", str(tmp_path))
+    assert captured_options.get("cookiesfrombrowser") == ("firefox",)
+    assert "cookiefile" not in captured_options
+
+    monkeypatch.setenv("LYRA_YTDLP_COOKIES_FILE", str(tmp_path / "missing.txt"))
+    with pytest.raises(FileNotFoundError, match="LYRA_YTDLP_COOKIES_FILE"):
+        download_video("https://youtube.com/watch?v=xyz", str(tmp_path))

@@ -88,6 +88,20 @@ def download_video(
     if not shutil.which("deno") and shutil.which("node"):
         options["js_runtimes"] = {"node": {}}
 
+    cookies_file = os.environ.get("LYRA_YTDLP_COOKIES_FILE", "").strip()
+    cookies_browser = os.environ.get("LYRA_YTDLP_COOKIES_FROM_BROWSER", "").strip()
+    if cookies_file:
+        cookie_path = Path(os.path.expanduser(cookies_file))
+        if not cookie_path.is_file():
+            raise FileNotFoundError(
+                f"LYRA_YTDLP_COOKIES_FILE does not exist: {cookie_path}"
+            )
+        options["cookiefile"] = str(cookie_path)
+    elif cookies_browser:
+        parts = tuple(p for p in cookies_browser.split(":", 1) if p)
+        if parts:
+            options["cookiesfrombrowser"] = parts
+
     emit({"stage": "resolving", "message": "Reading YouTube video information"})
     with yt_dlp.YoutubeDL(options) as ydl:
         info = ydl.extract_info(url, download=True)
