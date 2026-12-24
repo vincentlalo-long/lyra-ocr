@@ -97,6 +97,49 @@ def test_refine_timings_with_mock_scan(tmp_path: Path):
     assert refined[0].end_ms == 2840
 
 
+def test_refine_timings_uses_contiguous_run_around_peak(tmp_path: Path):
+    import cv2
+
+    video_path = tmp_path / "vid.mp4"
+    video_path.write_bytes(b"data")
+
+    match_frame = np.zeros((100, 200, 3), dtype=np.uint8)
+    match_frame[20:40, 20:40] = 255
+    no_match_frame = np.zeros((100, 200, 3), dtype=np.uint8)
+    cv2.imwrite(str(tmp_path / "frame_0.jpg"), match_frame)
+
+    (tmp_path / "frame_index.json").write_text(
+        json.dumps({"0": {"image_path": "frame_0.jpg", "timestamp_ms": 2000}}),
+        encoding="utf-8",
+    )
+    (tmp_path / "tracks.json").write_text(
+        json.dumps({"tracks": [{"track_id": 1, "occurrences": [{"frame_id": 0, "confidence": 0.99, "bbox": [20, 20, 40, 40]}]}]}),
+        encoding="utf-8",
+    )
+    cue = LyricCue(start_ms=2000, end_ms=4000, text="TEST", source_track_ids=[1], bbox=[20, 20, 40, 40])
+
+    # A stray matching frame at 600ms separated by a gap must NOT pull start_ms back to 600ms.
+    mock_packets = [
+        FramePacket(frame_id=1, timestamp_ms=600, pts_time=0.6, image_path="", image_bgr=match_frame, jpeg_bytes=b"", pts_source=""),
+        FramePacket(frame_id=2, timestamp_ms=1000, pts_time=1.0, image_path="", image_bgr=no_match_frame, jpeg_bytes=b"", pts_source=""),
+        FramePacket(frame_id=3, timestamp_ms=1900, pts_time=1.9, image_path="", image_bgr=match_frame, jpeg_bytes=b"", pts_source=""),
+        FramePacket(frame_id=4, timestamp_ms=3800, pts_time=3.8, image_path="", image_bgr=match_frame, jpeg_bytes=b"", pts_source=""),
+        FramePacket(frame_id=5, timestamp_ms=4100, pts_time=4.1, image_path="", image_bgr=no_match_frame, jpeg_bytes=b"", pts_source=""),
+    ]
+    with patch("lyra_ocr.lyric.timing.iter_sampled_frames", return_value=iter(mock_packets)):
+        refined = refine_timings(
+            [cue],
+            str(video_path),
+            {"probe": {"duration": 10.0, "width": 200, "height": 100}},
+            str(tmp_path),
+            fps=25.0,
+            window_ms=1500,
+            enabled=True,
+        )
+    assert refined[0].start_ms == 1900
+    assert refined[0].end_ms == 3840
+
+
 def test_refine_timings_scopes_occurrence_window_and_clamps_inward_shrinkage(tmp_path: Path):
     import cv2
 

@@ -197,10 +197,35 @@ def refine_timings(
             if scores:
                 max_score = max(s for _, s in scores)
                 threshold = max(0.70, 0.90 * max_score)
-                matching = [t for t, s in scores if s >= threshold]
-                if matching:
-                    visual_start = matching[0]
-                    visual_end = matching[-1]
+                # Collect contiguous runs where score >= threshold and pick the run
+                # that best overlaps [cue.start_ms, cue.end_ms] so unrelated
+                # high-similarity background frames cannot pull start/end across gaps.
+                runs: list[tuple[int, int]] = []
+                i = 0
+                n = len(scores)
+                while i < n:
+                    if scores[i][1] >= threshold:
+                        lo = i
+                        while i + 1 < n and scores[i + 1][1] >= threshold:
+                            i += 1
+                        runs.append((lo, i))
+                    i += 1
+                if runs:
+                    cue_mid = (cue.start_ms + cue.end_ms) / 2.0
+
+                    def _run_key(run: tuple[int, int]) -> tuple[int, float, int, float]:
+                        lo, hi = run
+                        r_start = scores[lo][0]
+                        r_end = scores[hi][0] + frame_interval_ms
+                        overlap = max(0, min(r_end, cue.end_ms) - max(r_start, cue.start_ms))
+                        run_max = max(scores[k][1] for k in range(lo, hi + 1))
+                        run_len = hi - lo + 1
+                        run_mid = (r_start + r_end) / 2.0
+                        return (overlap, run_max, run_len, -abs(run_mid - cue_mid))
+
+                    lo, hi = max(runs, key=_run_key)
+                    visual_start = scores[lo][0]
+                    visual_end = scores[hi][0]
                     if cue.end_ms - cue.start_ms > 2000:
                         visual_start = min(visual_start, cue.start_ms + 1200)
                         visual_end = max(visual_end, cue.end_ms - 1200)
