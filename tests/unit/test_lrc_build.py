@@ -1545,6 +1545,44 @@ def test_filter_boundary_unvoiced_and_distractor_cues_strips_silent_intro_outro_
     assert skipped_asr[0]["reason"] == "boundary_unvoiced_or_credit"
 
 
+def test_filter_boundary_keeps_outro_lyric_when_vad_active_even_if_asr_ends_early():
+    from lyra_ocr.audio.asr import ASRSegment, ASRTranscript, ASRWord
+    from lyra_ocr.lyric.build import filter_boundary_unvoiced_and_distractor_cues
+    from lyra_ocr.lyric.models import LyricCue
+
+    duration_ms = 254000
+    vocal_profile = np.zeros(5080, dtype=np.float32)
+    vocal_profile[4640:4820] = 0.95  # 232000..241000ms active singing
+
+    # Dense ASR stops early at 229000ms (missed the final chorus lines)
+    asr_transcript = ASRTranscript(
+        language="ja",
+        segments=[
+            ASRSegment(f"seg {i}", 30000 + i * 10000, 35000 + i * 10000, [ASRWord("a", 30000 + i * 10000, 31000 + i * 10000)])
+            for i in range(10)
+        ]
+        + [ASRSegment("last", 220000, 229000, [ASRWord("last", 220000, 229000)])],
+    )
+    cues = [
+        LyricCue(start_ms=232000, end_ms=234000, text="時間のループへと", ocr_confidence=0.98, source_track_ids=[120]),
+        LyricCue(start_ms=238000, end_ms=241000, text="孤独の観測者", ocr_confidence=0.98, source_track_ids=[126]),
+        LyricCue(start_ms=247000, end_ms=253000, text="Some Silent Credit", ocr_confidence=0.98, source_track_ids=[132]),
+    ]
+    skipped: list[dict] = []
+    kept = filter_boundary_unvoiced_and_distractor_cues(
+        cues,
+        skipped,
+        duration_ms=duration_ms,
+        title="Hacking to the Gate",
+        artist="Itou Kanako",
+        asr_transcript=asr_transcript,
+        vocal_profile=vocal_profile,
+        include_review=False,
+    )
+    assert [c.text for c in kept] == ["時間のループへと", "孤独の観測者"]
+    assert [s["text"] for s in skipped] == ["Some Silent Credit"]
+
+
 def test_filter_boundary_unvoiced_and_distractor_cues_preserves_sung_title_token():
     from lyra_ocr.audio.asr import ASRSegment, ASRTranscript, ASRWord
     from lyra_ocr.lyric.build import filter_boundary_unvoiced_and_distractor_cues

@@ -816,7 +816,10 @@ def filter_boundary_unvoiced_and_distractor_cues(
         is_title_frag_rejected = is_title_frag and not (vad_active or asr_active)
         is_distractor = is_credit_distractor or is_title_frag_rejected
 
-        if is_distractor or is_vad_unvoiced or is_asr_unvoiced:
+        # When Demucs/VAD confirms vocals are active, do not let a truncated
+        # ASR transcript unilaterally drop valid OCR lyrics in the intro/outro.
+        audio_unvoiced = is_vad_unvoiced or (is_asr_unvoiced and not has_vocal_check)
+        if is_distractor or audio_unvoiced:
             if "boundary_unvoiced_or_credit" not in cue.qa_flags:
                 cue.qa_flags = list(cue.qa_flags) + ["boundary_unvoiced_or_credit"]
             if include_review and not is_distractor:
