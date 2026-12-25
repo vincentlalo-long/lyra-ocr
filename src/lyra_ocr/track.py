@@ -9,6 +9,8 @@ from __future__ import annotations
 import difflib
 import math
 import re
+import unicodedata
+from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
@@ -399,6 +401,149 @@ def consolidate_track_segments(
     return work
 
 
+def _canonical_alnum(text: str) -> str:
+    """Accent-stripped, lowercase alphanumeric/CJK key for distinguishing real text changes from jitter."""
+    decomposed = unicodedata.normalize("NFKD", text or "")
+    stripped = "".join(ch for ch in decomposed if not unicodedata.combining(ch))
+    return "".join(ch.lower() for ch in stripped if ch.isalnum())
+
+
+def _levenshtein(a: str, b: str) -> int:
+    if a == b:
+        return 0
+    if len(a) < len(b):
+        a, b = b, a
+    if not b:
+        return len(a)
+    prev = list(range(len(b) + 1))
+    for i, ca in enumerate(a, 1):
+        curr = [i]
+        for j, cb in enumerate(b, 1):
+            curr.append(min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + (ca != cb)))
+        prev = curr
+    return prev[-1]
+
+
+def _is_ocr_confusable_delta(a: str, b: str) -> bool:
+    """Return True when two canonical keys only differ by <=1 edit after common 2-char OCR confusables."""
+    def _fold(s: str) -> str:
+        return s.replace("rn", "m").replace("cl", "d").replace("vv", "w").replace("ii", "u")
+
+    return _levenshtein(_fold(a), _fold(b)) <= 1
+
+
+def split_sustained_segment_transitions(
+    segments: list[dict[str, Any]],
+    occurrences: list[dict[str, Any]],
+    *,
+    min_run_occurrences: int = 2,
+    min_run_confidence: float = 0.90,
+    min_edit_distance: int = 2,
+) -> list[dict[str, Any]]:
+    """Split segments that absorbed a clean, sustained transition between similar distinct lines.
+
+    Example: "I Am Falling" (3 frames, conf 0.97) -> "I Am Fading" (3 frames, conf 0.97)
+    scores SequenceMatcher similarity 0.87 >= 0.85, so raw tracking keeps both in one
+    segment. Single-char jitter, whitespace/diacritic drift, confusables (rn/m), and
+    alternating A->B->A flickers stay merged.
+    """
+    if not segments or not occurrences:
+        return [dict(s) for s in segments]
+
+    sorted_occs = sorted(
+        (o for o in occurrences if isinstance(o, dict)),
+        key=lambda o: (int(o.get("timestamp_ms", 0)), int(o.get("frame_id", 0))),
+    )
+    if len(sorted_occs) < 2 * min_run_occurrences:
+        return [dict(s) for s in segments]
+
+    out: list[dict[str, Any]] = []
+    for seg in segments:
+        s_start = int(seg.get("start_ms", 0))
+        s_end = int(seg.get("end_ms", s_start))
+        seg_occs = [
+            o for o in sorted_occs
+            if s_start <= int(o.get("timestamp_ms", -1)) <= s_end
+        ]
+        if len(seg_occs) < 2 * min_run_occurrences:
+            out.append(dict(seg))
+            continue
+
+        runs: list[dict[str, Any]] = []
+        for o in seg_occs:
+            text = str(o.get("text_norm") or o.get("text_raw") or "")
+            key = _canonical_alnum(text)
+            if runs and runs[-1]["key"] == key:
+                runs[-1]["occs"].append(o)
+            else:
+                runs.append({"key": key, "occs": [o]})
+
+        sustained_indices: list[int] = []
+        for idx, run in enumerate(runs):
+            if not run["key"] or len(run["occs"]) < min_run_occurrences:
+                continue
+            avg_c = sum(float(o.get("confidence", 0.0) or 0.0) for o in run["occs"]) / len(run["occs"])
+            if avg_c >= min_run_confidence:
+                sustained_indices.append(idx)
+
+        if len(sustained_indices) < 2:
+            out.append(dict(seg))
+            continue
+
+        split_run_indices: list[int] = []
+        cur_key = runs[sustained_indices[0]]["key"]
+        for pos, r_idx in enumerate(sustained_indices[1:], start=1):
+            nxt_key = runs[r_idx]["key"]
+            if nxt_key == cur_key:
+                continue
+            if _levenshtein(cur_key, nxt_key) < min_edit_distance or _is_ocr_confusable_delta(cur_key, nxt_key):
+                continue
+            # Reject flickering A -> B -> A overlays where the previous key reappears later.
+            later_keys = {runs[j]["key"] for j in sustained_indices[pos + 1 :]}
+            if cur_key in later_keys:
+                continue
+            split_run_indices.append(r_idx)
+            cur_key = nxt_key
+
+        if not split_run_indices:
+            out.append(dict(seg))
+            continue
+
+        boundaries = [0] + split_run_indices + [len(runs)]
+        for b_start, b_end in zip(boundaries, boundaries[1:]):
+            sub_occs = [o for r in runs[b_start:b_end] for o in r["occs"]]
+            if not sub_occs:
+                continue
+            texts = [str(o.get("text_norm") or o.get("text_raw") or "").strip() for o in sub_occs]
+            non_empty = [t for t in texts if t]
+            if non_empty:
+                counts = Counter(non_empty)
+                conf_by_text: dict[str, list[float]] = {}
+                for o, t in zip(sub_occs, texts):
+                    if t:
+                        conf_by_text.setdefault(t, []).append(float(o.get("confidence", 0.0) or 0.0))
+                best_text = max(
+                    counts.keys(),
+                    key=lambda t: (counts[t], sum(conf_by_text[t]) / len(conf_by_text[t]), len(t)),
+                )
+            else:
+                best_text = str(seg.get("text", ""))
+            avg_conf = sum(float(o.get("confidence", 0.0) or 0.0) for o in sub_occs) / len(sub_occs)
+            out.append({
+                "segment_id": len(out),
+                "start_ms": int(sub_occs[0].get("timestamp_ms", s_start)),
+                "end_ms": int(sub_occs[-1].get("timestamp_ms", s_end)),
+                "text": best_text,
+                "confidence": round(avg_conf, 4),
+                "num_occurrences": len(sub_occs),
+            })
+
+    if len(out) != len(segments):
+        for idx, s in enumerate(out):
+            s["segment_id"] = idx
+    return out
+
+
 def _merge_occurrences(dst: TextTrack, src: TextTrack) -> None:
     combined = sorted(
         dst.occurrences + src.occurrences,
@@ -460,9 +605,20 @@ def _merge_occurrences(dst: TextTrack, src: TextTrack) -> None:
                 )
             )
 
-    if len(dst.segments) >= 2:
-        consolidated = consolidate_track_segments([s.to_dict() for s in dst.segments])
-        if len(consolidated) != len(dst.segments):
+    if dst.segments:
+        seg_dicts = [s.to_dict() for s in dst.segments]
+        seg_dicts = split_sustained_segment_transitions(
+            seg_dicts,
+            [o.to_dict() for o in dst.occurrences],
+        )
+        if len(seg_dicts) >= 2:
+            seg_dicts = consolidate_track_segments(seg_dicts)
+        if len(seg_dicts) != len(dst.segments) or any(
+            seg_dicts[i]["text"] != dst.segments[i].text
+            or int(seg_dicts[i]["start_ms"]) != dst.segments[i].start_ms
+            or int(seg_dicts[i]["end_ms"]) != dst.segments[i].end_ms
+            for i in range(len(seg_dicts))
+        ):
             dst.segments = [
                 TextSegment(
                     segment_id=idx,
@@ -472,7 +628,7 @@ def _merge_occurrences(dst: TextTrack, src: TextTrack) -> None:
                     confidence=float(s["confidence"]),
                     num_occurrences=int(s["num_occurrences"]),
                 )
-                for idx, s in enumerate(consolidated)
+                for idx, s in enumerate(seg_dicts)
             ]
             dst.n_text_changes = max(0, len(dst.segments) - 1)
 

@@ -411,3 +411,68 @@ def test_merge_fragmented_tracks_absorbs_interspersed_glyph_error_fade_into_sing
     assert len(merged) == 1
     assert len(merged[0].segments) == 1
     assert merged[0].features["dominant_text"] == "a1b2c3d4e"
+
+
+def test_split_sustained_segment_transitions_splits_similar_lines_and_skips_jitter():
+    from lyra_ocr.track import Tracker, split_sustained_segment_transitions
+
+    # Real sustained line transition with sim=0.87 >= 0.85 ("I Am Falling" -> "I Am Fading")
+    tracker = Tracker(frame_width=1920, frame_height=1080, iou_threshold=0.3, max_gap_ms=2000)
+    frames = [
+        (31000, "I Am Falling", 0.97),
+        (32000, "I Am Falling", 0.96),
+        (33000, "I Am Falling", 0.98),
+        (34000, "I Am Fading", 0.97),
+        (35000, "I Am Fading", 0.97),
+        (36000, "I Am Fading", 0.98),
+    ]
+    for fid, (ts, text, conf) in enumerate(frames):
+        tracker.update({
+            "frame_id": fid,
+            "timestamp_ms": ts,
+            "boxes": [make_box(605, 215, 1290, 420, text, conf=conf)],
+        })
+    tracks = tracker.finalize(video_duration_ms=60000)
+    assert len(tracks) == 1
+    assert [(s.start_ms, s.end_ms, s.text) for s in tracks[0].segments] == [
+        (31000, 33000, "I Am Falling"),
+        (34000, 36000, "I Am Fading"),
+    ]
+
+    # Whitespace/diacritic drift, 2-char OCR confusable (rn/m), and A->B->A flicker must stay merged.
+    seg = [{"segment_id": 0, "start_ms": 0, "end_ms": 5000, "text": "Something", "confidence": 0.96, "num_occurrences": 6}]
+    confusable_occs = [
+        {"frame_id": i, "timestamp_ms": i * 1000, "text_norm": "Something" if i < 3 else "Sornething", "confidence": 0.96}
+        for i in range(6)
+    ]
+    assert len(split_sustained_segment_transitions(seg, confusable_occs)) == 1
+
+    flicker_occs = [
+        {"frame_id": 0, "timestamp_ms": 0, "text_norm": "I Am Falling", "confidence": 0.97},
+        {"frame_id": 1, "timestamp_ms": 1000, "text_norm": "I Am Falling", "confidence": 0.97},
+        {"frame_id": 2, "timestamp_ms": 2000, "text_norm": "I Am Fading", "confidence": 0.97},
+        {"frame_id": 3, "timestamp_ms": 3000, "text_norm": "I Am Fading", "confidence": 0.97},
+        {"frame_id": 4, "timestamp_ms": 4000, "text_norm": "I Am Falling", "confidence": 0.97},
+        {"frame_id": 5, "timestamp_ms": 5000, "text_norm": "I Am Falling", "confidence": 0.97},
+    ]
+    assert len(split_sustained_segment_transitions(seg, flicker_occs)) == 1
+
+
+def test_tracker_merges_horizontally_split_same_line_detections():
+    from lyra_ocr.track import Tracker
+
+    tracker = Tracker(frame_width=1920, frame_height=1080, iou_threshold=0.3, max_gap_ms=2000)
+    # Two halves of a Japanese line separated by a 10px fullwidth space (h=48px)
+    tracker.update({
+        "frame_id": 0,
+        "timestamp_ms": 50000,
+        "boxes": [
+            make_box(704, 938, 970, 989, "辿り着いた場所", conf=0.99, script="cjk"),
+            make_box(980, 941, 1208, 988, "蘇るあの記憶", conf=1.00, script="cjk"),
+            # Far away on the same baseline (gap=430px >> 0.65*h): must stay separate
+            make_box(1640, 941, 1700, 988, "ま", conf=0.99, script="cjk"),
+        ],
+    })
+    tracks = tracker.finalize(video_duration_ms=100000)
+    texts = sorted(t.segments[0].text for t in tracks)
+    assert texts == ["ま", "辿り着いた場所 蘇るあの記憶"]

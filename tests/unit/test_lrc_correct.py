@@ -499,5 +499,22 @@ def test_correct_text_filters_occurrences_by_time_span_when_segment_id_is_none()
     assert raw == "first line"
 
 
+def test_consensus_does_not_pick_rare_truncated_fade_over_majority_full_line():
+    full = "Solo buscamos la fuerza para que ese milagro brille en este mundo"
+    truncated = "fuerza para que ese milagro brille en este mundo"
+    track = {
+        "track_id": 145,
+        "features": {"dominant_text": full, "lang": "es"},
+        "segments": [{"segment_id": 0, "start_ms": 137000, "end_ms": 143000, "text": full, "confidence": 0.9967}],
+        "occurrences": [
+            {"timestamp_ms": 137000 + i * 1000, "text_norm": full, "confidence": 0.998}
+            for i in range(6)
+        ]
+        + [{"timestamp_ms": 143000, "text_norm": truncated, "confidence": 0.9994}],
+    }
+    text, _, _ = correct_text(track, [track], CorrectionConfig(method="consensus"), segment=track["segments"][0])
+    assert text == full
+
+
 
 

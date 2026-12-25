@@ -841,6 +841,8 @@ def align_multiline_cues_with_asr(
         timings.append((start_ms, end_ms))
 
     for cue, (start_ms, end_ms) in zip(cues_group, timings):
+        cue.timing = {**cue.timing, "asr_ms": start_ms}
+        cue.timing_source = "asr"
         cue.start_ms = start_ms
         cue.end_ms = end_ms
         if "asr_aligned" not in cue.qa_flags:
@@ -996,22 +998,24 @@ def asr_has_new_prefix_onset(
             cue_prefixes.append(cjk_chars[:4])
         if len(cjk_chars) >= 3:
             cue_prefixes.append(cjk_chars[:3])
-        cue_prefixes.append(cjk_chars)
+        if len(cjk_chars) <= 4:
+            cue_prefixes.append(cjk_chars)
         if len(cjk_chars) >= 4:
-            tail_chars = cjk_chars[len(cjk_chars) // 2 :]
+            # Everything past the opening prefix (including the middle clause of a
+            # long CJK line) is a continuation, never a fresh line onset.
+            cont_start = 4 if len(cjk_chars) >= 8 else len(cjk_chars) // 2
+            tail_chars = cjk_chars[cont_start:]
             cue_continuations.append(tail_chars)
-            if len(tail_chars) >= 4:
-                cue_continuations.append(tail_chars[:4])
-                cue_continuations.append(tail_chars[-4:])
-            if len(tail_chars) >= 3:
-                cue_continuations.append(tail_chars[:3])
-                cue_continuations.append(tail_chars[-3:])
+            for sz in (3, 4):
+                if len(tail_chars) >= sz:
+                    for pos in range(len(tail_chars) - sz + 1):
+                        cue_continuations.append(tail_chars[pos : pos + sz])
         c_words = cue_clean.split()
-        if c_words:
+        if c_words and not _CJK_RE.search(c_words[0]):
             cue_prefixes.append(c_words[0])
-            if len(c_words) >= 2:
+            if len(c_words) >= 2 and not _CJK_RE.search(c_words[1]):
                 cue_prefixes.append(f"{c_words[0]} {c_words[1]}")
-                cue_prefixes.append(f"{c_words[0]}{c_words[1]}")
+            if len(c_words) >= 2:
                 _append_word_continuations(c_words, min_single_len=2, include_joined=True)
     else:
         cue_words = cue_clean.split()
@@ -1246,6 +1250,13 @@ def align_cues_words_with_asr(
             for tok, span in zip(cue_tokens, clamped_spans)
             if span is not None
         ]
+        # Only a matched opening phrase can anchor a line. Interpolated words
+        # and repeated openings elsewhere in the window are ambiguous.
+        opening = cue_norms[:2]
+        if len(opening) == 2 and all(opening) and matched_spans[0] and matched_spans[1]:
+            hits = [i for i in range(len(asr_norms) - 1) if asr_norms[i:i + 2] == opening]
+            if len(hits) == 1 and asr_tokens[hits[0]][1] == matched_spans[0][0]:
+                cue.timing = {**cue.timing, "asr_ms": matched_spans[0][0], "asr_match_ratio": match_ratio}
         if "asr_word_aligned" not in cue.qa_flags:
             cue.qa_flags = list(cue.qa_flags) + ["asr_word_aligned"]
         aligned_count += 1

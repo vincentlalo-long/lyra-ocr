@@ -176,6 +176,29 @@ def _representative(
     *,
     lang: str = "en",
 ) -> tuple[str, float]:
+    # Prevent a rare truncated fade-in/fade-out frame (e.g. 1 frame at conf=0.9994)
+    # from outvoting a full-length majority variant (e.g. 6 frames at conf=0.998).
+    counts = Counter(text for text, _ in cluster)
+    if len(counts) > 1:
+        compact_by_text = {t: _spacing_insensitive(t) for t in counts}
+        filtered: list[tuple[str, float]] = []
+        for text, conf in cluster:
+            ct = compact_by_text[text]
+            is_rare_truncated = (
+                counts[text] == 1
+                and any(
+                    other != text
+                    and counts[other] >= 2
+                    and len(compact_by_text[other]) >= len(ct) + 3
+                    and ct in compact_by_text[other]
+                    for other in counts
+                )
+            )
+            if not is_rare_truncated:
+                filtered.append((text, conf))
+        if filtered:
+            cluster = filtered
+
     def _score(item: tuple[str, float]) -> tuple[float, int]:
         text, conf = item
         quality = _variant_quality(text, vocab, quality_cache, lang=lang)

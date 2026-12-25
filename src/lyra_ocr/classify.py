@@ -53,7 +53,7 @@ CHAT_CONTENT_RE = re.compile(
 )
 
 _INTRO_CREDIT_PREFIX_RE = re.compile(
-    r"(?:^(?:anime|edition|music|lyrics?|vocal(?:s)?|illust(?:ration)?|movie|video|animation|compilation|arranged?|arrangement|mix(?:ed)?|master(?:ing|ed)?|encoded|subtitles?|translated|sub(?:bed)?|edit(?:ed)?)\s*[:\-]|(?:^|[\-\|/:]\s*)by\s+(?!(?:the|a|an|my|your|our|his|her|their|this|that|all|now|far)\b)[A-Za-z0-9_\-]+)",
+    r"(?:^(?:anime|edition|music|lyrics?|vocal(?:s)?|illust(?:ration)?|movie|video(?:\s+(?:edition|editing|editor|by|credits?))?|animation|compilation|arranged?|arrangement|mix(?:ed)?|master(?:ing|ed)?|encoded|programs?|subtitles?(?:\s+(?:languages?|editing|editor|timing|by|credits?))?|translated|sub(?:bed)?|edit(?:ed)?)\s*[:\-]|(?:^|[\-\|/:]\s*)by\s+(?!(?:the|a|an|my|your|our|his|her|their|this|that|all|now|far)\b)[A-Za-z0-9_\-]+)",
     re.IGNORECASE,
 )
 

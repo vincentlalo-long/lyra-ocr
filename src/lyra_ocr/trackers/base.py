@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import unicodedata
 from abc import ABC, abstractmethod
 from typing import Any
@@ -12,6 +13,7 @@ from lyra_ocr.track import (
     TextTrack,
     compute_track_features,
     consolidate_track_segments,
+    split_sustained_segment_transitions,
     string_similarity,
 )
 
@@ -43,6 +45,103 @@ class BaseTracker(ABC):
         self.active_tracks: list[TextTrack] = []
         self.finished_tracks: list[TextTrack] = []
 
+    def _merge_same_line_detections(
+        self,
+        detections: list[DetectionOccurrence],
+    ) -> list[DetectionOccurrence]:
+        """Join horizontally split OCR boxes that belong to the same single subtitle line.
+
+        DBNet often splits a Japanese/CJK subtitle at a fullwidth space into two adjacent
+        boxes at the same vertical band (gap <= 0.65 * line height, or slight box overlap).
+        Joining them left-to-right before tracking prevents split tracks and half-line cues.
+        """
+        if len(detections) < 2:
+            return detections
+
+        max_line_h = 0.15 * max(1, self.frame_height)
+        ordered = sorted(detections, key=lambda d: (d.bbox[0], d.bbox[1]) if len(d.bbox) == 4 else (0, 0))
+        used = [False] * len(ordered)
+        merged: list[DetectionOccurrence] = []
+
+        def _is_cjk_text(s: str) -> bool:
+            compact = re.sub(r"\s+", "", s)
+            if not compact:
+                return False
+            cjk = len(re.findall(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff]", compact))
+            return cjk > 0 and (cjk / len(compact)) >= 0.5
+
+        def _can_join(a: DetectionOccurrence, b: DetectionOccurrence) -> tuple[bool, float, float]:
+            if len(a.bbox) != 4 or len(b.bbox) != 4:
+                return False, 0.0, 1.0
+            ta = a.text_norm.strip()
+            tb = b.text_norm.strip()
+            if not ta or not tb:
+                return False, 0.0, 1.0
+            ax1, ay1, ax2, ay2 = a.bbox
+            bx1, by1, bx2, by2 = b.bbox
+            ha, hb = max(1, ay2 - ay1), max(1, by2 - by1)
+            wa, wb = max(1, ax2 - ax1), max(1, bx2 - bx1)
+            if max(ha, hb) > max_line_h:
+                return False, 0.0, 1.0
+            y_ov = min(ay2, by2) - max(ay1, by1)
+            if y_ov < 0.50 * min(ha, hb):
+                return False, 0.0, 1.0
+            if min(ha, hb) / max(ha, hb) < 0.65:
+                return False, 0.0, 1.0
+            x_gap = bx1 - ax2
+            x_ov = max(0, ax2 - bx1)
+            avg_h = 0.5 * (ha + hb)
+            if x_ov > 0.25 * min(wa, wb) or x_gap > 0.65 * avg_h:
+                return False, 0.0, avg_h
+            # Never double-concatenate duplicate/substring detections.
+            ca = re.sub(r"\s+", "", ta.lower())
+            cb = re.sub(r"\s+", "", tb.lower())
+            if not ca or not cb or ca in cb or cb in ca or string_similarity(ca, cb) >= 0.85:
+                return False, 0.0, avg_h
+            return True, float(x_gap), avg_h
+
+        for i, det in enumerate(ordered):
+            if used[i]:
+                continue
+            used[i] = True
+            cur = det
+            changed = True
+            while changed:
+                changed = False
+                for j in range(i + 1, len(ordered)):
+                    if used[j]:
+                        continue
+                    ok, x_gap, avg_h = _can_join(cur, ordered[j])
+                    if not ok:
+                        continue
+                    nxt = ordered[j]
+                    used[j] = True
+                    both_cjk = _is_cjk_text(cur.text_norm) and _is_cjk_text(nxt.text_norm)
+                    sep = "" if (both_cjk and x_gap <= 0.15 * avg_h) else " "
+                    x1 = min(cur.bbox[0], nxt.bbox[0])
+                    y1 = min(cur.bbox[1], nxt.bbox[1])
+                    x2 = max(cur.bbox[2], nxt.bbox[2])
+                    y2 = max(cur.bbox[3], nxt.bbox[3])
+                    w_cur = max(1, len(cur.text_norm.strip()))
+                    w_nxt = max(1, len(nxt.text_norm.strip()))
+                    conf = (cur.confidence * w_cur + nxt.confidence * w_nxt) / (w_cur + w_nxt)
+                    cur = DetectionOccurrence(
+                        frame_id=cur.frame_id,
+                        timestamp_ms=cur.timestamp_ms,
+                        polygon=[[x1, y1], [x2, y1], [x2, y2], [x1, y2]],
+                        bbox=[x1, y1, x2, y2],
+                        text_raw=f"{cur.text_raw.strip()}{sep}{nxt.text_raw.strip()}",
+                        text_norm=f"{cur.text_norm.strip()}{sep}{nxt.text_norm.strip()}",
+                        confidence=conf,
+                        model_id=cur.model_id,
+                        script=cur.script,
+                    )
+                    changed = True
+                    break
+            merged.append(cur)
+
+        return merged
+
     def parse_detections(self, frame_data: dict[str, Any]) -> list[DetectionOccurrence]:
         """Extract and normalize DetectionOccurrence instances from raw frame data."""
         frame_id = frame_data.get("frame_id", 0)
@@ -72,7 +171,7 @@ class BaseTracker(ABC):
                     script=b.get("script", "latin"),
                 )
             )
-        return detections
+        return self._merge_same_line_detections(detections)
 
     def add_occurrence_to_track(
         self,
@@ -187,9 +286,21 @@ class BaseTracker(ABC):
         self.finished_tracks.sort(key=lambda t: t.start_ms)
 
         for tr in self.finished_tracks:
-            if len(tr.segments) >= 2:
-                consolidated = consolidate_track_segments([s.to_dict() for s in tr.segments])
-                if len(consolidated) != len(tr.segments):
+            if tr.segments:
+                seg_dicts = [s.to_dict() for s in tr.segments]
+                if tr.occurrences:
+                    seg_dicts = split_sustained_segment_transitions(
+                        seg_dicts,
+                        [o.to_dict() for o in tr.occurrences],
+                    )
+                if len(seg_dicts) >= 2:
+                    seg_dicts = consolidate_track_segments(seg_dicts)
+                if len(seg_dicts) != len(tr.segments) or any(
+                    seg_dicts[i]["text"] != tr.segments[i].text
+                    or int(seg_dicts[i]["start_ms"]) != tr.segments[i].start_ms
+                    or int(seg_dicts[i]["end_ms"]) != tr.segments[i].end_ms
+                    for i in range(len(seg_dicts))
+                ):
                     tr.segments = [
                         TextSegment(
                             segment_id=idx,
@@ -199,7 +310,7 @@ class BaseTracker(ABC):
                             confidence=float(s["confidence"]),
                             num_occurrences=int(s["num_occurrences"]),
                         )
-                        for idx, s in enumerate(consolidated)
+                        for idx, s in enumerate(seg_dicts)
                     ]
                     tr.n_text_changes = max(0, len(tr.segments) - 1)
             compute_track_features(

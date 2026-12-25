@@ -962,3 +962,58 @@ def test_detect_peak_vocal_language_caches_tiny_whisper_model(monkeypatch):
     assert init_calls[0][0] == "tiny"
     assert len(detect_calls) == 2
 
+
+def test_asr_has_new_prefix_onset_ignores_middle_clause_of_long_cjk_line():
+    transcript = ASRTranscript(
+        language="ja",
+        segments=[
+            ASRSegment(
+                text="何よりも守りたい 希望が闇を貫くから",
+                start_ms=151780,
+                end_ms=157000,
+                words=[
+                    ASRWord("何", 151780, 152560),
+                    ASRWord("よ", 152560, 153080),
+                    ASRWord("り", 153080, 153320),
+                    ASRWord("も", 153320, 153600),
+                    ASRWord("守", 153600, 154000),
+                    ASRWord("り", 154000, 154420),
+                    ASRWord("たい", 154420, 154820),
+                    ASRWord("希望", 155380, 155780),
+                ],
+            )
+        ],
+    )
+    # At 154000ms the singer is in the middle clause "守りたい", not restarting "何よりも".
+    assert not asr.asr_has_new_prefix_onset(
+        "何よりも守りたい 希望が闇を貫くから",
+        154000,
+        transcript,
+        cue_lang="ja",
+        first_start_ms=152000,
+    )
+    # A genuine restart of "何よりも" later still reports a new prefix onset.
+    repeat_transcript = ASRTranscript(
+        language="ja",
+        segments=[
+            ASRSegment(
+                text="何よりも守りたい",
+                start_ms=158000,
+                end_ms=160000,
+                words=[
+                    ASRWord("何", 158000, 158300),
+                    ASRWord("よ", 158300, 158600),
+                    ASRWord("り", 158600, 158900),
+                    ASRWord("も", 158900, 159200),
+                ],
+            )
+        ],
+    )
+    assert asr.asr_has_new_prefix_onset(
+        "何よりも守りたい 希望が闇を貫くから",
+        158000,
+        repeat_transcript,
+        cue_lang="ja",
+        first_start_ms=152000,
+    )
+
