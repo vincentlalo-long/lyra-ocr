@@ -17,7 +17,7 @@ from lyra_ocr.lang import (
     romaji_score,
     vote_layer_lang,
 )
-from lyra_ocr.lyric.models import LyricCue
+from lyra_ocr.lyric.models import LyricCue, _word_timing_fits_span
 from lyra_ocr.track import string_similarity
 
 __all__ = [
@@ -322,10 +322,23 @@ def _merge_or_filter_secondary_layer(
     )
     for sc in sec_cues:
         norm = _normalize_text(sc.text)
-        sc_overlaps_dom = any(
-            max(sc.start_ms, dc.start_ms) < min(sc.end_ms, dc.end_ms) - cfg.consolidate_overlap_margin_ms
+        overlapping_doms = [
+            dc
             for dc in orig_dom_cues
-        )
+            if max(sc.start_ms, dc.start_ms) < min(sc.end_ms, dc.end_ms) - cfg.consolidate_overlap_margin_ms
+        ]
+        sc_overlaps_dom = bool(overlapping_doms)
+        is_lockstep_verified = "multilingual_lockstep_verified" in (sc.qa_flags or ())
+        if is_lockstep_verified:
+            if norm and any(_texts_match(norm, _normalize_text(dc.text), cfg) for dc in overlapping_doms):
+                dropped_cues.add(id(sc))
+            else:
+                sc.layer_id = dominant_lid
+                sc.lang = lang
+                dom_cues.append(sc)
+                dom_texts.append(norm)
+            continue
+
         sc_detected_lang = detect_line_lang(sc.text)
         is_gap_filler = (
             not sc_overlaps_dom
@@ -440,38 +453,55 @@ def share_solitary_cross_layer_cues(
     pad, slack = cfg.share_solitary_pad_ms, cfg.share_neighbor_slack_ms
     added: list[LyricCue] = []
 
+    def _substantive_overlap(a: LyricCue, b: LyricCue) -> bool:
+        ov = min(a.end_ms, b.end_ms) - max(a.start_ms, b.start_ms)
+        return ov > 200
+
     for src_lid in major_lids:
         for cue in by_layer[src_lid]:
             if (cue.end_ms - cue.start_ms) < eff_min_cue_dur_ms or "cross_layer_inherited" in cue.qa_flags:
                 continue
-            if cue.lang != "en" or detect_line_lang(cue.text) != "en":
+            if detect_line_lang(cue.text) != "en":
                 continue
 
-            # Count major layers sharing an English cue at this timestamp;
-            # reject if any other major layer displays a non-English cue here.
+            # Count major layers showing English at this timestamp.
+            # Two valid sharing modes:
+            # 1) Solitary English hook: cue.lang == "en" and NO other major layer has
+            #    a non-English cue overlapping here.
+            # 2) Parallel shared English line: >= 2 major layers already render the SAME
+            #    English lyric (e.g., EN + bottom shared JA/JA-Latn line in a 4-layer AMV),
+            #    even if a translation layer (e.g., ES) translates it into Spanish.
             present_layers = {src_lid}
+            matching_en_layers = {src_lid}
             has_non_en_overlap = False
             for lid in major_lids:
                 if lid == src_lid:
                     continue
                 for oc in by_layer[lid]:
                     if _padded_overlap(oc, cue, pad):
-                        if oc.lang == "en" and detect_line_lang(oc.text) == "en":
+                        oc_is_en_text = detect_line_lang(oc.text) == "en"
+                        if oc_is_en_text and (
+                            oc.lang == "en" or string_similarity(oc.text, cue.text) >= 0.80
+                        ):
                             present_layers.add(lid)
+                            if string_similarity(oc.text, cue.text) >= 0.80:
+                                matching_en_layers.add(lid)
                         else:
                             has_non_en_overlap = True
-                            break
-                if has_non_en_overlap:
-                    break
-            if has_non_en_overlap:
-                continue
-            n_present_layers = len(present_layers)
+                            if _substantive_overlap(oc, cue):
+                                present_layers.add(lid)
+            is_parallel_shared_en = len(matching_en_layers) >= 2
+            if not is_parallel_shared_en:
+                if cue.lang != "en" or has_non_en_overlap:
+                    continue
+            n_present_layers = len(matching_en_layers) if is_parallel_shared_en else len(present_layers)
 
             for dst_lid in major_lids:
                 if dst_lid in present_layers:
                     continue
                 dst_cues = by_layer[dst_lid]
-                if any(_padded_overlap(dc, cue, pad) for dc in dst_cues):
+                overlap_fn = _substantive_overlap if is_parallel_shared_en else (lambda a, b: _padded_overlap(a, b, pad))
+                if any(overlap_fn(dc, cue) for dc in dst_cues):
                     continue
                 if any(ac.layer_id == dst_lid and _padded_overlap(ac, cue, pad) for ac in added):
                     continue
@@ -530,7 +560,7 @@ def synchronize_parallel_layer_timestamps(
 ) -> list[LyricCue]:
     """Snap strictly 1-to-1 parallel cues across layers to a shared timestamp.
 
-    Uses mutual best temporal overlap between distinct layers to form connected
+    Uses unique mutual temporal overlap between distinct layers to form connected
     components. Only components with at most 1 cue per layer and at least 2 cues
     total are synchronized, so 1-to-many or asymmetric cues stay untouched.
     For 3+ layers, snaps to the exact median start_ms/end_ms; for 2 layers,
@@ -552,6 +582,10 @@ def synchronize_parallel_layer_timestamps(
         by_layer[lid].sort(key=lambda i: (cues[i].start_ms, cues[i].end_ms, i))
 
     def _pick_target_span(result: list[LyricCue], group: list[int], pref: str) -> tuple[int, int]:
+        # Text-matched vocal evidence takes precedence over a visual translation.
+        anchors = [result[i] for i in group if result[i].timing_source in ("asr", "asr_vocal")]
+        if len(anchors) == 1:
+            return anchors[0].start_ms, anchors[0].end_ms
         if pref:
             pref_matches = [
                 i for i in group if (result[i].lang or "").lower() == pref
@@ -569,34 +603,6 @@ def synchronize_parallel_layer_timestamps(
             target_end = max(target_start + 300, ends[0])
         return target_start, max(target_start + 300, target_end)
 
-    # Fast exact path: when every layer has the exact same cue count and every
-    # index-aligned row falls within max_delta_ms, sync all rows directly by index.
-    # This handles fast-scrolling karaoke lines whose OCR boxes briefly drift apart
-    # with little/no temporal overlap.
-    counts = {len(by_layer[lid]) for lid in layer_ids}
-    if len(counts) == 1:
-        n_rows = next(iter(counts))
-        rows: list[list[int]] = [
-            [by_layer[lid][r] for lid in layer_ids] for r in range(n_rows)
-        ]
-        if all(
-            (max(cues[i].start_ms for i in row) - min(cues[i].start_ms for i in row))
-            <= max_delta_ms
-            for row in rows
-        ):
-            pref = (preferred_lang or "").strip().lower()
-            if pref == "auto":
-                pref = ""
-            result = [c for c in cues]
-            for row in rows:
-                target_start, target_end = _pick_target_span(result, row, pref)
-                for i in row:
-                    c = result[i]
-                    if c.start_ms != target_start or c.end_ms != target_end:
-                        result[i] = replace(c, start_ms=target_start, end_ms=target_end)
-            result.sort(key=_cue_sort_key)
-            return result
-
     # Build neighbor index map for monotonic ordering safety checks
     neighbors: dict[int, tuple[int | None, int | None]] = {}
     for lid in layer_ids:
@@ -606,37 +612,33 @@ def synchronize_parallel_layer_timestamps(
             next_idx = idxs[pos + 1] if pos + 1 < len(idxs) else None
             neighbors[idx] = (prev_idx, next_idx)
 
-    def _pair_score(i: int, j: int) -> tuple[int, int] | None:
+    def _overlaps(i: int, j: int) -> bool:
         a = cues[i]
         b = cues[j]
         if abs(a.start_ms - b.start_ms) > max_delta_ms:
-            return None
+            return False
         overlap = min(a.end_ms, b.end_ms) - max(a.start_ms, b.start_ms)
         if overlap <= 0:
-            return None
+            return False
         min_dur = max(1, min(a.end_ms - a.start_ms, b.end_ms - b.start_ms))
-        if (overlap / min_dur) < min_overlap_ratio:
-            return None
-        return (overlap, -abs(a.start_ms - b.start_ms))
+        return overlap / min_dur >= min_overlap_ratio
 
-    # For each cue and each other layer, find its best overlapping match
-    best_match: dict[tuple[int, Any], int] = {}
-    for lid_a in layer_ids:
-        for i in by_layer[lid_a]:
-            for lid_b in layer_ids:
-                if lid_b == lid_a:
-                    continue
-                best_j = None
-                best_sc: tuple[int, int] | None = None
+    # A one-to-many overlap is ambiguous even when one match is longer.
+    unique_match: dict[tuple[int, Any], int] = {}
+    for pos, lid_a in enumerate(layer_ids):
+        for lid_b in layer_ids[pos + 1:]:
+            matches: dict[int, list[int]] = defaultdict(list)
+            for i in by_layer[lid_a]:
                 for j in by_layer[lid_b]:
-                    sc = _pair_score(i, j)
-                    if sc is not None and (best_sc is None or sc > best_sc):
-                        best_sc = sc
-                        best_j = j
-                if best_j is not None:
-                    best_match[(i, lid_b)] = best_j
+                    if _overlaps(i, j):
+                        matches[i].append(j)
+                        matches[j].append(i)
+            for i, candidates in matches.items():
+                if len(candidates) == 1:
+                    j = candidates[0]
+                    unique_match[i, cues[j].layer_id] = j
 
-    # Union-Find over mutual best matches only
+    # Union-Find over mutual unique matches only
     parent = {i: i for i in range(len(cues))}
 
     def find(x: int) -> int:
@@ -650,9 +652,9 @@ def synchronize_parallel_layer_timestamps(
         if ra != rb:
             parent[rb] = ra
 
-    for (i, lid_b), j in best_match.items():
+    for (i, lid_b), j in unique_match.items():
         lid_a = cues[i].layer_id
-        if best_match.get((j, lid_a)) == i:
+        if unique_match.get((j, lid_a)) == i:
             union(i, j)
 
     components: dict[int, list[int]] = defaultdict(list)
@@ -667,6 +669,9 @@ def synchronize_parallel_layer_timestamps(
             continue
         seen_layers = {cues[i].layer_id for i in comp}
         if len(seen_layers) != len(comp):
+            continue
+        # A chain A-B-C does not imply that A and C describe the same line.
+        if any(unique_match.get((i, cues[j].layer_id)) != j for i in comp for j in comp if i != j):
             continue
         valid_comps.append(comp)
 
@@ -683,11 +688,14 @@ def synchronize_parallel_layer_timestamps(
         # Ensure snapping does not invert order with neighbors in any layer
         safe = True
         for i in comp:
-            prev_idx, next_idx = neighbors.get(i, (None, None))
-            if prev_idx is not None and result[prev_idx].start_ms > target_start:
+            if any(not _word_timing_fits_span(w, target_start, target_end) for w in result[i].words):
                 safe = False
                 break
-            if next_idx is not None and result[next_idx].start_ms < target_start:
+            prev_idx, next_idx = neighbors.get(i, (None, None))
+            if prev_idx is not None and result[prev_idx].end_ms > target_start:
+                safe = False
+                break
+            if next_idx is not None and result[next_idx].start_ms < target_end:
                 safe = False
                 break
         if not safe:
@@ -696,7 +704,10 @@ def synchronize_parallel_layer_timestamps(
         for i in comp:
             c = result[i]
             if c.start_ms != target_start or c.end_ms != target_end:
-                result[i] = replace(c, start_ms=target_start, end_ms=target_end)
+                result[i] = replace(
+                    c, start_ms=target_start, end_ms=target_end, timing_source="cross_layer",
+                    timing={**c.timing, "before_sync_ms": c.start_ms, "before_sync_end_ms": c.end_ms},
+                )
 
     result.sort(key=_cue_sort_key)
     return result

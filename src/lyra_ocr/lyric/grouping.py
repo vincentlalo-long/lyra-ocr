@@ -24,7 +24,12 @@ from lyra_ocr.lyric.layer_consolidation import (
     synchronize_parallel_layer_timestamps,
 )
 from lyra_ocr.lyric.models import LyricCue, _word_timing_fits_span
-from lyra_ocr.track import string_similarity
+from lyra_ocr.track import (
+    _canonical_alnum,
+    _is_ocr_confusable_delta,
+    _levenshtein,
+    string_similarity,
+)
 
 __all__ = [
     "consolidate_language_layers",
@@ -99,8 +104,156 @@ def _is_unspaced_cjk_cue(lang: str | None, text: str) -> bool:
     return lang_norm in ("", "und") and _is_cjk_heavy(text)
 
 
+def _join_horizontal_same_y_fragments(band: list[LyricCue], cfg: GroupingThresholds) -> list[LyricCue]:
+    """Join horizontally adjacent same-Y fragments of one line before flicker collapse.
+
+    When DBNet splits a single subtitle line at a wide/fullwidth space into two
+    side-by-side boxes on the same baseline, collapsing the y-band by picking one
+    cue discards half of the line. Concatenate side-by-side non-duplicate halves
+    left-to-right instead.
+    """
+    if len(band) < 2:
+        return band
+
+    with_bbox = [c for c in band if isinstance(c.bbox, list) and len(c.bbox) == 4 and c.bbox[2] > c.bbox[0] and c.bbox[3] > c.bbox[1]]
+    without_bbox = [c for c in band if c not in with_bbox]
+    if len(with_bbox) < 2:
+        return band
+
+    ordered = sorted(with_bbox, key=lambda c: (c.bbox[0], c.start_ms))
+    used = [False] * len(ordered)
+    out: list[LyricCue] = []
+
+    def _can_join_cues(left: LyricCue, right: LyricCue) -> tuple[bool, float, float]:
+        # Require substantial temporal overlap (or identical 1-frame timestamp)
+        l_dur = max(1, left.end_ms - left.start_ms)
+        r_dur = max(1, right.end_ms - right.start_ms)
+        t_ov = min(left.end_ms, right.end_ms) - max(left.start_ms, right.start_ms)
+        if t_ov <= 0 or (t_ov / min(l_dur, r_dur)) < 0.50:
+            return False, 0.0, 1.0
+
+        lx1, ly1, lx2, ly2 = left.bbox
+        rx1, ry1, rx2, ry2 = right.bbox
+        lh, rh = max(1, ly2 - ly1), max(1, ry2 - ry1)
+        lw, rw = max(1, lx2 - lx1), max(1, rx2 - rx1)
+        y_ov = min(ly2, ry2) - max(ly1, ry1)
+        if y_ov < 0.50 * min(lh, rh) or (min(lh, rh) / max(lh, rh)) < 0.65:
+            return False, 0.0, 1.0
+        x_gap = rx1 - lx2
+        x_ov = max(0, lx2 - rx1)
+        avg_h = 0.5 * (lh + rh)
+        if x_ov > 0.25 * min(lw, rw) or x_gap > 0.65 * avg_h:
+            return False, 0.0, avg_h
+
+        lc = re.sub(r"\s+", "", left.text.strip().lower())
+        rc = re.sub(r"\s+", "", right.text.strip().lower())
+        if not lc or not rc or lc in rc or rc in lc or string_similarity(lc, rc) >= 0.85:
+            return False, 0.0, avg_h
+        return True, float(x_gap), avg_h
+
+    for i, cue in enumerate(ordered):
+        if used[i]:
+            continue
+        used[i] = True
+        cur = cue
+        changed = True
+        while changed:
+            changed = False
+            for j in range(i + 1, len(ordered)):
+                if used[j]:
+                    continue
+                ok, x_gap, avg_h = _can_join_cues(cur, ordered[j])
+                if not ok:
+                    continue
+                nxt = ordered[j]
+                used[j] = True
+                lang = cur.lang if cur.lang and cur.lang != "und" else nxt.lang
+                is_unspaced = _is_unspaced_cjk_cue(lang, f"{cur.text}{nxt.text}")
+                sep = "" if (is_unspaced and x_gap <= 0.15 * avg_h) else " "
+                raw_l = (cur.raw_text or cur.text).strip()
+                raw_r = (nxt.raw_text or nxt.text).strip()
+                new_bbox = [
+                    min(cur.bbox[0], nxt.bbox[0]),
+                    min(cur.bbox[1], nxt.bbox[1]),
+                    max(cur.bbox[2], nxt.bbox[2]),
+                    max(cur.bbox[3], nxt.bbox[3]),
+                ]
+                w_l = max(1, cur.bbox[2] - cur.bbox[0])
+                w_r = max(1, nxt.bbox[2] - nxt.bbox[0])
+                new_xc = (cur.x_center * w_l + nxt.x_center * w_r) / (w_l + w_r)
+                new_yc = (cur.y_center * w_l + nxt.y_center * w_r) / (w_l + w_r)
+                tids = sorted(set(cur.source_track_ids + nxt.source_track_ids), key=_track_sort_key)
+                sids = sorted(set(cur.source_segment_ids + nxt.source_segment_ids), key=_track_sort_key)
+                qa = list(dict.fromkeys(list(cur.qa_flags) + list(nxt.qa_flags)))
+                review_reasons = list(dict.fromkeys(list(cur.review_reasons) + list(nxt.review_reasons)))
+                cur = replace(
+                    cur,
+                    start_ms=min(cur.start_ms, nxt.start_ms),
+                    end_ms=max(cur.end_ms, nxt.end_ms),
+                    text=f"{cur.text.strip()}{sep}{nxt.text.strip()}",
+                    raw_text=f"{raw_l}{sep}{raw_r}",
+                    source_track_ids=tids,
+                    source_segment_ids=sids,
+                    confidence=round((cur.confidence + nxt.confidence) / 2.0, 4),
+                    review_required=cur.review_required or nxt.review_required,
+                    bbox=new_bbox,
+                    x_center=round(new_xc, 4),
+                    y_center=round(new_yc, 4),
+                    qa_flags=qa,
+                    review_reasons=review_reasons,
+                    lang=lang,
+                    words=_merge_cue_words(cur.words, nxt.words),
+                )
+                changed = True
+                break
+        out.append(cur)
+
+    return out + without_bbox
+
+
+def _join_horizontal_fragments_in_layers(cues: list[LyricCue], cfg: GroupingThresholds) -> list[LyricCue]:
+    """Pre-join horizontally split same-Y fragments within each layer before duplicate merging."""
+    if len(cues) < 2:
+        return cues
+
+    by_layer: dict[Any, list[LyricCue]] = defaultdict(list)
+    for cue in cues:
+        by_layer[cue.layer_id].append(cue)
+
+    out: list[LyricCue] = []
+    for lcues in by_layer.values():
+        if len(lcues) < 2:
+            out.extend(lcues)
+            continue
+        ordered = sorted(lcues, key=lambda c: (c.start_ms, c.y_center, c.bbox[0] if len(c.bbox) == 4 else 0))
+        clusters: list[list[LyricCue]] = []
+        for cue in ordered:
+            placed = False
+            c_dur = max(1, cue.end_ms - cue.start_ms)
+            for grp in clusters:
+                if any(
+                    abs(cue.y_center - gc.y_center) < cfg.same_y_band_tolerance
+                    and (min(cue.end_ms, gc.end_ms) - max(cue.start_ms, gc.start_ms))
+                    / max(1, min(c_dur, max(1, gc.end_ms - gc.start_ms)))
+                    >= 0.50
+                    for gc in grp
+                ):
+                    grp.append(cue)
+                    placed = True
+                    break
+            if not placed:
+                clusters.append([cue])
+        for grp in clusters:
+            out.extend(_join_horizontal_same_y_fragments(grp, cfg) if len(grp) >= 2 else grp)
+
+    return out
+
+
 def _collapse_same_y_band(band: list[LyricCue], cfg: GroupingThresholds) -> LyricCue:
     """Collapse overlapping flicker cues at the same vertical band into one cue."""
+    if len(band) == 1:
+        return band[0]
+    band = _join_horizontal_same_y_fragments(band, cfg)
     if len(band) == 1:
         return band[0]
     best = max(
@@ -161,6 +314,8 @@ def _is_sentence_continuation_wrap(
     cfg: GroupingThresholds,
 ) -> bool:
     """Return True when two vertically adjacent cues form a wrapped single sentence."""
+    if _is_distinct_dual_vocal_pair(l1, l2):
+        return False
     if (
         abs(l1.start_ms - l2.start_ms) > cfg.continuation_wrap_start_delta_ms
         or abs(l1.end_ms - l2.end_ms) > cfg.continuation_wrap_end_delta_ms
@@ -259,6 +414,55 @@ def _merge_two_wrap_cues(
     )
 
 
+def _is_parenthesized_harmony(text: str) -> bool:
+    """Return True when a line is wrapped in backing-vocal parentheses ``(...)`` / ``（...）``."""
+    s = (text or "").strip()
+    if len(s) < 3:
+        return False
+    return s[0] in ("(", "（") and s[-1] in (")", "）")
+
+
+def _horizontally_related_same_y(a: LyricCue, b: LyricCue) -> bool:
+    """Return True when two same-Y cues overlap, are split halves, or are short wipe flashes.
+
+    Returns False only for sustained, widely separated dual-vocal blocks (e.g. left lead
+    vs right harmony) so same-Y flicker collapse does not discard one of two voices while
+    still collapsing single-frame crossfade wipe halves on a single line.
+    """
+    min_dur = min(max(0, a.end_ms - a.start_ms), max(0, b.end_ms - b.start_ms))
+    if min_dur < 1000:
+        return True
+    a_ok = isinstance(a.bbox, list) and len(a.bbox) == 4 and a.bbox[2] > a.bbox[0] and a.bbox[3] > a.bbox[1]
+    b_ok = isinstance(b.bbox, list) and len(b.bbox) == 4 and b.bbox[2] > b.bbox[0] and b.bbox[3] > b.bbox[1]
+    if a_ok and b_ok:
+        x_ov = min(a.bbox[2], b.bbox[2]) - max(a.bbox[0], b.bbox[0])
+        if x_ov > 0:
+            return True
+        if _is_parenthesized_harmony(a.text) != _is_parenthesized_harmony(b.text):
+            return False
+        x_gap = max(a.bbox[0], b.bbox[0]) - min(a.bbox[2], b.bbox[2])
+        avg_h = 0.5 * ((a.bbox[3] - a.bbox[1]) + (b.bbox[3] - b.bbox[1]))
+        if x_gap <= 1.5 * max(1.0, avg_h):
+            return True
+        return abs(a.x_center - b.x_center) < 0.30
+    if _is_parenthesized_harmony(a.text) != _is_parenthesized_harmony(b.text) and abs(a.x_center - b.x_center) >= 0.25:
+        return False
+    return abs(a.x_center - b.x_center) <= 0.25
+
+
+def _is_distinct_dual_vocal_pair(l1: LyricCue, l2: LyricCue) -> bool:
+    """Return True when two simultaneous cues represent separate voices rather than a wrapped line."""
+    if _is_parenthesized_harmony(l1.text) != _is_parenthesized_harmony(l2.text):
+        return True
+    a_ok = isinstance(l1.bbox, list) and len(l1.bbox) == 4 and l1.bbox[2] > l1.bbox[0]
+    b_ok = isinstance(l2.bbox, list) and len(l2.bbox) == 4 and l2.bbox[2] > l2.bbox[0]
+    if a_ok and b_ok:
+        x_ov = min(l1.bbox[2], l2.bbox[2]) - max(l1.bbox[0], l2.bbox[0])
+        if x_ov <= 0 and abs(l1.x_center - l2.x_center) >= 0.30:
+            return True
+    return False
+
+
 def _try_merge_short_wrap(
     grp: list[LyricCue],
     t_start: int,
@@ -271,6 +475,8 @@ def _try_merge_short_wrap(
     if len(grp) != 2:
         return None
     l1, l2 = grp[0], grp[1]
+    if _is_distinct_dual_vocal_pair(l1, l2):
+        return None
     y_diff = abs(l2.y_center - l1.y_center)
     if not (cfg.wrap_y_diff_min <= y_diff <= cfg.wrap_y_diff_max):
         return None
@@ -342,6 +548,8 @@ def _resolve_primary_guided_pair(
     overlapping.sort(key=lambda c: (c.start_ms, c.end_ms))
 
     if len(overlapping) == 1:
+        if _is_distinct_dual_vocal_pair(l1, l2):
+            return None
         return [_merge_two_wrap_cues(l1, l2, t_start, t_end)]
 
     if len(overlapping) == 2:
@@ -359,6 +567,56 @@ def _resolve_primary_guided_pair(
         return [l1, l2]
 
     return None
+
+
+def _merge_stacked_wraps_in_group(
+    grp: list[LyricCue],
+    max_dur_ms: int,
+    max_words: int,
+    cfg: GroupingThresholds,
+) -> list[LyricCue]:
+    """Merge vertically stacked continuation-wrap pairs inside a 3+ cue simultaneous group.
+
+    Handles cases where one voice wraps across 2 stacked lines while a second distinct
+    voice (e.g. parenthesized backing harmony on the other side) appears simultaneously.
+    """
+    if len(grp) < 3:
+        return grp
+    if not any(
+        _is_distinct_dual_vocal_pair(grp[a], grp[b])
+        for a in range(len(grp))
+        for b in range(a + 1, len(grp))
+    ):
+        return grp
+
+    items = list(grp)
+    changed = True
+    while changed and len(items) >= 3:
+        changed = False
+        for i in range(len(items)):
+            for j in range(i + 1, len(items)):
+                pair = sorted([items[i], items[j]], key=lambda c: (c.y_center, c.start_ms))
+                l1, l2 = pair[0], pair[1]
+                if _is_distinct_dual_vocal_pair(l1, l2):
+                    continue
+                if not _is_sentence_continuation_wrap(l1, l2, cfg):
+                    continue
+                merged = _try_merge_short_wrap(
+                    pair,
+                    min(l1.start_ms, l2.start_ms),
+                    max(l1.end_ms, l2.end_ms),
+                    max_dur_ms,
+                    max_words,
+                    cfg,
+                )
+                if merged is not None:
+                    items[i] = merged
+                    items.pop(j)
+                    changed = True
+                    break
+            if changed:
+                break
+    return items
 
 
 def resolve_simultaneous_multiline_cues(
@@ -401,6 +659,7 @@ def resolve_simultaneous_multiline_cues(
                 iou = ov / union if union > 0 else 0.0
                 same_y_contained = any(
                     abs(cue.y_center - gc.y_center) < cfg.same_y_band_tolerance
+                    and _horizontally_related_same_y(cue, gc)
                     and (min(cue.end_ms, gc.end_ms) - max(cue.start_ms, gc.start_ms))
                     / max(1, min(c_dur, max(1, gc.end_ms - gc.start_ms)))
                     >= cfg.same_y_min_containment
@@ -432,15 +691,24 @@ def resolve_simultaneous_multiline_cues(
                 resolved.extend(grp)
                 continue
 
-            grp.sort(key=lambda c: (c.y_center, c.start_ms))
+            grp.sort(key=lambda c: (round(c.y_center, 2), c.x_center, c.start_ms))
             y_bands: list[list[LyricCue]] = []
             for cue in grp:
-                if y_bands and abs(cue.y_center - y_bands[-1][0].y_center) < cfg.same_y_band_tolerance:
-                    y_bands[-1].append(cue)
-                else:
+                placed_band = False
+                for band in y_bands:
+                    if (
+                        abs(cue.y_center - band[0].y_center) < cfg.same_y_band_tolerance
+                        and _horizontally_related_same_y(cue, band[0])
+                    ):
+                        band.append(cue)
+                        placed_band = True
+                        break
+                if not placed_band:
                     y_bands.append([cue])
 
             grp = [_collapse_same_y_band(band, cfg) for band in y_bands]
+            if len(grp) >= 3:
+                grp = _merge_stacked_wraps_in_group(grp, eff_max_dur, eff_max_words, cfg)
             if len(grp) < 2:
                 resolved.extend(grp)
                 continue
@@ -511,12 +779,110 @@ def _shared_affix_len(a: str, b: str, *, from_end: bool = False) -> int:
     return count
 
 
-def _fade_text_matches(a: str, b: str, sim: float, cfg: GroupingThresholds) -> bool:
-    """Return True when two same-Y cues are strong or affix/substring fade-transition variants."""
-    if sim < cfg.fade_min_similarity:
+def _is_compact_affix(a: str, b: str) -> bool:
+    """Return True when the shorter compact text is an exact prefix or suffix of the longer."""
+    a_compact = re.sub(r"\s+", "", (a or "").lower())
+    b_compact = re.sub(r"\s+", "", (b or "").lower())
+    if not a_compact or not b_compact or a_compact == b_compact:
         return False
-    if sim >= cfg.fade_strong_similarity:
+    shorter, longer = (
+        (a_compact, b_compact) if len(a_compact) <= len(b_compact) else (b_compact, a_compact)
+    )
+    min_len = 2 if _is_cjk_heavy(shorter) else 4
+    if len(shorter) < min_len:
+        return False
+    return longer.startswith(shorter) or longer.endswith(shorter)
+
+
+def _bbox_horizontally_contained(short_bbox: list[int], long_bbox: list[int]) -> bool:
+    """Return True when ``short_bbox`` sits horizontally inside ``long_bbox`` (split/wipe fragment)."""
+    if (
+        not short_bbox
+        or not long_bbox
+        or len(short_bbox) < 4
+        or len(long_bbox) < 4
+        or short_bbox[2] <= short_bbox[0]
+        or long_bbox[2] <= long_bbox[0]
+    ):
+        return False
+    avg_h = 0.5 * (max(1, short_bbox[3] - short_bbox[1]) + max(1, long_bbox[3] - long_bbox[1]))
+    pad = max(12.0, 0.5 * avg_h)
+    return short_bbox[0] >= long_bbox[0] - pad and short_bbox[2] <= long_bbox[2] + pad
+
+
+def _is_crossfade_blend(a_compact: str, b_compact: str) -> bool:
+    """Return True when two compact texts share a long prefix/suffix blend of one line."""
+    if not a_compact or not b_compact:
+        return False
+    shorter = a_compact if len(a_compact) <= len(b_compact) else b_compact
+    best_affix = max(
+        _shared_affix_len(a_compact, b_compact, from_end=False),
+        _shared_affix_len(a_compact, b_compact, from_end=True),
+    )
+    min_blend_affix = 5 if _is_cjk_heavy(shorter) else 8
+    return best_affix >= min_blend_affix and (best_affix / len(shorter)) >= 0.50
+
+
+def _is_distinct_high_conf_line_change(
+    existing: LyricCue,
+    cue: LyricCue,
+    *,
+    min_dur: int,
+    sample_interval_ms: int,
+) -> bool:
+    """Return True when two sustained, high-confidence cues are distinct consecutive lines.
+
+    Prevents ``fade_strong_similarity`` (0.75) from merging clean multi-frame lyric changes
+    that share most of a short template (e.g. "I Am Falling" -> "I Am Fading", sim=0.87).
+    """
+    if min_dur < max(800, sample_interval_ms):
+        return False
+    if existing.confidence < 0.92 or cue.confidence < 0.92:
+        return False
+    a_compact = re.sub(r"\s+", "", (existing.text or "").lower())
+    b_compact = re.sub(r"\s+", "", (cue.text or "").lower())
+    if not a_compact or not b_compact:
+        return False
+    if a_compact in b_compact or b_compact in a_compact:
+        return False
+    ka = _canonical_alnum(existing.text)
+    kb = _canonical_alnum(cue.text)
+    if not ka or not kb:
+        return False
+    return _levenshtein(ka, kb) >= 2 and not _is_ocr_confusable_delta(ka, kb)
+
+
+def _is_single_frame_substring_fade(shorter: str, longer: str) -> bool:
+    """Return True when a 1-frame fragment is an exact substring or 1-typo prefix/suffix of ``longer``."""
+    min_len = 2 if _is_cjk_heavy(shorter) else 4
+    if len(shorter) < min_len or len(longer) <= len(shorter):
+        return False
+    if shorter in longer:
         return True
+    # Tolerate a 1-character OCR typo inside a wipe-in/wipe-out prefix or suffix
+    # (e.g. "of our memorties are" vs "...all of our memories are").
+    s_len = len(shorter)
+    for delta in (0, -1, 1):
+        w_len = s_len + delta
+        if w_len < min_len or w_len >= len(longer):
+            continue
+        if (
+            string_similarity(shorter, longer[:w_len]) >= 0.85
+            or string_similarity(shorter, longer[-w_len:]) >= 0.85
+        ):
+            return True
+    return False
+
+
+def _fade_text_matches(
+    a: str,
+    b: str,
+    sim: float,
+    cfg: GroupingThresholds,
+    *,
+    is_single_frame: bool = False,
+) -> bool:
+    """Return True when two same-Y cues are strong or affix/substring fade-transition variants."""
     a_compact = re.sub(r"\s+", "", (a or "").lower())
     b_compact = re.sub(r"\s+", "", (b or "").lower())
     if not a_compact or not b_compact:
@@ -524,11 +890,30 @@ def _fade_text_matches(a: str, b: str, sim: float, cfg: GroupingThresholds) -> b
     shorter, longer = (
         (a_compact, b_compact) if len(a_compact) <= len(b_compact) else (b_compact, a_compact)
     )
-    if len(shorter) <= cfg.fade_short_text_max_chars or shorter in longer:
+    # Exact prefix/suffix wipe-in or horizontal-split fragment (e.g. "machi wa hisoyaka" ->
+    # "machi wa hisoyaka ni kimi wo kakushiteta", or "あの日" -> "あの日託した...") can have
+    # SequenceMatcher sim < fade_min_similarity when the fragment is <45% of the full line.
+    if _is_compact_affix(a_compact, b_compact):
+        return True
+    if is_single_frame and _is_single_frame_substring_fade(shorter, longer):
+        return True
+    if sim >= cfg.fade_strong_similarity:
         return True
     prefix_len = _shared_affix_len(a_compact, b_compact, from_end=False)
     suffix_len = _shared_affix_len(a_compact, b_compact, from_end=True)
     best_affix = max(prefix_len, suffix_len)
+    if (
+        best_affix >= cfg.fade_affix_min_chars
+        and len(shorter) >= cfg.fade_affix_min_chars
+        and best_affix >= len(shorter) - 1
+    ):
+        return True
+    if is_single_frame and _is_crossfade_blend(a_compact, b_compact):
+        return True
+    if sim < cfg.fade_min_similarity:
+        return False
+    if len(shorter) <= cfg.fade_short_text_max_chars or shorter in longer:
+        return True
     return best_affix >= cfg.fade_affix_min_chars and (
         best_affix >= len(shorter) - 1 or (best_affix / len(shorter)) >= 0.75
     )
@@ -541,6 +926,7 @@ def _should_merge_duplicate_cue(
     cfg: GroupingThresholds,
     *,
     has_intervening_same_layer_cue: bool = False,
+    sample_interval_ms: int = 0,
 ) -> bool:
     """Return True if ``cue`` is a temporal/fade duplicate of ``existing`` in the same layer."""
     if existing.layer_id is not None and cue.layer_id is not None and existing.layer_id != cue.layer_id:
@@ -566,16 +952,57 @@ def _should_merge_duplicate_cue(
 
     start_delta = abs(existing.start_ms - cue.start_ms)
     gap_ms = cue.start_ms - existing.end_ms
-    min_dur = min(max(0, existing.end_ms - existing.start_ms), max(0, cue.end_ms - cue.start_ms))
+    existing_dur = max(0, existing.end_ms - existing.start_ms)
+    cue_dur = max(0, cue.end_ms - cue.start_ms)
+    min_dur = min(existing_dur, cue_dur)
+    eff_fade_max_gap_ms = (
+        max(cfg.fade_max_gap_ms, int(round(sample_interval_ms * 1.25)))
+        if sample_interval_ms > 0
+        else cfg.fade_max_gap_ms
+    )
+    shorter_cue, longer_cue = (
+        (existing, cue)
+        if len(re.sub(r"\s+", "", existing.text)) <= len(re.sub(r"\s+", "", cue.text))
+        else (cue, existing)
+    )
+    spatial_partial_fragment = (
+        y_diff < cfg.same_y_band_tolerance
+        and gap_ms <= eff_fade_max_gap_ms
+        and _is_compact_affix(existing.text, cue.text)
+        and _bbox_horizontally_contained(shorter_cue.bbox, longer_cue.bbox)
+    )
     fade_transition_match = (
         y_diff < cfg.same_y_band_tolerance
-        and gap_ms <= cfg.fade_max_gap_ms
-        and min_dur <= cfg.fade_max_dur_ms
-        and _fade_text_matches(existing.text, cue.text, sim, cfg)
+        and gap_ms <= eff_fade_max_gap_ms
+        and not _is_distinct_high_conf_line_change(
+            existing,
+            cue,
+            min_dur=min_dur,
+            sample_interval_ms=sample_interval_ms,
+        )
+        and (
+            (
+                min_dur <= cfg.fade_max_dur_ms
+                and _fade_text_matches(
+                    existing.text,
+                    cue.text,
+                    sim,
+                    cfg,
+                    is_single_frame=(min_dur <= 500),
+                )
+            )
+            or spatial_partial_fragment
+        )
     )
     # The onset comparison spans both cues and needs a common explicit language.
     cue_lang = cue.lang if cue.lang == existing.lang else ""
-    if fade_transition_match and asr_transcript is not None and gap_ms > 0:
+    a_compact = re.sub(r"\s+", "", (existing.text or "").lower())
+    b_compact = re.sub(r"\s+", "", (cue.text or "").lower())
+    is_single_frame_lead_in = (
+        existing_dur <= 500 < cue_dur
+        and (_is_compact_affix(a_compact, b_compact) or _is_crossfade_blend(a_compact, b_compact))
+    )
+    if fade_transition_match and asr_transcript is not None and gap_ms > 0 and not is_single_frame_lead_in:
         from lyra_ocr.audio.asr import asr_has_new_prefix_onset
 
         if asr_has_new_prefix_onset(
@@ -628,6 +1055,20 @@ def _merge_cue_into_target(target: LyricCue, cue: LyricCue, cfg: GroupingThresho
     """Merge ``cue`` metadata, text, timing, and words into ``target`` in-place."""
     target_dur = max(0, target.end_ms - target.start_ms)
     cue_dur = max(0, cue.end_ms - cue.start_ms)
+    target_compact = re.sub(r"\s+", "", target.text.strip().lower())
+    cue_compact = re.sub(r"\s+", "", cue.text.strip().lower())
+    prefer_longer_superset = (
+        bool(target_compact)
+        and len(cue_compact) > len(target_compact)
+        and target_compact in cue_compact
+        and cue.confidence >= target.confidence - 0.10
+    )
+    avoid_shorter_substring = (
+        bool(cue_compact)
+        and len(cue_compact) < len(target_compact)
+        and cue_compact in target_compact
+        and target.confidence >= cue.confidence - 0.10
+    )
     prefer_longer_stable = (
         target_dur <= cfg.fade_max_dur_ms < cue_dur
         and len(cue.text.strip()) >= len(target.text.strip())
@@ -636,8 +1077,9 @@ def _merge_cue_into_target(target: LyricCue, cue: LyricCue, cfg: GroupingThresho
         cue_dur <= cfg.fade_max_dur_ms < target_dur
         and len(cue.text.strip()) < len(target.text.strip())
     )
-    if prefer_longer_stable or (
-        not avoid_shorter_fade
+    if prefer_longer_superset or prefer_longer_stable or (
+        not avoid_shorter_substring
+        and not avoid_shorter_fade
         and (
             cue.confidence > target.confidence
             or (
@@ -670,21 +1112,13 @@ def _merge_cue_into_target(target: LyricCue, cue: LyricCue, cfg: GroupingThresho
         target.words = _merge_cue_words(target.words, cue.words)
 
 
-def dedupe_and_group(
+def _merge_duplicate_cues_pass(
     cues: list[LyricCue],
+    asr_transcript: Any,
+    cfg: GroupingThresholds,
     *,
-    asr_transcript: Any = None,
-    primary_layer_cues: list[LyricCue] | None = None,
-    thresholds: GroupingThresholds | None = None,
+    sample_interval_ms: int = 0,
 ) -> list[LyricCue]:
-    """Deduplicate repeated OCR cues within each layer, resolve multiline cues, and clamp overlaps."""
-    if not cues:
-        return []
-
-    cfg = thresholds or DEFAULT_GROUPING_THRESHOLDS
-    for cue in cues:
-        cue.start_ms = max(0, cue.start_ms)
-
     sorted_cues = sorted(cues, key=_cue_sort_key)
     merged: list[LyricCue] = []
     merged_by_layer: dict[Any, list[LyricCue]] = defaultdict(list)
@@ -708,8 +1142,14 @@ def dedupe_and_group(
             max_dissimilar_start = -1
             for existing in reversed(layer_cues):
                 intervening_by_id[id(existing)] = max_dissimilar_start > existing.start_ms
+                y_close = abs(existing.y_center - cue.y_center) <= cfg.dedupe_max_y_diff
+                same_voice_band = y_close and (
+                    abs(existing.y_center - cue.y_center) >= cfg.same_y_band_tolerance
+                    or _horizontally_related_same_y(existing, cue)
+                )
                 if (
-                    existing.start_ms < cue.start_ms
+                    same_voice_band
+                    and existing.start_ms < cue.start_ms
                     and string_similarity(existing.text, cue.text) < cfg.dedupe_text_similarity
                 ):
                     if existing.start_ms > max_dissimilar_start:
@@ -725,6 +1165,7 @@ def dedupe_and_group(
                 asr_transcript,
                 cfg,
                 has_intervening_same_layer_cue=intervening_by_id[id(existing)],
+                sample_interval_ms=sample_interval_ms,
             ):
                 matched_target = existing
                 break
@@ -739,12 +1180,48 @@ def dedupe_and_group(
             merged.append(cue)
             merged_by_layer[cue.layer_id].append(cue)
 
+    return merged
+
+
+def dedupe_and_group(
+    cues: list[LyricCue],
+    *,
+    asr_transcript: Any = None,
+    primary_layer_cues: list[LyricCue] | None = None,
+    thresholds: GroupingThresholds | None = None,
+    sample_interval_ms: int = 0,
+) -> list[LyricCue]:
+    """Deduplicate repeated OCR cues within each layer, resolve multiline cues, and clamp overlaps."""
+    if not cues:
+        return []
+
+    cfg = thresholds or DEFAULT_GROUPING_THRESHOLDS
+    for cue in cues:
+        cue.start_ms = max(0, cue.start_ms)
+
+    cues = _join_horizontal_fragments_in_layers(cues, cfg)
+    merged = _merge_duplicate_cues_pass(
+        cues,
+        asr_transcript,
+        cfg,
+        sample_interval_ms=sample_interval_ms,
+    )
+    before_multiline = len(merged)
     merged = resolve_simultaneous_multiline_cues(
         merged,
         asr_transcript=asr_transcript,
         primary_layer_cues=primary_layer_cues,
         thresholds=cfg,
     )
+    # If simultaneous same-Y horizontal fragments were joined into full lines, run one
+    # more duplicate-merge pass so the newly assembled line merges with adjacent full cues.
+    if len(merged) < before_multiline:
+        merged = _merge_duplicate_cues_pass(
+            merged,
+            asr_transcript,
+            cfg,
+            sample_interval_ms=sample_interval_ms,
+        )
 
     by_layer: dict[Any, list[LyricCue]] = defaultdict(list)
     for cue in merged:

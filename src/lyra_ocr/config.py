@@ -27,6 +27,15 @@ class LayerDiscoveryThresholds:
     side_lyric_min_tracks: int = 12
     side_lyric_min_distinct_texts: int = 10
     side_lyric_max_credit_ratio: float = 0.35
+    aligned_edge_max_stddev: float = 0.035
+    aligned_edge_min_tracks: int = 8
+    aligned_edge_min_distinct_texts: int = 6
+    aligned_edge_cluster_tol: float = 0.04
+    credit_wall_min_simultaneous: int = 5
+    credit_wall_min_overlap_ratio: float = 0.50
+    credit_wall_min_y_sep: float = 0.030
+    credit_wall_max_cx_diff: float = 0.35
+    credit_wall_min_y_span: float = 0.20
     hud_code_max_len: int = 6
     hud_code_min_ratio: float = 0.60
     lyric_min_tracks: int = 4
@@ -318,6 +327,25 @@ class ASRAlignmentThresholds:
     boundary_gate_asr_margin_ms: int = 2500
 
 
+@dataclass(frozen=True)
+class TimingThresholds:
+    """Acoustic evidence used to refine visual timestamps."""
+
+    hop_ms: int = 10
+    quiet_ms: int = 100
+    attack_ms: int = 80
+    sustained_ratio: float = 0.75
+    quiet_ratio: float = 0.6
+    contrast_ratio: float = 0.2
+    noise_floor: float = 0.01
+    active_ratio: float = 0.20
+    peak_percentile: float = 95
+    visual_drift_ms: int = 300
+    asr_tolerance_ms: int = 120
+    asr_match_ratio: float = 0.8
+
+
+DEFAULT_TIMING_THRESHOLDS = TimingThresholds()
 DEFAULT_LAYER_DISCOVERY_THRESHOLDS = LayerDiscoveryThresholds()
 DEFAULT_GROUPING_THRESHOLDS = GroupingThresholds()
 DEFAULT_CLASSIFICATION_THRESHOLDS = ClassificationThresholds()
@@ -326,6 +354,8 @@ DEFAULT_VOCAL_ISOLATION_THRESHOLDS = VocalIsolationThresholds()
 DEFAULT_ASR_ALIGNMENT_THRESHOLDS = ASRAlignmentThresholds()
 
 __all__ = [
+    "TimingThresholds",
+    "DEFAULT_TIMING_THRESHOLDS",
     "ASRAlignmentThresholds",
     "ClassificationThresholds",
     "DEFAULT_ASR_ALIGNMENT_THRESHOLDS",

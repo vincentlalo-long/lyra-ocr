@@ -89,7 +89,39 @@ from lyra_ocr.track import (
     _seg_occ_count,
     _segments_text_overlap_score,
     consolidate_track_segments,
+    split_sustained_segment_transitions,
 )
+
+
+def _segment_spatial_info(
+    seg: dict[str, Any],
+    occurrences: list[dict[str, Any]],
+    fallback_bbox: list[int],
+    fallback_x: float,
+    fallback_y: float,
+    frame_width: int,
+    frame_height: int,
+) -> tuple[list[int], float, float]:
+    """Return segment-local median bbox and normalized center when occurrence boxes exist."""
+    if not occurrences:
+        return list(fallback_bbox), fallback_x, fallback_y
+    s_start = int(seg.get("start_ms", 0))
+    s_end = int(seg.get("end_ms", s_start))
+    boxes = [
+        o["bbox"]
+        for o in occurrences
+        if isinstance(o, dict)
+        and s_start <= int(o.get("timestamp_ms", -1)) <= s_end
+        and isinstance(o.get("bbox"), list)
+        and len(o["bbox"]) == 4
+    ]
+    if not boxes:
+        return list(fallback_bbox), fallback_x, fallback_y
+    mid = len(boxes) // 2
+    med_bbox = [int(sorted(b[k] for b in boxes)[mid]) for k in range(4)]
+    cx = float((med_bbox[0] + med_bbox[2]) / 2.0 / max(1, frame_width))
+    cy = float((med_bbox[1] + med_bbox[3]) / 2.0 / max(1, frame_height))
+    return med_bbox, cx, cy
 
 
 def _quality_gate(
@@ -135,6 +167,8 @@ def select_cues(
     reference_config: ReferenceConfig | None = None,
     sample_interval_ms: int = 1000,
     vocal_lang: str | None = None,
+    verified_lockstep_track_ids: set[str] | None = None,
+    track_lang_overrides: dict[str, str] | None = None,
 ) -> tuple[list[LyricCue], list[dict[str, Any]]]:
     accepted_cues: list[LyricCue] = []
     skipped_records: list[dict[str, Any]] = []
@@ -164,6 +198,12 @@ def select_cues(
             features = {}
         layer_id = features.get("layer_id")
         track_lang = features.get("lang") or features.get("line_lang") or "und"
+        is_lockstep_verified = bool(
+            verified_lockstep_track_ids and tid in verified_lockstep_track_ids
+        )
+        if track_lang_overrides and tid in track_lang_overrides:
+            track_lang = track_lang_overrides[tid]
+            layer_id = f"lang_override:{track_lang}"
         if not norm_vocal_lang or norm_vocal_lang in ("auto", "und"):
             is_primary_sung_lang = True
         else:
@@ -187,10 +227,21 @@ def select_cues(
             y_center = 0.0
 
         # Segment-level evaluation
-        segments = track.get("segments") or []
-        if not isinstance(segments, list):
-            segments = []
-        segments = consolidate_track_segments([seg for seg in segments if isinstance(seg, dict)])
+        raw_segments = track.get("segments") or []
+        if not isinstance(raw_segments, list):
+            raw_segments = []
+        segments = [seg for seg in raw_segments if isinstance(seg, dict)]
+        track_occs = track.get("occurrences") or []
+        if not isinstance(track_occs, list):
+            track_occs = []
+        has_seg_human_labels = any(
+            f"{tid}.{seg.get('segment_id')}" in human_labels
+            for seg in segments
+            if seg.get("segment_id") is not None
+        )
+        if segments and track_occs and not has_seg_human_labels:
+            segments = split_sustained_segment_transitions(segments, track_occs)
+        segments = consolidate_track_segments(segments)
         if not segments:
             fallback_seg: dict[str, Any] = {
                 "segment_id": None,
@@ -256,7 +307,19 @@ def select_cues(
                 "split_title_card_fragment",
                 "boundary_credit_or_signoff",
                 "boundary_unvoiced_or_credit",
+                "persistent_overlay",
             }
+            seg_lockstep_verified = False
+            if (
+                is_lockstep_verified
+                and not has_human_label
+                and not any(f in qa_flags for f in blocked_rescue_flags)
+            ):
+                seg_label = "lyric"
+                seg_decision = "accept"
+                seg_lockstep_verified = True
+                if "multilingual_lockstep_verified" not in qa_flags:
+                    qa_flags.append("multilingual_lockstep_verified")
             valid_rescue_source = eff_ref_source in (
                 "manual",
                 "lrclib_synced",
@@ -375,7 +438,7 @@ def select_cues(
             lang_profile = get_language_profile(track_lang)
             is_non_en = bool(track_lang and track_lang != "und" and lang_profile.bypass_en_oov_gate)
             is_trusted_lyric_layer = (
-                features.get("layer_kind") == "lyric"
+                (features.get("layer_kind") == "lyric" or seg_lockstep_verified)
                 and (seg_conf is None or seg_conf >= 0.70)
                 and quality >= cfg.min_text_quality_hard
             )
@@ -424,11 +487,23 @@ def select_cues(
             cue_flags = [gate_reason] if gate_reason else []
             if is_ref_rescued and "reference_rescue" not in cue_flags:
                 cue_flags.append("reference_rescue")
+            if seg_lockstep_verified and "multilingual_lockstep_verified" not in cue_flags:
+                cue_flags.append("multilingual_lockstep_verified")
 
             seg_start_ms = int(seg.get("start_ms", track.get("start_ms", 0)))
             seg_end_ms = int(seg.get("end_ms", seg_start_ms))
             if seg_end_ms <= seg_start_ms:
                 seg_end_ms = seg_start_ms + 300
+
+            seg_bbox, seg_x_center, seg_y_center = _segment_spatial_info(
+                seg,
+                track_occs,
+                bbox,
+                x_center,
+                y_center,
+                frame_width,
+                frame_height,
+            )
 
             cue = LyricCue(
                 start_ms=seg_start_ms,
@@ -440,9 +515,9 @@ def select_cues(
                 confidence=float(seg_conf if seg_conf is not None else 0.0),
                 decision=cue_decision,
                 review_required=(cue_decision == "review"),
-                bbox=bbox,
-                x_center=x_center,
-                y_center=y_center,
+                bbox=seg_bbox,
+                x_center=seg_x_center,
+                y_center=seg_y_center,
                 correction=corr_info,
                 qa_flags=cue_flags,
                 ocr_confidence=seg_conf,

@@ -45,6 +45,82 @@ def _count_distinct_texts(
     return len(clusters)
 
 
+def _script_family(text: str) -> str:
+    """Coarse script bucket for simultaneous credit-wall detection."""
+    if not text:
+        return "other"
+    cjk = sum(
+        1
+        for ch in text
+        if ("\u3040" <= ch <= "\u30ff")
+        or ("\u3400" <= ch <= "\u4dbf")
+        or ("\u4e00" <= ch <= "\u9fff")
+    )
+    hangul = sum(1 for ch in text if "\uac00" <= ch <= "\ud7af")
+    latin = sum(1 for ch in text if ("A" <= ch <= "Z") or ("a" <= ch <= "z") or ("\u00c0" <= ch <= "\u024f") or ("\u1e00" <= ch <= "\u1eff"))
+    cyrillic = sum(1 for ch in text if "\u0400" <= ch <= "\u04ff")
+    best_count, best_name = max(
+        ((cjk, "cjk"), (hangul, "hangul"), (latin, "latin"), (cyrillic, "cyrillic")),
+        key=lambda kv: kv[0],
+    )
+    return best_name if best_count > 0 else "other"
+
+
+def _detect_credit_wall_indices(
+    track_info: Sequence[dict[str, Any]],
+    cfg: LayerDiscoveryThresholds,
+) -> set[int]:
+    """Identify tracks appearing inside a simultaneous multi-row credit/cast wall.
+
+    A credit wall renders >= ``credit_wall_min_simultaneous`` distinct vertical rows
+    of the same script family simultaneously in the same horizontal zone spanning at
+    least ``credit_wall_min_y_span`` of frame height (e.g. anime ending cast rolls).
+    """
+    n = len(track_info)
+    if n < cfg.credit_wall_min_simultaneous:
+        return set()
+
+    flagged: set[int] = set()
+    for i, a in enumerate(track_info):
+        ta = a["track"]
+        a_start, a_end = int(ta.start_ms), int(ta.end_ms)
+        a_dur = max(1, a_end - a_start)
+        fam_a = a["script_family"]
+        if fam_a == "other":
+            continue
+
+        co_cys: list[float] = [a["cy"]]
+        for j, b in enumerate(track_info):
+            if i == j or b["script_family"] != fam_a:
+                continue
+            if abs(a["cx"] - b["cx"]) > cfg.credit_wall_max_cx_diff:
+                continue
+            tb = b["track"]
+            b_start, b_end = int(tb.start_ms), int(tb.end_ms)
+            ov = min(a_end, b_end) - max(a_start, b_start)
+            if ov <= 0:
+                continue
+            b_dur = max(1, b_end - b_start)
+            union = a_dur + b_dur - ov
+            if union > 0 and (ov / union) >= cfg.credit_wall_min_overlap_ratio:
+                co_cys.append(b["cy"])
+
+        if len(co_cys) < cfg.credit_wall_min_simultaneous:
+            continue
+        co_cys.sort()
+        distinct_rows = 1
+        last_cy = co_cys[0]
+        for cy_val in co_cys[1:]:
+            if (cy_val - last_cy) >= cfg.credit_wall_min_y_sep:
+                distinct_rows += 1
+                last_cy = cy_val
+        y_span = co_cys[-1] - co_cys[0]
+        if distinct_rows >= cfg.credit_wall_min_simultaneous and y_span >= cfg.credit_wall_min_y_span:
+            flagged.add(i)
+
+    return flagged
+
+
 def discover_layers(
     tracks: list[TextTrack],
     frame_w: int = 1280,
@@ -65,19 +141,28 @@ def discover_layers(
         return []
 
     cfg = thresholds or DEFAULT_LAYER_DISCOVERY_THRESHOLDS
+    eff_w = max(1, frame_w)
+    eff_h = max(1, frame_h)
 
-    # 1. Extract spatial centroids and dominant text per track
+    # 1. Extract 3-edge spatial anchors (x1, cx, x2, cy) and dominant text per track
     track_info = []
     for tr in tracks:
         feat = tr.features or {}
+        has_bbox = bool(tr.bbox and len(tr.bbox) >= 4 and tr.bbox[2] > tr.bbox[0])
         mc = feat.get("mean_centroid")
         if mc and len(mc) >= 2:
             cx, cy = float(mc[0]), float(mc[1])
-        elif tr.bbox and len(tr.bbox) >= 4:
-            cx = ((tr.bbox[0] + tr.bbox[2]) / 2.0) / max(1, frame_w)
-            cy = ((tr.bbox[1] + tr.bbox[3]) / 2.0) / max(1, frame_h)
+        elif has_bbox:
+            cx = ((tr.bbox[0] + tr.bbox[2]) / 2.0) / eff_w
+            cy = ((tr.bbox[1] + tr.bbox[3]) / 2.0) / eff_h
         else:
             cx, cy = 0.5, 0.5
+
+        if has_bbox:
+            x1 = max(0.0, min(1.0, float(tr.bbox[0]) / eff_w))
+            x2 = max(0.0, min(1.0, float(tr.bbox[2]) / eff_w))
+        else:
+            x1, x2 = cx, cx
 
         dom_text = feat.get("dominant_text", "")
         if not dom_text:
@@ -92,20 +177,55 @@ def discover_layers(
         if tr.features is None:
             tr.features = {}
         tr.features["line_lang"] = line_lang
-        track_info.append({"track": tr, "cx": cx, "cy": cy, "text": dom_text, "line_lang": line_lang})
+        track_info.append({
+            "track": tr,
+            "x1": x1,
+            "cx": cx,
+            "x2": x2,
+            "cy": cy,
+            "has_bbox": has_bbox,
+            "text": dom_text,
+            "line_lang": line_lang,
+            "script_family": _script_family(dom_text),
+            "is_credit_wall": False,
+        })
 
-    # 2. Cluster tracks into 2D spatial groups (primarily by Y band, secondarily by horizontal span)
+    # Detect simultaneous multi-row credit/cast walls before clustering so cast rows
+    # never contaminate same-Y lyric streams from earlier in the video.
+    credit_wall_indices = _detect_credit_wall_indices(track_info, cfg)
+    for idx in credit_wall_indices:
+        track_info[idx]["is_credit_wall"] = True
+
+    # 2. Cluster tracks into 2D spatial groups (Y band + 3-edge horizontal coherence)
     clusters: list[list[dict]] = []
     for info in track_info:
         best_cluster = None
         best_dist = float("inf")
         for cl in clusters:
+            if cl[0]["is_credit_wall"] != info["is_credit_wall"]:
+                continue
             avg_cy = sum(item["cy"] for item in cl) / len(cl)
-            avg_cx = sum(item["cx"] for item in cl) / len(cl)
             cy_diff = abs(info["cy"] - avg_cy)
+            if cy_diff > cfg.cluster_cy_tolerance:
+                continue
+
+            avg_cx = sum(item["cx"] for item in cl) / len(cl)
             cx_diff = abs(info["cx"] - avg_cx)
-            if cy_diff <= cfg.cluster_cy_tolerance and cx_diff <= cfg.cluster_cx_tolerance:
-                dist = cy_diff * cfg.cluster_cy_weight + cx_diff
+            edge_match = False
+            horiz_dist = cx_diff
+            if info["has_bbox"] and any(item["has_bbox"] for item in cl):
+                bbox_items = [item for item in cl if item["has_bbox"]]
+                avg_x1 = sum(item["x1"] for item in bbox_items) / len(bbox_items)
+                avg_x2 = sum(item["x2"] for item in bbox_items) / len(bbox_items)
+                x1_diff = abs(info["x1"] - avg_x1)
+                x2_diff = abs(info["x2"] - avg_x2)
+                min_edge_diff = min(x1_diff, x2_diff)
+                if min_edge_diff <= cfg.aligned_edge_cluster_tol:
+                    edge_match = True
+                    horiz_dist = min(cx_diff, min_edge_diff)
+
+            if cx_diff <= cfg.cluster_cx_tolerance or edge_match:
+                dist = cy_diff * cfg.cluster_cy_weight + horiz_dist
                 if dist < best_dist:
                     best_dist = dist
                     best_cluster = cl
@@ -121,42 +241,68 @@ def discover_layers(
     # Sort clusters by mean Y from top to bottom
     clusters.sort(key=lambda cl: sum(item["cy"] for item in cl) / len(cl))
 
+    import statistics
+
     for layer_id, cl in enumerate(clusters, start=1):
         cys = [item["cy"] for item in cl]
         cxs = [item["cx"] for item in cl]
+        x1s = [item["x1"] for item in cl]
+        x2s = [item["x2"] for item in cl]
         cy_min, cy_max = min(cys), max(cys)
         avg_cx = sum(cxs) / len(cxs)
         avg_cy = sum(cys) / len(cys)
+        avg_x1 = sum(x1s) / len(x1s)
+        avg_x2 = sum(x2s) / len(x2s)
 
         durs = [item["track"].end_ms - item["track"].start_ms for item in cl]
-        import statistics
-
         med_dur = statistics.median(durs) if durs else 0
         std_cx = statistics.pstdev(cxs) if len(cxs) > 1 else 0.0
+        bbox_items = [item for item in cl if item["has_bbox"]]
+        if len(bbox_items) >= max(2, len(cl) // 2):
+            std_x1 = statistics.pstdev([item["x1"] for item in bbox_items])
+            std_x2 = statistics.pstdev([item["x2"] for item in bbox_items])
+            best_align_std = min(std_cx, std_x1, std_x2)
+        else:
+            std_x1 = std_cx
+            std_x2 = std_cx
+            best_align_std = std_cx
 
+        is_credit_wall_cluster = any(item["is_credit_wall"] for item in cl)
         texts = [item["text"] for item in cl if item["text"]]
         n_distinct = _count_distinct_texts(texts, sim_threshold=cfg.text_similarity_threshold)
         total_tracks = len(cl)
 
-        # Off-center check: centered lyrics sit in [center_cx_min, center_cx_max].
-        # Left/right anime staff credits are sparse/colon-formatted; however, a laser-aligned
-        # side lyric column (e.g. MV lyrics right-aligned at cx≈0.74, std_cx≈0.001, >=12 lines)
-        # is a genuine dynamic lyric stream and must not be hard-rejected.
+        # Position-invariant 3-edge typography alignment check:
+        # Accept centered streams [center_cx_min, center_cx_max] OR any tightly aligned
+        # left-edge (x1), center (cx), or right-edge (x2) dynamic lyric stream that is
+        # neither credit-formatted nor part of a simultaneous credit wall.
         n_credit_like = sum(
             1
             for t in texts
             if ":" in t or bool(re.search(r"\b(?:by|staff|director|produced|music)\b", t, re.IGNORECASE))
         )
+        credit_ratio_ok = (n_credit_like / max(1, len(texts))) < cfg.side_lyric_max_credit_ratio
         is_aligned_side_lyric = (
-            cfg.side_lyric_cx_min <= avg_cx <= cfg.side_lyric_cx_max
-            and std_cx <= cfg.side_lyric_max_cx_stddev
-            and total_tracks >= cfg.side_lyric_min_tracks
-            and n_distinct >= cfg.side_lyric_min_distinct_texts
-            and (n_credit_like / max(1, len(texts))) < cfg.side_lyric_max_credit_ratio
+            not is_credit_wall_cluster
+            and credit_ratio_ok
+            and (
+                (
+                    cfg.side_lyric_cx_min <= avg_cx <= cfg.side_lyric_cx_max
+                    and std_cx <= cfg.side_lyric_max_cx_stddev
+                    and total_tracks >= cfg.side_lyric_min_tracks
+                    and n_distinct >= cfg.side_lyric_min_distinct_texts
+                )
+                or (
+                    best_align_std <= cfg.aligned_edge_max_stddev
+                    and total_tracks >= cfg.aligned_edge_min_tracks
+                    and n_distinct >= cfg.aligned_edge_min_distinct_texts
+                )
+            )
         )
         is_off_center = (
-            (not is_aligned_side_lyric and (avg_cx < cfg.center_cx_min or avg_cx > cfg.center_cx_max))
-            or std_cx > cfg.max_cx_stddev
+            is_credit_wall_cluster
+            or (not is_aligned_side_lyric and (avg_cx < cfg.center_cx_min or avg_cx > cfg.center_cx_max))
+            or best_align_std > cfg.max_cx_stddev
         )
 
         # Reject clusters dominated by short uppercase/digit HUD codes (e.g. '00A01', 'CODE-3')
@@ -167,9 +313,10 @@ def discover_layers(
         )
         is_code_dominated = len(texts) > 0 and (n_code_noise / len(texts)) >= cfg.hud_code_min_ratio
 
-        # Distinguish dynamic lyric stream vs static watermark overlay
-        # Dynamic lyric: multiple distinct lines appearing over time, centered, reasonable duration
-        if (
+        # Distinguish dynamic lyric stream vs static watermark / credit-wall overlay
+        if is_credit_wall_cluster:
+            kind = "overlay"
+        elif (
             total_tracks >= cfg.lyric_min_tracks
             and not is_off_center
             and not is_code_dominated
@@ -213,9 +360,12 @@ def discover_layers(
         cluster_meta.append(
             {
                 "layer": layer,
+                "avg_x1": avg_x1,
                 "avg_cx": avg_cx,
+                "avg_x2": avg_x2,
                 "avg_cy": avg_cy,
                 "is_code_dominated": is_code_dominated,
+                "is_credit_wall": is_credit_wall_cluster,
                 "tracks": cl_tracks,
             }
         )
@@ -226,14 +376,14 @@ def discover_layers(
             t.features["layer_kind"] = kind
             t.features["lang"] = layer_lang
             t.features["allow_symspell"] = layer_allow_symspell
+            if is_credit_wall_cluster:
+                t.features["is_credit_wall"] = True
 
     # 4. Rescue sparse companion multi-line wrap bands adjacent to confirmed lyric layers
     lyric_metas = [m for m in cluster_meta if m["layer"].kind == "lyric"]
     for s_meta in cluster_meta:
         s_layer = s_meta["layer"]
-        if s_layer.kind != "sparse":
-            continue
-        if not (cfg.center_cx_min <= s_meta["avg_cx"] <= cfg.center_cx_max) or s_meta["is_code_dominated"]:
+        if s_layer.kind != "sparse" or s_meta["is_code_dominated"] or s_meta["is_credit_wall"]:
             continue
 
         for l_meta in lyric_metas:
@@ -246,6 +396,13 @@ def discover_layers(
                 continue
             y_dist = abs(s_meta["avg_cy"] - l_meta["avg_cy"])
             if not (cfg.companion_y_dist_min <= y_dist <= cfg.companion_y_dist_max):
+                continue
+            aligned_with_parent = (
+                (cfg.center_cx_min <= s_meta["avg_cx"] <= cfg.center_cx_max and abs(s_meta["avg_cx"] - l_meta["avg_cx"]) <= 0.15)
+                or abs(s_meta["avg_x1"] - l_meta["avg_x1"]) <= 0.06
+                or abs(s_meta["avg_x2"] - l_meta["avg_x2"]) <= 0.06
+            )
+            if not aligned_with_parent:
                 continue
 
             has_overlap = False

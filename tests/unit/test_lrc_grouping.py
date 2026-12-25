@@ -2104,7 +2104,7 @@ def test_synchronize_parallel_layer_timestamps_skips_asymmetric_and_far_cues():
     assert [(c.text, c.start_ms) for c in res_far] == [("日本語", 1000), ("english", 4500)]
 
 
-def test_synchronize_parallel_layer_timestamps_equal_count_no_overlap_syncs_by_index():
+def test_synchronize_parallel_layer_timestamps_equal_count_no_overlap_preserves_independent_lines():
     from lyra_ocr.lyric.layer_consolidation import synchronize_parallel_layer_timestamps
 
     # Fast-scrolling line where OCR detected ja before en/ja-Latn with zero overlap
@@ -2113,8 +2113,303 @@ def test_synchronize_parallel_layer_timestamps_equal_count_no_overlap_syncs_by_i
         LyricCue(start_ms=48280, end_ms=49440, text="senbonzakura", layer_id=2, lang="ja-Latn"),
         LyricCue(start_ms=48280, end_ms=49440, text="a thousand cherry trees", layer_id=3, lang="en"),
     ]
-    res = synchronize_parallel_layer_timestamps(cues)
-    assert all((c.start_ms, c.end_ms) == (48280, 49440) for c in res)
+    for preferred in (None, "ja"):
+        result = synchronize_parallel_layer_timestamps(cues, preferred_lang=preferred)
+        assert [(c.start_ms, c.end_ms) for c in result] == [(46480, 47780), (48280, 49440), (48280, 49440)]
 
-    res_pref = synchronize_parallel_layer_timestamps(cues, preferred_lang="ja")
-    assert all((c.start_ms, c.end_ms) == (46480, 47780) for c in res_pref)
+
+def test_sync_protects_words_and_neighboring_lines():
+    from lyra_ocr.lyric.layer_consolidation import synchronize_parallel_layer_timestamps
+
+    anchor = LyricCue(1000, 3000, "A", lang="ja", layer_id=1)
+    translation = LyricCue(1700, 3700, "B", lang="en", layer_id=2,
+                           words=[{"word": "B", "start_ms": 2800, "end_ms": 3500}])
+    result = synchronize_parallel_layer_timestamps([anchor, translation], preferred_lang="ja")
+    assert result[1].end_ms == 3700
+    assert all(c.words_fit_span() for c in result)
+    translation.words = []
+    previous = LyricCue(100, 1300, "before", lang="en", layer_id=2)
+    result = synchronize_parallel_layer_timestamps([previous, anchor, translation], preferred_lang="ja")
+    assert result[-1].start_ms == 1700
+
+
+def test_dedupe_joins_horizontal_same_y_fragments_and_merges_partial_wipe_ins():
+    from lyra_ocr.audio.asr import ASRSegment, ASRTranscript, ASRWord
+
+    # 1. Horizontally split same-Y boxes join left-to-right instead of dropping half
+    left = LyricCue(50000, 56000, "辿り着いた場所", lang="ja", layer_id=30, confidence=0.99, y_center=0.892, x_center=0.435, bbox=[704, 938, 970, 989], source_track_ids=[51])
+    right = LyricCue(50000, 56000, "蘇るあの記憶", lang="ja", layer_id=30, confidence=1.00, y_center=0.892, x_center=0.570, bbox=[980, 941, 1208, 988], source_track_ids=[53])
+    joined = dedupe_and_group([left, right], sample_interval_ms=1000)
+    assert len(joined) == 1
+    assert joined[0].text == "辿り着いた場所 蘇るあの記憶"
+
+    # 2. Short prefix wipe-in ("machi wa hisoyaka", sim=0.596 < 0.62) merges into full line
+    wipe_ro = LyricCue(43000, 43300, "machi wa hisoyaka", lang="ja-Latn", layer_id=32, confidence=0.97, y_center=0.946, bbox=[553, 995, 924, 1050], source_track_ids=[45])
+    full_ro = LyricCue(44000, 49000, "machi wa hisoyaka ni kimi wo kakushiteta", lang="ja-Latn", layer_id=32, confidence=1.00, y_center=0.946, bbox=[553, 992, 1365, 1050], source_track_ids=[47])
+    res_ro = dedupe_and_group([wipe_ro, full_ro], sample_interval_ms=1000)
+    assert len(res_ro) == 1
+    assert res_ro[0].text == "machi wa hisoyaka ni kimi wo kakushiteta"
+    assert (res_ro[0].start_ms, res_ro[0].end_ms) == (43000, 49000)
+
+    # 3. Full line followed at 1fps (1000ms gap) by higher-conf suffix fragment never downgrades
+    full_ja = LyricCue(152000, 153000, "何よりも守りたい希望が闇を貫くから", lang="ja", layer_id=30, confidence=0.98, y_center=0.893, bbox=[639, 942, 1272, 988], source_track_ids=[134])
+    frag_ja = LyricCue(154000, 158000, "希望が闇を貫くから", lang="ja", layer_id=30, confidence=1.00, y_center=0.893, bbox=[949, 941, 1272, 987], source_track_ids=[135])
+    res_ja = dedupe_and_group([full_ja, frag_ja], sample_interval_ms=1000)
+    assert len(res_ja) == 1
+    assert res_ja[0].text == "何よりも守りたい希望が闇を貫くから"
+    assert (res_ja[0].start_ms, res_ja[0].end_ms) == (152000, 158000)
+
+    # 4. 1-frame pre-vocal crossfade lead-in merges even when vocal starts at the full cue
+    blend = LyricCue(63000, 63300, "君のその痛み気真実は遠く", lang="ja", layer_id=30, confidence=0.99, y_center=0.893, bbox=[710, 943, 1182, 986], source_track_ids=[61])
+    target = LyricCue(64000, 68000, "君のその痛み 気づけないまま", lang="ja", layer_id=30, confidence=0.98, y_center=0.893, bbox=[707, 939, 1206, 989], source_track_ids=[62])
+    asr = ASRTranscript(
+        language="ja",
+        segments=[
+            ASRSegment(
+                text="君のその痛み気付けないまま",
+                start_ms=63640,
+                end_ms=69000,
+                words=[
+                    ASRWord("君", 63640, 64300),
+                    ASRWord("の", 64300, 65020),
+                    ASRWord("その", 65020, 65460),
+                    ASRWord("痛", 65460, 65860),
+                    ASRWord("み", 65860, 66340),
+                ],
+            )
+        ],
+    )
+    res_blend = dedupe_and_group([blend, target], asr_transcript=asr, sample_interval_ms=1000)
+    assert len(res_blend) == 1
+    assert res_blend[0].text == "君のその痛み 気づけないまま"
+
+    # 5. Sustained high-confidence distinct similar lines ("I Am Falling" -> "I Am Fading",
+    #    "すべてを失くして" -> "自分を失くして") stay separate at 1fps.
+    c_fall = LyricCue(73000, 74000, "I Am Falling", lang="en", layer_id=1, confidence=0.99, y_center=0.30, bbox=[605, 209, 1291, 423], source_track_ids=[32])
+    c_fade = LyricCue(75000, 77000, "I Am Fading", lang="en", layer_id=1, confidence=0.98, y_center=0.30, bbox=[612, 217, 1286, 406], source_track_ids=[32])
+    assert [c.text for c in dedupe_and_group([c_fall, c_fade], sample_interval_ms=1000)] == ["I Am Falling", "I Am Fading"]
+
+    c_ja1 = LyricCue(86000, 87000, "すべてを失くして", lang="ja", layer_id=6, confidence=0.99, y_center=0.72, bbox=[600, 715, 1300, 850], source_track_ids=[40])
+    c_ja2 = LyricCue(88000, 90000, "自分を失くして", lang="ja", layer_id=6, confidence=0.99, y_center=0.72, bbox=[600, 715, 1300, 850], source_track_ids=[40])
+    assert [c.text for c in dedupe_and_group([c_ja1, c_ja2], sample_interval_ms=1000)] == ["すべてを失くして", "自分を失くして"]
+
+    # 6. 1-frame wipe-out substring ("inalphase,") and 1-typo suffix ("of our memorties are") collapse cleanly
+    c_phase = LyricCue(117000, 120000, "This is our final phase, There's no way to retrace!", lang="ja-Latn", layer_id=47, confidence=0.98, y_center=0.93, bbox=[535, 975, 1463, 1041], source_track_ids=[124])
+    c_mid = LyricCue(120000, 120300, "inalphase,", lang="ja-Latn", layer_id=47, confidence=0.99, y_center=0.93, bbox=[716, 987, 922, 1028], source_track_ids=[125])
+    assert [c.text for c in dedupe_and_group([c_phase, c_mid], sample_interval_ms=1000)] == [
+        "This is our final phase, There's no way to retrace!"
+    ]
+
+    c_mem = LyricCue(72000, 77000, "One day you will laugh that all of our memories are", lang="en", layer_id=2, confidence=0.99, y_center=0.037, bbox=[534, 14, 1388, 67], source_track_ids=[84])
+    c_typo = LyricCue(78000, 78300, "of our memorties are", lang="en", layer_id=2, confidence=0.99, y_center=0.035, bbox=[1011, 15, 1386, 61], source_track_ids=[89])
+    assert [c.text for c in dedupe_and_group([c_mem, c_typo], sample_interval_ms=1000)] == [
+        "One day you will laugh that all of our memories are"
+    ]
+
+
+def test_share_parallel_english_hook_across_four_layer_amv_with_spanish_translation():
+    from lyra_ocr.lyric.grouping import share_solitary_cross_layer_cues
+
+    cues: list[LyricCue] = []
+    for idx, (s, e) in enumerate([(10000, 15000), (20000, 25000), (30000, 35000), (40000, 45000), (50000, 55000), (60000, 65000), (70000, 75000), (80000, 85000)]):
+        cues.append(LyricCue(s, e, f"日本語ライン{idx}", layer_id=45, lang="ja"))
+        cues.append(LyricCue(s, e, f"nihongo rain {idx}", layer_id=47, lang="ja-Latn"))
+        cues.append(LyricCue(s, e, f"English line {idx}", layer_id=2, lang="en"))
+        cues.append(LyricCue(s, e, f"Linea espanol {idx}", layer_id=3, lang="es"))
+
+    # At 56000..59000, EN + JA-Latn both show the English hook, ES translates it to Spanish,
+    # and JA has a back-to-back gap before 60000. JA must inherit exactly one copy.
+    cues.extend([
+        LyricCue(56000, 59000, "This is our final phase, There's no way to retrace!", layer_id=2, lang="en"),
+        LyricCue(56000, 59000, "Esta es nuestra fase final, que nadie puede reemplazar!", layer_id=3, lang="es"),
+        LyricCue(56000, 59000, "This is our final phase, There's no way to retrace!", layer_id=47, lang="ja-Latn"),
+    ])
+
+    res = share_solitary_cross_layer_cues(cues)
+    ja_hooks = [c for c in res if c.layer_id == 45 and "final phase" in c.text]
+    assert len(ja_hooks) == 1
+    assert "cross_layer_inherited" in ja_hooks[0].qa_flags
+
+
+def test_consolidate_retains_lockstep_verified_distant_harmony_cues():
+    from lyra_ocr.lyric.grouping import consolidate_language_layers
+
+    # Dominant Japanese layer at y=0.81 (12 cues)
+    cues = [
+        LyricCue(
+            start_ms=10000 + i * 5000,
+            end_ms=14000 + i * 5000,
+            text=f"日本語の歌詞ライン{i}",
+            y_center=0.81,
+            x_center=0.50,
+            layer_id=24,
+            lang="ja",
+            source_track_ids=[i + 1],
+        )
+        for i in range(12)
+    ]
+    # Distant mid-screen verified harmony layer (y=0.60, |Δy|=0.21 > 0.18, n=2 < 10)
+    cues.extend([
+        LyricCue(
+            start_ms=20000,
+            end_ms=24000,
+            text="（すまし顔の僕ら大切な瞬間が）",
+            y_center=0.60,
+            x_center=0.50,
+            layer_id=16,
+            lang="ja",
+            qa_flags=["multilingual_lockstep_verified"],
+            source_track_ids=[89],
+        ),
+        LyricCue(
+            start_ms=25000,
+            end_ms=29000,
+            text="（始まりかけていた知らなかったメロディ）",
+            y_center=0.60,
+            x_center=0.50,
+            layer_id=16,
+            lang="ja",
+            qa_flags=["multilingual_lockstep_verified"],
+            source_track_ids=[98],
+        ),
+        # Unverified overlapping noise at distant y=0.20 must STILL be dropped
+        LyricCue(
+            start_ms=30000,
+            end_ms=34000,
+            text="ノイズ字幕",
+            y_center=0.20,
+            x_center=0.15,
+            layer_id=99,
+            lang="ja",
+            source_track_ids=[999],
+        ),
+    ])
+
+    res = consolidate_language_layers(cues)
+    texts = [c.text for c in res]
+    assert "（すまし顔の僕ら大切な瞬間が）" in texts
+    assert "（始まりかけていた知らなかったメロディ）" in texts
+    assert "ノイズ字幕" not in texts
+    # All retained Japanese cues unify into layer_id=24
+    assert all(c.layer_id == 24 for c in res)
+
+
+def test_resolve_simultaneous_preserves_horizontal_dual_vocal_and_merges_stacked_wrap():
+    from lyra_ocr.lyric.grouping import resolve_simultaneous_multiline_cues
+
+    # 1. Left lead + right parenthesized harmony at nearly identical Y must BOTH survive
+    dual_same_y = [
+        LyricCue(
+            start_ms=60000,
+            end_ms=66000,
+            text="Mijikai furezu riffurein shikaketa noni",
+            y_center=0.86,
+            x_center=0.24,
+            bbox=[0, 905, 902, 955],
+            layer_id=27,
+            lang="ja-Latn",
+            source_track_ids=[26],
+        ),
+        LyricCue(
+            start_ms=60000,
+            end_ms=66000,
+            text="(warai nagara kimi ga namida kobosu shunkan)",
+            y_center=0.88,
+            x_center=0.75,
+            bbox=[979, 925, 1920, 975],
+            layer_id=27,
+            lang="ja-Latn",
+            source_track_ids=[28],
+        ),
+    ]
+    res_dual = resolve_simultaneous_multiline_cues(dual_same_y)
+    assert len(res_dual) == 2
+    assert res_dual[0].text == "Mijikai furezu riffurein shikaketa noni"
+    assert res_dual[1].text == "(warai nagara kimi ga namida kobosu shunkan)"
+
+    # 2. 2-line stacked left wrap (68-76s) + simultaneous right parenthesized harmony (67-76s)
+    # must merge ONLY the 2 stacked left lines while preserving the right harmony separately.
+    wrap_plus_harmony = [
+        LyricCue(
+            start_ms=67000,
+            end_ms=76000,
+            text="(Chúng ta lặng lẽ ngân lên khúc ca ấy)",
+            y_center=0.97,
+            x_center=0.80,
+            bbox=[1150, 1020, 1920, 1070],
+            layer_id=31,
+            lang="vi",
+            source_track_ids=[32],
+        ),
+        LyricCue(
+            start_ms=68000,
+            end_ms=76000,
+            text="Hòa vào cơn mưa chiều,",
+            y_center=0.915,
+            x_center=0.15,
+            bbox=[0, 965, 576, 1010],
+            layer_id=31,
+            lang="vi",
+            source_track_ids=[37],
+        ),
+        LyricCue(
+            start_ms=68000,
+            end_ms=76000,
+            text="một giai điệu chẳng thể nhớ tên",
+            y_center=0.97,
+            x_center=0.19,
+            bbox=[0, 1020, 748, 1070],
+            layer_id=31,
+            lang="vi",
+            source_track_ids=[35],
+        ),
+    ]
+    res_wrap = resolve_simultaneous_multiline_cues(wrap_plus_harmony)
+    assert len(res_wrap) == 2
+    assert res_wrap[0].text == "(Chúng ta lặng lẽ ngân lên khúc ca ấy)"
+    assert res_wrap[1].text == "Hòa vào cơn mưa chiều, một giai điệu chẳng thể nhớ tên"
+
+
+def test_dedupe_merges_same_band_segments_across_concurrent_other_band_voice():
+    # Two jittered OCR segments of a mid-screen harmony track (y=0.71, same track_id=87)
+    # with a concurrent lead vocal at y=0.97 starting in between them must still merge.
+    cues = [
+        LyricCue(
+            start_ms=151000,
+            end_ms=154000,
+            text="(Khuon mt binh than ay mot khoanh khac quy gia)",
+            y_center=0.71,
+            x_center=0.50,
+            confidence=0.94,
+            layer_id=31,
+            lang="vi",
+            source_track_ids=[87],
+        ),
+        LyricCue(
+            start_ms=152000,
+            end_ms=158000,
+            text="Hai ta cùng nhăn nhó nhìn lên trời âm u",
+            y_center=0.97,
+            x_center=0.50,
+            confidence=0.96,
+            layer_id=31,
+            lang="vi",
+            source_track_ids=[90],
+        ),
+        LyricCue(
+            start_ms=155000,
+            end_ms=158000,
+            text="(Khuon mat binh than ay-mot khoanh khc quy gia)",
+            y_center=0.71,
+            x_center=0.50,
+            confidence=0.95,
+            layer_id=31,
+            lang="vi",
+            source_track_ids=[87],
+        ),
+    ]
+    res = dedupe_and_group(cues, sample_interval_ms=1000)
+    assert len(res) == 2
+    assert any("Hai ta cùng nhăn nhó" in c.text for c in res)
+    assert sum(1 for c in res if "Khuon" in c.text) == 1
+

@@ -42,6 +42,7 @@ from lyra_ocr.config import (
 )
 from lyra_ocr.lang import detect_line_lang, get_language_profile, vote_layer_lang
 from lyra_ocr.layers import refresh_dict_tracks_layers
+from lyra_ocr.lyric.event_graph import verify_multilingual_lyric_events
 from lyra_ocr.lyric.export import write_cues_json, write_lrc, write_lrc_layers
 from lyra_ocr.lyric.grouping import (
     _merge_cue_into_target,
@@ -88,7 +89,7 @@ from lyra_ocr.track import string_similarity
 
 logger = logging.getLogger(__name__)
 CAPTION_CACHE_TTL_SECONDS = 3600.0
-BUILD_CACHE_VERSION = 8
+BUILD_CACHE_VERSION = 12
 
 # Defaults for keys added to the config signature without a cache version change.
 _LEGACY_CACHE_CONFIG_DEFAULTS = {
@@ -765,7 +766,18 @@ def filter_boundary_unvoiced_and_distractor_cues(
 
         in_intro = cue.start_ms <= intro_cutoff_ms
         in_outro = outro_cutoff_ms is not None and cue.end_ms >= outro_cutoff_ms
-        in_boundary = (in_intro or in_outro) if duration_ms > 0 else in_intro
+        # Also treat cues well past the end of dense ASR in the trailing quarter
+        # of the video as outro boundary candidates (e.g., an outro credit card
+        # followed by a long silent anime ED), while still requiring VAD silence
+        # or distractor text before dropping.
+        after_song_end = (
+            duration_ms > 0
+            and has_dense_asr
+            and last_asr_ms is not None
+            and cue.start_ms > last_asr_ms + asr_cfg.boundary_gate_asr_margin_ms
+            and cue.start_ms >= int(round(0.75 * duration_ms))
+        )
+        in_boundary = (in_intro or in_outro or after_song_end) if duration_ms > 0 else in_intro
         if not in_boundary:
             kept.append(cue)
             continue
@@ -1216,12 +1228,18 @@ def _sort_and_flicker_dedupe_layer(
     layer_cues: list[LyricCue],
     *,
     asr_transcript: Any = None,
+    sample_interval_ms: int = 0,
 ) -> list[LyricCue]:
     """Sort a single layer chronologically and merge overlapping/fade flicker duplicates."""
     ordered = sorted(layer_cues, key=lambda c: (c.start_ms, c.end_ms))
     if len(ordered) <= 1:
         return ordered
     cfg = DEFAULT_GROUPING_THRESHOLDS
+    eff_fade_gap = (
+        max(cfg.fade_max_gap_ms, int(round(sample_interval_ms * 1.25)))
+        if sample_interval_ms > 0
+        else cfg.fade_max_gap_ms
+    )
     deduped: list[LyricCue] = []
     for cue in ordered:
         max_dissimilar_start = -1
@@ -1237,15 +1255,7 @@ def _sort_and_flicker_dedupe_layer(
 
         matched: LyricCue | None = None
         for existing in deduped:
-            min_dur = min(
-                max(0, existing.end_ms - existing.start_ms),
-                max(0, cue.end_ms - cue.start_ms),
-            )
-            max_flicker_gap = (
-                max(cfg.merge_overlap_gap_ms, cfg.fade_max_gap_ms)
-                if min_dur <= cfg.fade_max_dur_ms
-                else cfg.merge_overlap_gap_ms
-            )
+            max_flicker_gap = max(cfg.merge_overlap_gap_ms, eff_fade_gap)
             if (cue.start_ms - existing.end_ms) > max_flicker_gap:
                 continue
             if _should_merge_duplicate_cue(
@@ -1254,6 +1264,7 @@ def _sort_and_flicker_dedupe_layer(
                 asr_transcript,
                 cfg,
                 has_intervening_same_layer_cue=intervening_by_id[id(existing)],
+                sample_interval_ms=sample_interval_ms,
             ):
                 matched = existing
                 break
@@ -1502,6 +1513,43 @@ def build_lrc_from_artifacts(
             art_path,
             audio_source_label=asr_source or "",
         )
+    # 2b. Position-invariant multilingual lockstep verification (rescues left/right/mid/harmony lyrics)
+    event_verif = verify_multilingual_lyric_events(
+        tracks,
+        frame_width=frame_width,
+        frame_height=frame_height,
+        duration_ms=duration_ms,
+        vocal_profile=vocal_profile,
+        human_labels=human_labels,
+        title=m_title,
+        artist=m_artist,
+        channel=m_channel,
+    )
+    if event_verif.verified_track_ids:
+        existing_pairs = set(prelim_pairs)
+        for tr in tracks:
+            if not isinstance(tr, dict):
+                continue
+            tid = str(tr.get("track_id", ""))
+            if tid not in event_verif.verified_track_ids:
+                continue
+            feats = tr.get("features") or {}
+            t_lang = event_verif.lang_overrides.get(tid) or (
+                feats.get("lang") or feats.get("line_lang") or "und"
+                if isinstance(feats, dict)
+                else "und"
+            )
+            segs = [s for s in (tr.get("segments") or []) if isinstance(s, dict) and str(s.get("text") or "").strip()]
+            texts = [str(s["text"]).strip() for s in segs] if segs else (
+                [str(feats.get("dominant_text") or "").strip()] if isinstance(feats, dict) else []
+            )
+            for txt in texts:
+                if txt and (t_lang, txt) not in existing_pairs:
+                    prelim_pairs.append((t_lang, txt))
+                    existing_pairs.add((t_lang, txt))
+                    if t_lang and t_lang != "und":
+                        tracks_langs.append(t_lang)
+
     vocal_lang = resolve_vocal_language(
         tracks_langs,
         explicit_lang=reference_cfg.vocal_lang,
@@ -1660,7 +1708,17 @@ def build_lrc_from_artifacts(
         reference_source=select_ref_source,
         reference_config=reference_cfg,
         vocal_lang=vocal_lang,
+        verified_lockstep_track_ids=event_verif.verified_track_ids,
+        track_lang_overrides=event_verif.lang_overrides,
     )
+
+    for cue in cues:
+        if cue.timing_source == "ocr":
+            cue.timing = {
+                "ocr_ms": cue.start_ms,
+                "ocr_end_ms": cue.end_ms,
+                "sample_interval_ms": sample_interval_ms,
+            }
 
     if refine:
         try:
@@ -1708,6 +1766,19 @@ def build_lrc_from_artifacts(
     # asr_transcript strictly for language-agnostic vocal/boundary gating above.
     asr_for_lang_ops = asr_transcript if vocal_lang is not None else None
 
+    # Consolidate same-language spatial layers BEFORE reference alignment when multiple
+    # spatial layers share a language (e.g. left-aligned Verse 1 + centered Verse 2 +
+    # harmonies), so whole-song reference coverage and gap filling see one unified stream.
+    did_pre_consolidate = False
+    if cues:
+        lids_by_lang: dict[str, set[Any]] = defaultdict(set)
+        for c in cues:
+            if c.layer_id is not None and c.lang and c.lang != "und":
+                lids_by_lang[c.lang].add(c.layer_id)
+        if any(len(lids) >= 2 for lids in lids_by_lang.values()):
+            cues = consolidate_language_layers(cues, asr_transcript=asr_for_lang_ops)
+            did_pre_consolidate = True
+
     # 5. Reference alignment (top-K ranking + rollback; ASR text replacement opt-in & sung-lang gated)
     n_reference_matches = 0
     n_reference_gap_fills = 0
@@ -1730,6 +1801,7 @@ def build_lrc_from_artifacts(
             layer_groups[lid] = _sort_and_flicker_dedupe_layer(
                 layer_groups[lid],
                 asr_transcript=asr_for_lang_ops,
+                sample_interval_ms=sample_interval_ms,
             )
 
         norm_vocal = (vocal_lang or "").strip().lower()
@@ -1841,6 +1913,7 @@ def build_lrc_from_artifacts(
                         layer_cues,
                         asr_transcript=asr_for_lang_ops,
                         primary_layer_cues=primary_layer_cues,
+                        sample_interval_ms=sample_interval_ms,
                     )
                     layer_groups[layer_id] = layer_cues
                 elif best_bundle is not None and not is_manual_bundle:
@@ -1851,20 +1924,23 @@ def build_lrc_from_artifacts(
 
         cues = processed_cues
 
-    # 6. Consolidate layers, primary-guided wrap grouping, cross-layer sharing, audit, and timing
-    primary_layer_cues = _select_primary_layer_cues(cues, vocal_lang)
-    if primary_layer_cues is not None:
-        cues = dedupe_and_group(
-            cues,
-            asr_transcript=asr_for_lang_ops,
-            primary_layer_cues=primary_layer_cues,
-        )
-    cues = consolidate_language_layers(cues, asr_transcript=asr_for_lang_ops)
+    # 6. Consolidate layers (if not already pre-consolidated), primary-guided wrap grouping, sharing, audit
+    if not did_pre_consolidate:
+        primary_layer_cues = _select_primary_layer_cues(cues, vocal_lang)
+        if primary_layer_cues is not None:
+            cues = dedupe_and_group(
+                cues,
+                asr_transcript=asr_for_lang_ops,
+                primary_layer_cues=primary_layer_cues,
+                sample_interval_ms=sample_interval_ms,
+            )
+        cues = consolidate_language_layers(cues, asr_transcript=asr_for_lang_ops)
     primary_layer_cues = _select_primary_layer_cues(cues, vocal_lang)
     cues = dedupe_and_group(
         cues,
         asr_transcript=asr_for_lang_ops,
         primary_layer_cues=primary_layer_cues,
+        sample_interval_ms=sample_interval_ms,
     )
     cues = share_solitary_cross_layer_cues(
         cues,
@@ -1957,6 +2033,16 @@ def build_lrc_from_artifacts(
     exported_cues = export_res.get("cues", cues)
     layers_meta = export_res.get("layers", [])
     primary_lang = export_res.get("primary", {}).get("lang", "")
+
+    if len(layers_meta) >= 2:
+        layer_counts = {
+            str(lm.get("lang") or lm.get("layer_id")): int(lm.get("n_cues", 0))
+            for lm in layers_meta
+            if int(lm.get("n_cues", 0)) >= DEFAULT_GROUPING_THRESHOLDS.audit_major_layer_min_cues
+        }
+        if len(layer_counts) >= 2 and len(set(layer_counts.values())) > 1:
+            summary = ", ".join(f"{k}={v}" for k, v in layer_counts.items())
+            reference_warnings.append(f"layer_cue_count_mismatch: {summary}")
 
     ref_warnings = list(reference_warnings)
     if ref_bundle_warnings:

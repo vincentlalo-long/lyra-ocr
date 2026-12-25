@@ -1585,6 +1585,44 @@ def test_filter_boundary_keeps_outro_lyric_when_vad_active_even_if_asr_ends_earl
     assert [s["text"] for s in skipped] == ["Some Silent Credit"]
 
 
+def test_filter_boundary_drops_silent_post_song_outro_credit_before_12pct_window():
+    from lyra_ocr.audio.asr import ASRSegment, ASRTranscript, ASRWord
+    from lyra_ocr.lyric.build import filter_boundary_unvoiced_and_distractor_cues
+    from lyra_ocr.lyric.models import LyricCue
+
+    # Song vocals end at 228s, followed by a credit card at 239-246s and a long ED until 282s
+    # (12% outro cutoff would be 248.2s, missing the 239-246s credit card without after_song_end).
+    duration_ms = 282094
+    vocal_profile = np.zeros(5650, dtype=np.float32)
+    vocal_profile[260:4560] = 0.9  # 13s..228s active singing
+
+    asr_transcript = ASRTranscript(
+        language="ja",
+        segments=[
+            ASRSegment(f"seg {i}", 14000 + i * 20000, 19000 + i * 20000, [ASRWord("a", 14000 + i * 20000, 19000 + i * 20000)])
+            for i in range(10)
+        ]
+        + [ASRSegment("last", 224000, 227890, [ASRWord("last", 224000, 227890)])],
+    )
+    cues = [
+        LyricCue(start_ms=222000, end_ms=228000, text="We only seek strength for that miracle shines in this world", ocr_confidence=0.98, source_track_ids=[200]),
+        LyricCue(start_ms=239000, end_ms=246000, text="Subtitle languages: English, Japanese, Spanish", ocr_confidence=0.99, source_track_ids=[212]),
+    ]
+    skipped: list[dict] = []
+    kept = filter_boundary_unvoiced_and_distractor_cues(
+        cues,
+        skipped,
+        duration_ms=duration_ms,
+        title="final phase",
+        artist="fripSide",
+        asr_transcript=asr_transcript,
+        vocal_profile=vocal_profile,
+        include_review=False,
+    )
+    assert [c.text for c in kept] == ["We only seek strength for that miracle shines in this world"]
+    assert [s["text"] for s in skipped] == ["Subtitle languages: English, Japanese, Spanish"]
+
+
 def test_filter_boundary_unvoiced_and_distractor_cues_preserves_sung_title_token():
     from lyra_ocr.audio.asr import ASRSegment, ASRTranscript, ASRWord
     from lyra_ocr.lyric.build import filter_boundary_unvoiced_and_distractor_cues

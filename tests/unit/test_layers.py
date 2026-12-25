@@ -322,3 +322,100 @@ def test_discover_layers_marks_repetitive_ocr_jitter_watermark_as_overlay():
     assert layers[0].kind == "overlay"
 
 
+def test_discover_layers_accepts_left_aligned_dynamic_lyric_stream():
+    # Left-aligned lyrics (x1 ≈ 0.005) with widely varying line lengths (cx in [0.06, 0.31])
+    # must be recognized via 3-edge alignment (std_x1 ≈ 0) instead of rejected as off-center.
+    lines_and_widths = [
+        ("雨の音が窓叩く", 0.16),
+        ("ベッドの中で聞いた", 0.20),
+        ("いつか借りたMDを", 0.19),
+        ("ローテーションしてみても", 0.27),
+        ("君が口ずさんでいた", 0.20),
+        ("曲名思い出せない", 0.18),
+        ("「晴れた日に雨なんて不思議だよね」", 0.38),
+        ("短いフレーズリフレインしかけたのに", 0.40),
+        ("退屈な毎日", 0.11),
+        ("繰り返して夏が来て", 0.21),
+    ]
+    tracks = []
+    for i, (txt, w_norm) in enumerate(lines_and_widths):
+        x1 = 0.005
+        cx = x1 + w_norm / 2.0
+        tracks.append(
+            _make_track(
+                track_id=700 + i,
+                start_ms=30000 + i * 4000,
+                end_ms=30000 + i * 4000 + 3000,
+                text=txt,
+                cx=cx,
+                cy=0.81,
+                w=w_norm,
+            )
+        )
+    layers = discover_layers(tracks)
+    lyric_layers = [l for l in layers if l.kind == "lyric"]
+    assert len(lyric_layers) == 1
+    assert lyric_layers[0].lang == "ja"
+    assert len(lyric_layers[0].track_ids) == len(lines_and_widths)
+
+
+def test_discover_layers_separates_simultaneous_credit_wall_from_same_y_lyrics():
+    # Left-aligned Verse 1 lyrics at y=0.81 (t=30..70s) plus a 6-row simultaneous anime
+    # cast credit wall at t=340..344s (including one cast row at y=0.81).
+    lyric_lines = [
+        ("雨の音が窓叩く", 0.16),
+        ("ベッドの中で聞いた", 0.20),
+        ("いつか借りたMDを", 0.19),
+        ("ローテーションしてみても", 0.27),
+        ("君が口ずさんでいた", 0.20),
+        ("曲名思い出せない", 0.18),
+        ("退屈な毎日", 0.12),
+        ("繰り返して夏が来て", 0.21),
+    ]
+    tracks = []
+    for i, (txt, w_norm) in enumerate(lyric_lines):
+        tracks.append(
+            _make_track(
+                track_id=800 + i,
+                start_ms=30000 + i * 4000,
+                end_ms=30000 + i * 4000 + 3000,
+                text=txt,
+                cx=0.005 + w_norm / 2.0,
+                cy=0.81,
+                w=w_norm,
+            )
+        )
+
+    cast_rows = [
+        ("ベル・クラネル", 0.20),
+        ("ヘスティア", 0.32),
+        ("アイズ・ヴァレンシュタイン", 0.44),
+        ("リュー・リオン", 0.56),
+        ("ヘファイストス", 0.68),
+        ("北原昌明", 0.81),  # Same Y as Verse 1 lyrics!
+    ]
+    for j, (name, cy) in enumerate(cast_rows):
+        tracks.append(
+            _make_track(
+                track_id=900 + j,
+                start_ms=340000,
+                end_ms=344000,
+                text=name,
+                cx=0.14,
+                cy=cy,
+                w=0.14,
+            )
+        )
+
+    layers = discover_layers(tracks)
+    lyric_tids = {tid for l in layers if l.kind == "lyric" for tid in l.track_ids}
+    overlay_tids = {tid for l in layers if l.kind == "overlay" for tid in l.track_ids}
+
+    for i in range(len(lyric_lines)):
+        assert (800 + i) in lyric_tids
+    for j in range(len(cast_rows)):
+        assert (900 + j) in overlay_tids
+        assert (900 + j) not in lyric_tids
+
+
+
