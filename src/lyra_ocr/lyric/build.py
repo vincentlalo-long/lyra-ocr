@@ -89,7 +89,7 @@ from lyra_ocr.track import string_similarity
 
 logger = logging.getLogger(__name__)
 CAPTION_CACHE_TTL_SECONDS = 3600.0
-BUILD_CACHE_VERSION = 13
+BUILD_CACHE_VERSION = 14
 
 # Defaults for keys added to the config signature without a cache version change.
 _LEGACY_CACHE_CONFIG_DEFAULTS = {

@@ -8,7 +8,7 @@ from typing import Any, Mapping
 from lyra_ocr.classify import _STAFF_CREDIT_RE, is_credit_or_staff_text
 from lyra_ocr.config import DEFAULT_GROUPING_THRESHOLDS
 from lyra_ocr.labels import load_labels_jsonl
-from lyra_ocr.lang import get_language_profile
+from lyra_ocr.lang import detect_line_lang, get_language_profile
 from lyra_ocr.lyric.correct import build_corpus_vocab, correct_text
 from lyra_ocr.lyric.models import CorrectionConfig, CorrectionInfo, LyricCue, ReferenceConfig
 from lyra_ocr.lyric.reference import best_reference_similarity, line_similarity
@@ -203,6 +203,24 @@ def select_cues(
         for lid, total in layer_totals.items()
         if total >= 2 and (layer_credits.get(lid, 0) / total) >= 0.40
     }
+    # Tracks that must never be absorbed as a preceding rejected opening half during
+    # sliding-karaoke stitching (credit layers, human rejects, and already-accepted tracks).
+    excluded_prev_track_ids: set[str] = set()
+    for tr in tracks:
+        if not isinstance(tr, dict):
+            continue
+        t_id = str(tr.get("track_id", ""))
+        if not t_id:
+            continue
+        feats = tr.get("features") if isinstance(tr.get("features"), dict) else {}
+        h_tr = human_labels.get(t_id) if isinstance(human_labels.get(t_id), dict) else {}
+        is_human_any = bool(h_tr.get("human_label") or h_tr.get("human_decision") or h_tr.get("tracking_error"))
+        is_accepted_other = (
+            (verified_lockstep_track_ids and t_id in verified_lockstep_track_ids)
+            or (tr.get("label") == "lyric" and (tr.get("decision") == "accept" or (include_review and tr.get("decision") == "review")))
+        )
+        if feats.get("layer_id") in credit_layer_ids or is_human_any or is_accepted_other:
+            excluded_prev_track_ids.add(t_id)
 
     eff_ref_source = reference_source
     eff_ref_lines: list[str] = []
@@ -506,6 +524,9 @@ def select_cues(
                     vocab=corpus_vocab,
                     segment=seg if seg_id is not None else None,
                     is_primary_sung_lang=is_primary_sung_lang,
+                    frame_height=frame_height,
+                    sample_interval_ms=sample_interval_ms,
+                    excluded_prev_track_ids=excluded_prev_track_ids,
                 )
 
             if not final_text.strip():
@@ -527,8 +548,13 @@ def select_cues(
             # A trusted reference line proves the OCR text is real lyrics even
             # when the garbled spelling trips the quality gate.
             reference_match = best_reference_similarity(final_text, eff_ref_lines)
-            lang_profile = get_language_profile(track_lang)
-            is_non_en = bool(track_lang and track_lang != "und" and lang_profile.bypass_en_oov_gate)
+            effective_gate_lang = track_lang
+            if (not effective_gate_lang or effective_gate_lang == "und") and corr_info.changed:
+                detected_after_corr = detect_line_lang(final_text)
+                if detected_after_corr and detected_after_corr != "und":
+                    effective_gate_lang = detected_after_corr
+            lang_profile = get_language_profile(effective_gate_lang)
+            is_non_en = bool(effective_gate_lang and effective_gate_lang != "und" and lang_profile.bypass_en_oov_gate)
             is_trusted_lyric_layer = (
                 (features.get("layer_kind") == "lyric" or seg_lockstep_verified)
                 and (seg_conf is None or seg_conf >= 0.70)

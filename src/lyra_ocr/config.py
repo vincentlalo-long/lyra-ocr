@@ -355,7 +355,32 @@ class TimingThresholds:
     asr_match_ratio: float = 0.8
 
 
+@dataclass(frozen=True)
+class SlidingKaraokeThresholds:
+    """Geometry-gated thresholds for disappearing/sliding karaoke text stitching."""
+
+    min_occ_confidence: float = 0.85
+    same_baseline_cy_tol: float = 0.015
+    min_height_ratio: float = 0.65
+    min_retreat_steps: int = 2
+    retreat_dx1_per_sec_h: float = 0.35
+    retreat_dx1_floor_h: float = 0.15
+    retreat_max_dx2_shrink_h: float = 0.35
+    monotonic_left_reset_h: float = 0.25
+    span_gain_margin_h: float = 0.35
+    right_expand_tol_h: float = 0.25
+    min_anchor_chars: int = 4
+    latin_max_prev_trailing_noise: int = 5
+    latin_max_next_leading_noise: int = 3
+    cjk_max_prev_trailing_noise: int = 2
+    cjk_max_next_leading_noise: int = 1
+    medoid_min_overlap_ratio: float = 0.75
+    step_gap_interval_mult: float = 2.0
+    min_step_gap_ms: int = 1200
+
+
 DEFAULT_TIMING_THRESHOLDS = TimingThresholds()
+DEFAULT_SLIDING_KARAOKE_THRESHOLDS = SlidingKaraokeThresholds()
 DEFAULT_LAYER_DISCOVERY_THRESHOLDS = LayerDiscoveryThresholds()
 DEFAULT_GROUPING_THRESHOLDS = GroupingThresholds()
 DEFAULT_CLASSIFICATION_THRESHOLDS = ClassificationThresholds()
@@ -366,6 +391,8 @@ DEFAULT_ASR_ALIGNMENT_THRESHOLDS = ASRAlignmentThresholds()
 __all__ = [
     "TimingThresholds",
     "DEFAULT_TIMING_THRESHOLDS",
+    "SlidingKaraokeThresholds",
+    "DEFAULT_SLIDING_KARAOKE_THRESHOLDS",
     "ASRAlignmentThresholds",
     "ClassificationThresholds",
     "DEFAULT_ASR_ALIGNMENT_THRESHOLDS",

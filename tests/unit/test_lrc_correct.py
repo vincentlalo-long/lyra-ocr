@@ -516,5 +516,257 @@ def test_consensus_does_not_pick_rare_truncated_fade_over_majority_full_line():
     assert text == full
 
 
+def test_sliding_karaoke_stitching_recovers_missing_head_and_ignores_static_subtitles():
+    # 1. Within-track sliding window: head vanishes before tail finishes appearing
+    tr_slide = {
+        "track_id": 29,
+        "start_ms": 28000,
+        "end_ms": 31000,
+        "label": "lyric",
+        "decision": "accept",
+        "features": {"dominant_text": "enten kachikan wo ima", "lang": "ja-Latn"},
+        "segments": [{"segment_id": 0, "start_ms": 28000, "end_ms": 31000, "text": "enten kachikan wo ima", "confidence": 0.98}],
+        "occurrences": [
+            {"timestamp_ms": 28000, "bbox": [287, 430, 496, 460], "text_norm": "mugen enten kachikano", "confidence": 0.93},
+            {"timestamp_ms": 29000, "bbox": [351, 430, 563, 460], "text_norm": "enten kachikan wo ima", "confidence": 0.99},
+            {"timestamp_ms": 30000, "bbox": [388, 430, 566, 460], "text_norm": "n kachikan wo ima", "confidence": 0.98},
+            {"timestamp_ms": 31000, "bbox": [402, 430, 565, 460], "text_norm": "kachikan wo ima", "confidence": 0.99},
+        ],
+    }
+    stitched, _, _ = correct_text(
+        tr_slide, [tr_slide], CorrectionConfig(method="consensus"), segment=tr_slide["segments"][0], frame_height=480
+    )
+    assert stitched == "mugen enten kachikan wo ima"
+
+    # method='none' must stay untouched
+    raw_only, _, _ = correct_text(
+        tr_slide, [tr_slide], CorrectionConfig(method="none"), segment=tr_slide["segments"][0], frame_height=480
+    )
+    assert raw_only == "enten kachikan wo ima"
+
+    # 2. Space & ASCII cleanliness preserved inside shared anchor ('hikari ga' over 'riga')
+    tr_space = {
+        "track_id": 106,
+        "start_ms": 78000,
+        "end_ms": 81000,
+        "label": "lyric",
+        "decision": "accept",
+        "features": {"dominant_text": "riga ima zero wo umu", "lang": "ja-Latn"},
+        "segments": [{"segment_id": 0, "start_ms": 78000, "end_ms": 81000, "text": "riga ima zero wo umu", "confidence": 0.99}],
+        "occurrences": [
+            {"timestamp_ms": 78000, "bbox": [300, 430, 513, 460], "text_norm": "hikari ga ima zero wo", "confidence": 0.99},
+            {"timestamp_ms": 79000, "bbox": [340, 430, 551, 460], "text_norm": "riga ima zero wo umu", "confidence": 0.99},
+            {"timestamp_ms": 80000, "bbox": [398, 430, 550, 460], "text_norm": "ma zero wo umu", "confidence": 0.98},
+            {"timestamp_ms": 81000, "bbox": [477, 430, 551, 460], "text_norm": "wo umu", "confidence": 0.94},
+        ],
+    }
+    stitched_sp, _, _ = correct_text(
+        tr_space, [tr_space], CorrectionConfig(method="consensus"), segment=tr_space["segments"][0], frame_height=480
+    )
+    assert stitched_sp == "hikari ga ima zero wo umu"
+
+    # 3. Preceding non-accepted overlay opening-half track stitches into sliding lyric track
+    tr_prev_overlay = {
+        "track_id": 199,
+        "start_ms": 169000,
+        "end_ms": 169000,
+        "label": "non_lyric",
+        "decision": "reject",
+        "features": {"dominant_text": "There is no god", "lang": "en"},
+        "occurrences": [
+            {"timestamp_ms": 169000, "bbox": [247, 430, 399, 460], "text_norm": "There is no god", "confidence": 0.98},
+        ],
+    }
+    tr_main = {
+        "track_id": 200,
+        "start_ms": 170000,
+        "end_ms": 174000,
+        "label": "lyric",
+        "decision": "accept",
+        "features": {"dominant_text": "is no god Wonderful new world", "lang": "ja-Latn"},
+        "segments": [{"segment_id": 0, "start_ms": 170000, "end_ms": 174000, "text": "is no god Wonderful new world", "confidence": 0.99}],
+        "occurrences": [
+            {"timestamp_ms": 170000, "bbox": [310, 430, 608, 460], "text_norm": "is no god Wonderful new world", "confidence": 0.99},
+            {"timestamp_ms": 171000, "bbox": [355, 430, 608, 460], "text_norm": "god Wonderful new world", "confidence": 0.99},
+            {"timestamp_ms": 172000, "bbox": [395, 430, 607, 460], "text_norm": "Wonderful new world", "confidence": 0.99},
+            {"timestamp_ms": 173000, "bbox": [500, 430, 607, 460], "text_norm": "new world", "confidence": 0.99},
+        ],
+    }
+    stitched_cross, _, _ = correct_text(
+        tr_main, [tr_prev_overlay, tr_main], CorrectionConfig(method="consensus"), segment=tr_main["segments"][0], frame_height=480
+    )
+    assert stitched_cross == "There is no god Wonderful new world"
+
+    # 4. Negative check: static subtitle with a single 1-frame wipe-out (n_retreat=1) NEVER triggers stitching
+    tr_static = {
+        "track_id": 500,
+        "start_ms": 10000,
+        "end_ms": 15000,
+        "label": "lyric",
+        "decision": "accept",
+        "features": {"dominant_text": "Walking through the night", "lang": "en"},
+        "segments": [{"segment_id": 0, "start_ms": 10000, "end_ms": 15000, "text": "Walking through the night", "confidence": 0.98}],
+        "occurrences": [
+            {"timestamp_ms": 10000, "bbox": [200, 430, 600, 460], "text_norm": "Noise prefix Walking through the night", "confidence": 0.90},
+            {"timestamp_ms": 11000, "bbox": [200, 430, 600, 460], "text_norm": "Walking through the night", "confidence": 0.99},
+            {"timestamp_ms": 12000, "bbox": [200, 430, 600, 460], "text_norm": "Walking through the night", "confidence": 0.99},
+            {"timestamp_ms": 13000, "bbox": [200, 430, 600, 460], "text_norm": "Walking through the night", "confidence": 0.99},
+            {"timestamp_ms": 14000, "bbox": [350, 430, 600, 460], "text_norm": "through the night", "confidence": 0.96},
+        ],
+    }
+    static_out, _, _ = correct_text(
+        tr_static, [tr_static], CorrectionConfig(method="consensus"), segment=tr_static["segments"][0], frame_height=480
+    )
+    assert static_out == "Walking through the night"
+
+
+def test_sliding_karaoke_adversarial_guards_from_review():
+    from lyra_ocr.lyric.correct import _stitch_sliding_text_pair, _strip_trailing_staff_credit
+
+    # 1. confidence=0.0 must be rejected (not treated as 1.0 via `or 1.0`)
+    tr_zero_conf = {
+        "track_id": 601,
+        "start_ms": 10000,
+        "end_ms": 13000,
+        "label": "lyric",
+        "decision": "accept",
+        "features": {"dominant_text": "enten kachikan wo ima", "lang": "ja-Latn"},
+        "segments": [{"segment_id": 0, "start_ms": 10000, "end_ms": 13000, "text": "enten kachikan wo ima", "confidence": 0.98}],
+        "occurrences": [
+            {"timestamp_ms": 10000, "bbox": [240, 430, 496, 460], "text_norm": "GARBAGE enten kachikan", "confidence": 0.0},
+            {"timestamp_ms": 11000, "bbox": [351, 430, 563, 460], "text_norm": "enten kachikan wo ima", "confidence": 0.99},
+            {"timestamp_ms": 12000, "bbox": [395, 430, 565, 460], "text_norm": "kachikan wo ima", "confidence": 0.99},
+            {"timestamp_ms": 13000, "bbox": [450, 430, 565, 460], "text_norm": "wo ima", "confidence": 0.99},
+        ],
+    }
+    out_zero, _, _ = correct_text(
+        tr_zero_conf, [tr_zero_conf], CorrectionConfig(method="dictionary"), segment=tr_zero_conf["segments"][0], frame_height=480
+    )
+    assert out_zero == "enten kachikan wo ima"
+
+    # 2. Oscillating static flicker & 2fps static plateau + wipe-out must NEVER corrupt medoid
+    tr_osc = {
+        "track_id": 602,
+        "start_ms": 10000,
+        "end_ms": 13000,
+        "label": "lyric",
+        "decision": "accept",
+        "features": {"dominant_text": "Walking through the night", "lang": "en"},
+        "segments": [{"segment_id": 0, "start_ms": 10000, "end_ms": 13000, "text": "Walking through the night", "confidence": 0.98}],
+        "occurrences": [
+            {"timestamp_ms": 10000, "bbox": [180, 430, 600, 460], "text_norm": "Noise Walking through the night", "confidence": 0.95},
+            {"timestamp_ms": 11000, "bbox": [220, 430, 600, 460], "text_norm": "Walking through the night", "confidence": 0.99},
+            {"timestamp_ms": 12000, "bbox": [180, 430, 600, 460], "text_norm": "Walking through the night", "confidence": 0.99},
+            {"timestamp_ms": 13000, "bbox": [220, 430, 600, 460], "text_norm": "through the night", "confidence": 0.99},
+        ],
+    }
+    out_osc, _, _ = correct_text(
+        tr_osc, [tr_osc], CorrectionConfig(method="consensus"), segment=tr_osc["segments"][0], frame_height=480
+    )
+    assert out_osc == "Walking through the night"
+
+    tr_2fps_wipe = {
+        "track_id": 603,
+        "start_ms": 10000,
+        "end_ms": 12500,
+        "label": "lyric",
+        "decision": "accept",
+        "features": {"dominant_text": "Walking through the night", "lang": "en"},
+        "segments": [{"segment_id": 0, "start_ms": 10000, "end_ms": 12500, "text": "Walking through the night", "confidence": 0.98}],
+        "occurrences": [
+            {"timestamp_ms": 10000, "bbox": [200, 430, 600, 460], "text_norm": "Glitch Walking through the night", "confidence": 0.95},
+            {"timestamp_ms": 10500, "bbox": [200, 430, 600, 460], "text_norm": "Walking through the night", "confidence": 0.99},
+            {"timestamp_ms": 11000, "bbox": [200, 430, 600, 460], "text_norm": "Walking through the night", "confidence": 0.99},
+            {"timestamp_ms": 11500, "bbox": [200, 430, 600, 460], "text_norm": "Walking through the night", "confidence": 0.99},
+            {"timestamp_ms": 12000, "bbox": [320, 430, 600, 460], "text_norm": "through the night", "confidence": 0.98},
+            {"timestamp_ms": 12500, "bbox": [440, 430, 600, 460], "text_norm": "the night", "confidence": 0.98},
+        ],
+    }
+    out_2fps, _, _ = correct_text(
+        tr_2fps_wipe, [tr_2fps_wipe], CorrectionConfig(method="consensus"), segment=tr_2fps_wipe["segments"][0], frame_height=480, sample_interval_ms=500
+    )
+    assert out_2fps == "Walking through the night"
+
+    # 3. Korean Hangul must NOT decompose into Jamo; Japanese Kana dakuten must NOT fold
+    #    (preserves voiced 'が' instead of overwriting with 'か');
+    #    Vietnamese/Spanish diacritics must be preserved (never stripped as glitches).
+    assert _stitch_sliding_text_pair("우리 사랑", "사람이야", lang="ko") is None
+    assert _stitch_sliding_text_pair("光が今ゼロを生む", "か今ゼロを生む世界", lang="ja") == "光が今ゼロを生む世界"
+    assert _stitch_sliding_text_pair("Đêm nay ánh trăng sáng", "anh trang sang qua khung cửa", lang="vi") == "Đêm nay ánh trăng sáng qua khung cửa"
+    assert _stitch_sliding_text_pair("En mi corazón siempre", "corazon siempre estarás", lang="es") == "En mi corazón siempre estarás"
+
+    # 4. English lyrics with colons must not be truncated by CJK trailing-credit stripper
+    assert _strip_trailing_staff_credit("She softly sang the song: Hallelujah") == "She softly sang the song: Hallelujah"
+
+    # 5. Disjoint left-side overlay or blocked intro card must not hijack or disable stitching
+    tr_live = {
+        "track_id": 700,
+        "start_ms": 169000,
+        "end_ms": 170000,
+        "label": "non_lyric",
+        "decision": "reject",
+        "features": {"dominant_text": "LIVE", "lang": "en"},
+        "occurrences": [{"timestamp_ms": 170000, "bbox": [20, 430, 110, 460], "text_norm": "LIVE", "confidence": 0.99}],
+    }
+    tr_intro_card = {
+        "track_id": 701,
+        "start_ms": 169000,
+        "end_ms": 169000,
+        "label": "non_lyric",
+        "decision": "reject",
+        "qa_flags": ["intro_bounded_card", "metadata_title_match"],
+        "features": {"dominant_text": "Steins Gate is no god", "lang": "en"},
+        "occurrences": [{"timestamp_ms": 169000, "bbox": [240, 430, 400, 460], "text_norm": "Steins Gate is no god", "confidence": 0.99}],
+    }
+    tr_real = {
+        "track_id": 702,
+        "start_ms": 170000,
+        "end_ms": 173000,
+        "label": "lyric",
+        "decision": "accept",
+        "features": {"dominant_text": "is no god Wonderful new world", "lang": "ja-Latn"},
+        "segments": [{"segment_id": 0, "start_ms": 170000, "end_ms": 173000, "text": "is no god Wonderful new world", "confidence": 0.99}],
+        "occurrences": [
+            {"timestamp_ms": 170000, "bbox": [310, 430, 608, 460], "text_norm": "is no god Wonderful new world", "confidence": 0.99},
+            {"timestamp_ms": 171000, "bbox": [355, 430, 608, 460], "text_norm": "god Wonderful new world", "confidence": 0.99},
+            {"timestamp_ms": 172000, "bbox": [395, 430, 607, 460], "text_norm": "Wonderful new world", "confidence": 0.99},
+            {"timestamp_ms": 173000, "bbox": [500, 430, 607, 460], "text_norm": "new world", "confidence": 0.99},
+        ],
+    }
+    out_guard, _, _ = correct_text(
+        tr_real, [tr_live, tr_intro_card, tr_real], CorrectionConfig(method="consensus"), segment=tr_real["segments"][0], frame_height=480
+    )
+    assert out_guard == "is no god Wonderful new world"
+
+    # 6. Multi-segment distinct sliding lines must NOT bleed across segments, and malformed bbox must not crash
+    tr_multi = {
+        "track_id": 703,
+        "start_ms": 10000,
+        "end_ms": 15000,
+        "label": "lyric",
+        "decision": "accept",
+        "features": {"dominant_text": "see you in my dreams", "lang": "en"},
+        "segments": [
+            {"segment_id": 0, "start_ms": 10000, "end_ms": 12000, "text": "I can see you now", "confidence": 0.98},
+            {"segment_id": 1, "start_ms": 13000, "end_ms": 15000, "text": "see you in my dreams", "confidence": 0.98},
+        ],
+        "occurrences": [
+            {"segment_id": 0, "timestamp_ms": 10000, "bbox": [200, 430, 500, 460], "text_norm": "I can see you now", "confidence": 0.98},
+            {"segment_id": 0, "timestamp_ms": 11000, "bbox": [270, 430, 500, 460], "text_norm": "see you now", "confidence": 0.98},
+            {"segment_id": 0, "timestamp_ms": 12000, "bbox": [350, 430, 500, 460], "text_norm": "you now", "confidence": 0.98},
+            {"segment_id": 1, "timestamp_ms": 13000, "bbox": [240, 430, 560, 460], "text_norm": "see you in my dreams", "confidence": 0.98},
+            {"segment_id": 1, "timestamp_ms": 14000, "bbox": [320, 430, 560, 460], "text_norm": "in my dreams", "confidence": 0.98},
+            {"segment_id": 1, "timestamp_ms": 15000, "bbox": [400, 430, 560, 460], "text_norm": "my dreams", "confidence": 0.98},
+            {"segment_id": 1, "timestamp_ms": 15500, "bbox": [100, 430, None, 460], "text_norm": "malformed", "confidence": 0.99},
+        ],
+    }
+    out_seg1, _, _ = correct_text(
+        tr_multi, [tr_multi], CorrectionConfig(method="consensus"), segment=tr_multi["segments"][1], frame_height=480
+    )
+    assert out_seg1 == "see you in my dreams"
+
+
+
+
 
 
