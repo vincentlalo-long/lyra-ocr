@@ -57,6 +57,30 @@ _INTRO_CREDIT_PREFIX_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Shared production/staff/fansub credit pattern (safe to apply across full timeline).
+_STAFF_CREDIT_RE = re.compile(
+    r"(?:(?:^|\b)(?:director|produced|producer|music|staff|cast|lyrics?|vocals?|vocal|song|artist|"
+    r"subtitle\s+languages?|subtitle\s+editing|video\s+edition|programs?|encode|timing|typeset|"
+    r"translation|translator|english|chinese|japanese|romaji|"
+    r"âm\s*nh[ạa]c|l[ờò]i|th[ểe]\s*hi[ệe]n|ca\s*s[ĩi]|tr[ìi]nh\s*b[àa]y)\s*:)|"
+    r"(?:作詞|作曲|編曲|プロデューサー|総作画監督|作画監督|音響監督|美術監督|撮影監督|"
+    r"アニメーション制作|シリーズ構成|キャラクターデザイン|色彩設計|音楽制作協力|音楽制作|"
+    r"美術設定|美術監修|特効監修|3D[デテ]ィレクター|CG[デテ]ィレクター|[デテ]ィレクター|モデリング|"
+    r"[オォ][ー一][プフブ]ニングテーマ|エンディングテーマ|テーマ制作|主題歌|スタッフ|キャスト|"
+    r"英文翻譯|中文翻譯|日文翻譯|翻譯)|"
+    r"(?:^(?:監督|製作|制作|企画|原作|編集|協力|提供|撮影|音響|美術)\s*\S)|"
+    r"(?:^曲\s+[A-Za-z])",
+    re.IGNORECASE,
+)
+
+
+def is_credit_or_staff_text(text: str) -> bool:
+    """Return True when ``text`` matches an explicit production, staff, or translator credit."""
+    s = (text or "").strip()
+    if not s:
+        return False
+    return bool(_STAFF_CREDIT_RE.search(s))
+
 _SIGNOFF_WORD_RE = re.compile(r"^watching[!！.]*$", re.IGNORECASE)
 _CJK_KANA_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff]")
 
@@ -698,13 +722,38 @@ def classify_track(
     # Check natural language characters (Python str.isalpha covers Latin, CJK, Kana, Hangul, etc.)
     has_text = any(ch.isalpha() for ch in dominant_text)
 
+    # Explicit staff / production / translator credits anywhere in the timeline
+    if is_credit_or_staff_text(dominant_text):
+        res = ClassificationResult(
+            label="non_lyric",
+            confidence=0.95,
+            reason="Explicit staff/production/translator credit pattern",
+            decision="reject",
+            qa_flags=["intro_credit_pattern"],
+        )
+        track.classification = res
+        return res
+
     # Rule L1: Confirmed Lyric Layer Member
+    is_single_frame_obs = len(track.occurrences) == 1 and track.end_ms <= track.start_ms
+    layer_lang = str(feat.get("lang") or "").strip().lower()
+    line_lang = str(feat.get("line_lang") or "").strip().lower()
+    _cjk_langs = {"ja", "zh", "ko"}
+    is_single_frame_cross_script = (
+        is_single_frame_obs
+        and layer_lang
+        and line_lang
+        and layer_lang != "und"
+        and line_lang != "und"
+        and ((layer_lang in _cjk_langs) != (line_lang in _cjk_langs))
+    )
     if (
         in_lyric_layer
         and has_text
         and len(dominant_text.strip()) >= cfg.lyric_min_chars
         and not only_intro_outro
         and duration_ms >= cfg.lyric_layer_min_dur_ms
+        and not is_single_frame_cross_script
     ):
         res = ClassificationResult(
             label="lyric",
@@ -813,7 +862,6 @@ def classify_track(
     # Rule 6: Transient Single Lyric Line in Active Reading Zone
     # Single-frame observations (len(occurrences) == 1 and zero raw span) must fall
     # through to Rule 6b so sample_interval_ms inflation never accepts 1-frame noise.
-    is_single_frame_obs = len(track.occurrences) == 1 and track.end_ms <= track.start_ms
     if n_text_changes <= 1 and not is_single_frame_obs:
         if (
             cfg.lyric_min_dur_ms <= duration_ms <= cfg.lyric_max_dur_ms
@@ -822,6 +870,27 @@ def classify_track(
             and len(dominant_text.strip()) >= cfg.lyric_min_chars
             and not only_intro_outro
         ):
+            confirmed_lyric_cys = [
+                float((t.features or {}).get("mean_centroid", [0.5, 0.5])[1])
+                for t in (all_tracks or ())
+                if (t.features or {}).get("layer_kind") == "lyric"
+                and isinstance((t.features or {}).get("mean_centroid"), (list, tuple))
+                and len((t.features or {}).get("mean_centroid")) >= 2
+            ]
+            if (
+                confirmed_lyric_cys
+                and not in_lyric_layer
+                and min(abs(mean_cy - ly) for ly in confirmed_lyric_cys) > 0.15
+            ):
+                res = ClassificationResult(
+                    label="non_lyric",
+                    confidence=0.62,
+                    reason="Sparse track outside all confirmed lyric Y-bands; needs review",
+                    decision="review",
+                    qa_flags=["sparse_outside_lyric_band"],
+                )
+                track.classification = res
+                return res
             res = ClassificationResult(
                 label="lyric",
                 confidence=0.92,

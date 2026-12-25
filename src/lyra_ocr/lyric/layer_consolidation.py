@@ -8,12 +8,13 @@ from dataclasses import replace
 from typing import Any
 
 from lyra_ocr.audio.vad import vocal_active_ratio
-from lyra_ocr.classify import is_boundary_distractor_text
+from lyra_ocr.classify import is_boundary_distractor_text, is_credit_or_staff_text
 from lyra_ocr.config import DEFAULT_GROUPING_THRESHOLDS, GroupingThresholds
 from lyra_ocr.lang import (
     detect_line_lang,
     get_lang_lm,
     predict_layer_lang,
+    predict_line_lang,
     romaji_score,
     vote_layer_lang,
 )
@@ -307,6 +308,17 @@ def _merge_or_filter_secondary_layer(
         return
 
     if overlap_ratio <= eff_overlap_threshold:
+        has_lockstep_cue = any(
+            "multilingual_lockstep_verified" in (sc.qa_flags or ()) for sc in sec_cues
+        )
+        if (
+            not has_lockstep_cue
+            and len(sec_cues) == 1
+            and abs(sec_y - dom_y) > 0.35
+        ):
+            for sc in sec_cues:
+                dropped_cues.add(id(sc))
+            return
         for sc in sec_cues:
             sc.layer_id = dominant_lid
             sc.lang = lang
@@ -459,15 +471,23 @@ def share_solitary_cross_layer_cues(
 
     for src_lid in major_lids:
         for cue in by_layer[src_lid]:
-            if (cue.end_ms - cue.start_ms) < eff_min_cue_dur_ms or "cross_layer_inherited" in cue.qa_flags:
+            if (
+                (cue.end_ms - cue.start_ms) < eff_min_cue_dur_ms
+                or "cross_layer_inherited" in cue.qa_flags
+                or "asr_unvoiced" in cue.qa_flags
+                or is_credit_or_staff_text(cue.text)
+            ):
                 continue
-            if detect_line_lang(cue.text) != "en":
+            line_pred = predict_line_lang(cue.text)
+            if line_pred.lang != "en":
                 continue
 
             # Count major layers showing English at this timestamp.
             # Two valid sharing modes:
-            # 1) Solitary English hook: cue.lang == "en" and NO other major layer has
-            #    a non-English cue overlapping here.
+            # 1) Solitary English hook: NO other major layer has a non-English cue
+            #    overlapping here. Allowed from an 'en' layer, or from a non-'en' spatial
+            #    layer (e.g. a centered English hook falling into the ja-Latn row) when
+            #    intrinsic English probability, word count, and vocal activity confirm it.
             # 2) Parallel shared English line: >= 2 major layers already render the SAME
             #    English lyric (e.g., EN + bottom shared JA/JA-Latn line in a 4-layer AMV),
             #    even if a translation layer (e.g., ES) translates it into Spanish.
@@ -492,8 +512,22 @@ def share_solitary_cross_layer_cues(
                                 present_layers.add(lid)
             is_parallel_shared_en = len(matching_en_layers) >= 2
             if not is_parallel_shared_en:
-                if cue.lang != "en" or has_non_en_overlap:
+                if has_non_en_overlap:
                     continue
+                if cue.lang != "en":
+                    en_prob = float(line_pred.probs.get("en", 0.0))
+                    n_en_words = len(re.findall(r"[A-Za-z']+", cue.text))
+                    if (
+                        en_prob < cfg.share_non_en_layer_min_en_prob
+                        or n_en_words < cfg.share_non_en_layer_min_words
+                    ):
+                        continue
+                    if (
+                        vocal_profile is not None
+                        and vocal_active_ratio(vocal_profile, cue.start_ms, cue.end_ms)
+                        < cfg.share_min_vocal_ratio
+                    ):
+                        continue
             n_present_layers = len(matching_en_layers) if is_parallel_shared_en else len(present_layers)
 
             for dst_lid in major_lids:

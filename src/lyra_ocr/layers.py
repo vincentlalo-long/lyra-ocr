@@ -66,15 +66,57 @@ def _script_family(text: str) -> str:
     return best_name if best_count > 0 else "other"
 
 
+def _is_in_recurring_lyric_band(
+    idx: int,
+    track_info: Sequence[dict[str, Any]],
+    cfg: LayerDiscoveryThresholds,
+) -> bool:
+    """Return True when track ``idx`` sits in a recurring non-simultaneous subtitle band."""
+    a = track_info[idx]
+    texts: list[str] = []
+    for j, b in enumerate(track_info):
+        if b["script_family"] != a["script_family"]:
+            continue
+        if abs(b["cy"] - a["cy"]) > cfg.cluster_cy_tolerance:
+            continue
+        aligned = (
+            (0.38 <= a["cx"] <= 0.62 and 0.38 <= b["cx"] <= 0.62 and abs(b["cx"] - a["cx"]) <= 0.08)
+            or (a["cx"] < 0.45 and b["cx"] < 0.45 and abs(b["x1"] - a["x1"]) <= 0.03)
+            or (a["cx"] > 0.55 and b["cx"] > 0.55 and abs(b["x2"] - a["x2"]) <= 0.03)
+        )
+        if not aligned:
+            continue
+        if j != idx:
+            ta, tb = a["track"], b["track"]
+            ov = min(int(ta.end_ms), int(tb.end_ms)) - max(int(ta.start_ms), int(tb.start_ms))
+            if ov > 0:
+                continue
+        if b["text"]:
+            texts.append(b["text"])
+    if len(texts) < cfg.credit_wall_recurring_band_min_distinct:
+        return False
+    return _count_distinct_texts(texts, sim_threshold=cfg.text_similarity_threshold) >= cfg.credit_wall_recurring_band_min_distinct
+
+
+def _credit_wall_co_aligned(a: dict[str, Any], b: dict[str, Any], cfg: LayerDiscoveryThresholds) -> bool:
+    """Return True when two tracks belong to the same vertical credit-wall column."""
+    min_edge = min(abs(a["x1"] - b["x1"]), abs(a["cx"] - b["cx"]), abs(a["x2"] - b["x2"]))
+    if min_edge <= cfg.credit_wall_max_edge_diff:
+        return True
+    horiz_overlap = min(a["x2"], b["x2"]) - max(a["x1"], b["x1"]) > 0.0
+    return horiz_overlap and abs(a["cx"] - b["cx"]) <= cfg.credit_wall_max_overlap_cx_diff
+
+
 def _detect_credit_wall_indices(
     track_info: Sequence[dict[str, Any]],
     cfg: LayerDiscoveryThresholds,
 ) -> set[int]:
     """Identify tracks appearing inside a simultaneous multi-row credit/cast wall.
 
-    A credit wall renders >= ``credit_wall_min_simultaneous`` distinct vertical rows
-    of the same script family simultaneously in the same horizontal zone spanning at
-    least ``credit_wall_min_y_span`` of frame height (e.g. anime ending cast rolls).
+    A credit wall renders >= ``credit_wall_min_simultaneous`` contiguous distinct vertical
+    rows (max adjacent row gap <= ``credit_wall_max_adj_y_gap``) of the same script family
+    simultaneously in the same aligned column spanning at least ``credit_wall_min_y_span``.
+    Tracks sitting inside an established recurring lyric band are protected from contagion.
     """
     n = len(track_info)
     if n < cfg.credit_wall_min_simultaneous:
@@ -88,12 +130,14 @@ def _detect_credit_wall_indices(
         fam_a = a["script_family"]
         if fam_a == "other":
             continue
+        if _is_in_recurring_lyric_band(i, track_info, cfg):
+            continue
 
         co_cys: list[float] = [a["cy"]]
         for j, b in enumerate(track_info):
             if i == j or b["script_family"] != fam_a:
                 continue
-            if abs(a["cx"] - b["cx"]) > cfg.credit_wall_max_cx_diff:
+            if not _credit_wall_co_aligned(a, b, cfg):
                 continue
             tb = b["track"]
             b_start, b_end = int(tb.start_ms), int(tb.end_ms)
@@ -108,13 +152,24 @@ def _detect_credit_wall_indices(
         if len(co_cys) < cfg.credit_wall_min_simultaneous:
             continue
         co_cys.sort()
-        distinct_rows = 1
-        last_cy = co_cys[0]
+        # Extract the maximal contiguous vertical chain containing a["cy"] so a distant
+        # top/bottom lyric cannot bridge across empty screen space into a credit block.
+        chains: list[list[float]] = [[co_cys[0]]]
         for cy_val in co_cys[1:]:
+            if (cy_val - chains[-1][-1]) <= cfg.credit_wall_max_adj_y_gap:
+                chains[-1].append(cy_val)
+            else:
+                chains.append([cy_val])
+        target_chain = next((ch for ch in chains if a["cy"] in ch), chains[0])
+        if len(target_chain) < cfg.credit_wall_min_simultaneous:
+            continue
+        distinct_rows = 1
+        last_cy = target_chain[0]
+        for cy_val in target_chain[1:]:
             if (cy_val - last_cy) >= cfg.credit_wall_min_y_sep:
                 distinct_rows += 1
                 last_cy = cy_val
-        y_span = co_cys[-1] - co_cys[0]
+        y_span = target_chain[-1] - target_chain[0]
         if distinct_rows >= cfg.credit_wall_min_simultaneous and y_span >= cfg.credit_wall_min_y_span:
             flagged.add(i)
 
@@ -161,8 +216,10 @@ def discover_layers(
         if has_bbox:
             x1 = max(0.0, min(1.0, float(tr.bbox[0]) / eff_w))
             x2 = max(0.0, min(1.0, float(tr.bbox[2]) / eff_w))
+            h_norm = max(0.0, float(tr.bbox[3] - tr.bbox[1]) / eff_h)
         else:
             x1, x2 = cx, cx
+            h_norm = 0.0
 
         dom_text = feat.get("dominant_text", "")
         if not dom_text:
@@ -183,6 +240,7 @@ def discover_layers(
             "cx": cx,
             "x2": x2,
             "cy": cy,
+            "h_norm": h_norm,
             "has_bbox": has_bbox,
             "text": dom_text,
             "line_lang": line_lang,
@@ -209,6 +267,14 @@ def discover_layers(
             if cy_diff > cfg.cluster_cy_tolerance:
                 continue
 
+            # Never merge vastly different font sizes (e.g. a 22px caption and a 144px title logo)
+            if info["h_norm"] > 0.0:
+                cl_hs = [item["h_norm"] for item in cl if item["h_norm"] > 0.0]
+                if cl_hs:
+                    avg_h = sum(cl_hs) / len(cl_hs)
+                    if min(info["h_norm"], avg_h) / max(info["h_norm"], avg_h) < 0.45:
+                        continue
+
             avg_cx = sum(item["cx"] for item in cl) / len(cl)
             cx_diff = abs(info["cx"] - avg_cx)
             edge_match = False
@@ -221,6 +287,20 @@ def discover_layers(
                 x2_diff = abs(info["x2"] - avg_x2)
                 min_edge_diff = min(x1_diff, x2_diff)
                 if min_edge_diff <= cfg.aligned_edge_cluster_tol:
+                    edge_match = True
+                    horiz_dist = min(cx_diff, min_edge_diff)
+                elif (
+                    cy_diff <= cfg.karaoke_same_y_tol
+                    and cx_diff <= 0.32
+                    and info["script_family"] == cl[0]["script_family"]
+                    and (
+                        min_edge_diff <= 0.05
+                        or (
+                            (min(info["x2"], avg_x2) - max(info["x1"], avg_x1))
+                            >= 0.25 * max(0.01, min(info["x2"] - info["x1"], avg_x2 - avg_x1))
+                        )
+                    )
+                ):
                     edge_match = True
                     horiz_dist = min(cx_diff, min_edge_diff)
 
@@ -236,6 +316,8 @@ def discover_layers(
             clusters.append([info])
 
     # 3. Analyze each cluster to determine layer kind and dominant language
+    from lyra_ocr.classify import is_credit_or_staff_text
+
     layers: list[TextLayer] = []
     cluster_meta: list[dict[str, Any]] = []
     # Sort clusters by mean Y from top to bottom
@@ -279,9 +361,12 @@ def discover_layers(
         n_credit_like = sum(
             1
             for t in texts
-            if ":" in t or bool(re.search(r"\b(?:by|staff|director|produced|music)\b", t, re.IGNORECASE))
+            if ":" in t
+            or bool(re.search(r"\b(?:by|staff|director|produced|music)\b", t, re.IGNORECASE))
+            or is_credit_or_staff_text(t)
         )
-        credit_ratio_ok = (n_credit_like / max(1, len(texts))) < cfg.side_lyric_max_credit_ratio
+        is_credit_dominated = len(texts) > 0 and (n_credit_like / len(texts)) >= cfg.side_lyric_max_credit_ratio
+        credit_ratio_ok = not is_credit_dominated
         is_aligned_side_lyric = (
             not is_credit_wall_cluster
             and credit_ratio_ok
@@ -314,7 +399,7 @@ def discover_layers(
         is_code_dominated = len(texts) > 0 and (n_code_noise / len(texts)) >= cfg.hud_code_min_ratio
 
         # Distinguish dynamic lyric stream vs static watermark / credit-wall overlay
-        if is_credit_wall_cluster:
+        if is_credit_wall_cluster or is_credit_dominated:
             kind = "overlay"
         elif (
             total_tracks >= cfg.lyric_min_tracks
@@ -380,11 +465,22 @@ def discover_layers(
                 t.features["is_credit_wall"] = True
 
     # 4. Rescue sparse companion multi-line wrap bands adjacent to confirmed lyric layers
+    from lyra_ocr.classify import is_credit_or_staff_text
+
     lyric_metas = [m for m in cluster_meta if m["layer"].kind == "lyric"]
     for s_meta in cluster_meta:
         s_layer = s_meta["layer"]
         if s_layer.kind != "sparse" or s_meta["is_code_dominated"] or s_meta["is_credit_wall"]:
             continue
+        s_texts = [
+            str((t.features or {}).get("dominant_text") or "")
+            for t in s_meta["tracks"]
+            if (t.features or {}).get("dominant_text")
+        ]
+        if s_texts:
+            n_staff = sum(1 for txt in s_texts if is_credit_or_staff_text(txt))
+            if (n_staff / len(s_texts)) >= cfg.side_lyric_max_credit_ratio:
+                continue
 
         for l_meta in lyric_metas:
             l_layer = l_meta["layer"]
@@ -398,9 +494,21 @@ def discover_layers(
             if not (cfg.companion_y_dist_min <= y_dist <= cfg.companion_y_dist_max):
                 continue
             aligned_with_parent = (
-                (cfg.center_cx_min <= s_meta["avg_cx"] <= cfg.center_cx_max and abs(s_meta["avg_cx"] - l_meta["avg_cx"]) <= 0.15)
-                or abs(s_meta["avg_x1"] - l_meta["avg_x1"]) <= 0.06
-                or abs(s_meta["avg_x2"] - l_meta["avg_x2"]) <= 0.06
+                (
+                    cfg.center_cx_min <= s_meta["avg_cx"] <= cfg.center_cx_max
+                    and cfg.center_cx_min <= l_meta["avg_cx"] <= cfg.center_cx_max
+                    and abs(s_meta["avg_cx"] - l_meta["avg_cx"]) <= 0.15
+                )
+                or (
+                    s_meta["avg_cx"] < 0.45
+                    and l_meta["avg_cx"] < 0.45
+                    and abs(s_meta["avg_x1"] - l_meta["avg_x1"]) <= 0.06
+                )
+                or (
+                    s_meta["avg_cx"] > 0.55
+                    and l_meta["avg_cx"] > 0.55
+                    and abs(s_meta["avg_x2"] - l_meta["avg_x2"]) <= 0.06
+                )
             )
             if not aligned_with_parent:
                 continue

@@ -871,6 +871,13 @@ def _is_single_frame_substring_fade(shorter: str, longer: str) -> bool:
             or string_similarity(shorter, longer[-w_len:]) >= 0.85
         ):
             return True
+    # Interior CJK remnant with a 1-char edge typo (e.g. "奇那些重要場" inside "...那些重要場景...").
+    if _is_cjk_heavy(shorter) and s_len >= 4:
+        from difflib import SequenceMatcher
+
+        match = SequenceMatcher(None, shorter, longer).find_longest_match(0, s_len, 0, len(longer))
+        if match.size >= 4 and (match.size / s_len) >= 0.70:
+            return True
     return False
 
 
@@ -965,15 +972,50 @@ def _should_merge_duplicate_cue(
         if len(re.sub(r"\s+", "", existing.text)) <= len(re.sub(r"\s+", "", cue.text))
         else (cue, existing)
     )
+    a_compact = re.sub(r"\s+", "", (existing.text or "").lower())
+    b_compact = re.sub(r"\s+", "", (cue.text or "").lower())
     spatial_partial_fragment = (
         y_diff < cfg.same_y_band_tolerance
         and gap_ms <= eff_fade_max_gap_ms
         and _is_compact_affix(existing.text, cue.text)
         and _bbox_horizontally_contained(shorter_cue.bbox, longer_cue.bbox)
     )
+    # Karaoke left-to-right wipe-out tail remnant (e.g. 2-5 char exact suffix 'ma', 'nai',
+    # 'zu', 'nara', 'mu' remaining on the same Y-row overlapping the preceding cue's span).
+    same_x_overlap = (
+        isinstance(existing.bbox, list)
+        and isinstance(cue.bbox, list)
+        and len(existing.bbox) == 4
+        and len(cue.bbox) == 4
+        and (min(existing.bbox[2], cue.bbox[2]) - max(existing.bbox[0], cue.bbox[0])) > 0
+    )
+    karaoke_short_tail_fragment = (
+        y_diff < cfg.same_y_band_tolerance
+        and 0 <= gap_ms <= max(eff_fade_max_gap_ms, 2000)
+        and len(b_compact) >= 2
+        and len(a_compact) >= max(8, 2 * len(b_compact))
+        and a_compact.endswith(b_compact)
+        and (
+            (cue_dur <= eff_fade_max_gap_ms and _bbox_horizontally_contained(cue.bbox, existing.bbox))
+            or (len(b_compact) <= 3 and cue_dur <= 2500 and y_diff < 0.015 and same_x_overlap)
+        )
+    )
+    # Single-frame same-track karaoke sweep-in (e.g. 'hikari ga ima zo' [0ms] -> 'ima zero wo umu')
+    same_track_sweep_in = (
+        bool(set(existing.source_track_ids) & set(cue.source_track_ids))
+        and existing_dur <= 500 < cue_dur
+        and y_diff < cfg.same_y_band_tolerance
+        and 0 <= gap_ms <= eff_fade_max_gap_ms
+        and len(a_compact) >= 6
+        and len(b_compact) >= 6
+        and any(
+            b_compact.startswith(a_compact[k : k + 3])
+            for k in range(max(0, len(a_compact) - 6), len(a_compact) - 2)
+        )
+    )
     fade_transition_match = (
         y_diff < cfg.same_y_band_tolerance
-        and gap_ms <= eff_fade_max_gap_ms
+        and (gap_ms <= eff_fade_max_gap_ms or karaoke_short_tail_fragment)
         and not _is_distinct_high_conf_line_change(
             existing,
             cue,
@@ -992,17 +1034,27 @@ def _should_merge_duplicate_cue(
                 )
             )
             or spatial_partial_fragment
+            or karaoke_short_tail_fragment
+            or same_track_sweep_in
         )
     )
     # The onset comparison spans both cues and needs a common explicit language.
     cue_lang = cue.lang if cue.lang == existing.lang else ""
-    a_compact = re.sub(r"\s+", "", (existing.text or "").lower())
-    b_compact = re.sub(r"\s+", "", (cue.text or "").lower())
     is_single_frame_lead_in = (
         existing_dur <= 500 < cue_dur
-        and (_is_compact_affix(a_compact, b_compact) or _is_crossfade_blend(a_compact, b_compact))
+        and (
+            _is_compact_affix(a_compact, b_compact)
+            or _is_crossfade_blend(a_compact, b_compact)
+            or same_track_sweep_in
+        )
     )
-    if fade_transition_match and asr_transcript is not None and gap_ms > 0 and not is_single_frame_lead_in:
+    if (
+        fade_transition_match
+        and asr_transcript is not None
+        and gap_ms > 0
+        and not is_single_frame_lead_in
+        and not karaoke_short_tail_fragment
+    ):
         from lyra_ocr.audio.asr import asr_has_new_prefix_onset
 
         if asr_has_new_prefix_onset(

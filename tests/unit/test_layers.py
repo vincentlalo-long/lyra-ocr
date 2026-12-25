@@ -418,4 +418,59 @@ def test_discover_layers_separates_simultaneous_credit_wall_from_same_y_lyrics()
         assert (900 + j) not in lyric_tids
 
 
+def test_discover_layers_prevents_credit_wall_contagion_and_logo_height_mixing():
+    # 1. Centered recurring lyrics at y=0.14 (zh) and y=0.86 (ja) must NOT be flagged as
+    #    credit wall when a 5-row left-side OP credit block (x=0.20, y=0.58..0.86) appears at t=40..44s.
+    ja_lines = [
+        "この世界は非現実",
+        "無限遠点価値観を今",
+        "上書きする変哲の無い宇宙",
+        "傲慢な神は目に映らない",
+        "光速度で支配続けるならば",
+        "僕は僕だけは奇跡的で",
+    ]
+    zh_lines = [
+        "這個世界並非現實",
+        "無限遠點價值觀現在",
+        "浩瀚無垠的宇宙",
+        "傲慢的神祂才不看在眼裡",
+        "繼續使用光速進行支配的話",
+        "我就只有我是屬於奇跡",
+    ]
+    tracks = []
+    for i in range(len(ja_lines)):
+        s = 16000 + i * 8000
+        e = s + 4000
+        tracks.append(_make_track(1000 + i, s, e, ja_lines[i], cx=0.50, cy=0.86, w=0.45, h=0.05))
+        tracks.append(_make_track(1100 + i, s, e, zh_lines[i], cx=0.50, cy=0.14, w=0.45, h=0.05))
+
+    # Left-side 5-row credit wall overlapping index 3 (t=40000..44000)
+    for k, (txt, cy) in enumerate([
+        ("原画 田中一郎", 0.58),
+        ("動画検査 佐藤花子", 0.65),
+        ("色彩設計 鈴木健", 0.72),
+        ("美術監督 高橋美咲", 0.79),
+        ("撮影監督 伊藤誠", 0.86),
+    ]):
+        tracks.append(_make_track(1200 + k, 40000, 44000, txt, cx=0.20, cy=cy, w=0.18, h=0.04))
+
+    # 2. Giant mid-screen title/phone logos (h=0.28) must NOT merge with 0.05-height captions
+    #    into a 4+ track fake lyric cluster at y=0.42.
+    tracks.append(_make_track(1300, 62000, 65000, "「ファティマ」", cx=0.50, cy=0.42, w=0.18, h=0.05))
+    tracks.append(_make_track(1301, 95000, 96000, "32547", cx=0.50, cy=0.42, w=0.44, h=0.28))
+    tracks.append(_make_track(1302, 139000, 140000, "モーツァルトが生涯の最後に完成させた", cx=0.50, cy=0.42, w=0.60, h=0.05))
+    tracks.append(_make_track(1303, 212000, 213000, "Amadeus", cx=0.35, cy=0.42, w=0.24, h=0.24))
+    tracks.append(_make_track(1304, 239000, 243000, "SteinsGate", cx=0.50, cy=0.42, w=0.70, h=0.28))
+
+    layers = discover_layers(tracks)
+    lyric_tids = {tid for l in layers if l.kind == "lyric" for tid in l.track_ids}
+    # Index 3 lyrics at t=40..44s must stay lyric (not hijacked by left credit wall)
+    assert 1003 in lyric_tids
+    assert 1103 in lyric_tids
+    # Giant phone/title logos must never be promoted to lyric
+    assert 1303 not in lyric_tids
+    assert 1304 not in lyric_tids
+
+
+
 

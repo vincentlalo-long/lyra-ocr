@@ -5,6 +5,7 @@ import re
 from pathlib import Path
 from typing import Any, Mapping
 
+from lyra_ocr.classify import _STAFF_CREDIT_RE, is_credit_or_staff_text
 from lyra_ocr.config import DEFAULT_GROUPING_THRESHOLDS
 from lyra_ocr.labels import load_labels_jsonl
 from lyra_ocr.lang import get_language_profile
@@ -178,6 +179,31 @@ def select_cues(
     # Quality/OOV scoring and medoid clustering both need corpus frequencies.
     corpus_vocab: dict[str, int] = build_corpus_vocab(tracks, human_labels=human_labels)
 
+    # Identify spatial layers dominated by explicit staff/production credits so garbled
+    # residue rows from a credit cluster (e.g. '下里 5') do not leak into lyrics.
+    layer_totals: dict[Any, int] = {}
+    layer_credits: dict[Any, int] = {}
+    for tr in tracks:
+        if not isinstance(tr, dict):
+            continue
+        feats = tr.get("features") or {}
+        lid = feats.get("layer_id") if isinstance(feats, dict) else None
+        if lid is None:
+            continue
+        txt = str(feats.get("dominant_text") or "").strip() if isinstance(feats, dict) else ""
+        if not txt and tr.get("segments"):
+            txt = str(tr["segments"][0].get("text") or "").strip()
+        if not txt:
+            continue
+        layer_totals[lid] = layer_totals.get(lid, 0) + 1
+        if is_credit_or_staff_text(txt):
+            layer_credits[lid] = layer_credits.get(lid, 0) + 1
+    credit_layer_ids = {
+        lid
+        for lid, total in layer_totals.items()
+        if total >= 2 and (layer_credits.get(lid, 0) / total) >= 0.40
+    }
+
     eff_ref_source = reference_source
     eff_ref_lines: list[str] = []
     if reference_bundle is not None:
@@ -289,12 +315,78 @@ def select_cues(
             seg_dur = (seg.get("end_ms", 0) - seg.get("start_ms", 0)) or (track.get("end_ms", 0) - track.get("start_ms", 0))
             eff_seg_dur = seg_dur if seg_dur > 0 else sample_interval_ms
             qa_flags = list(track.get("qa_flags") or [])
+            has_human_label = bool(seg_h.get("human_label") or seg_h.get("human_decision"))
+
+            if (
+                not has_human_label
+                and not is_lockstep_verified
+                and layer_id in credit_layer_ids
+            ):
+                skipped_records.append({
+                    "track_id": track.get("track_id"),
+                    "segment_id": seg_id,
+                    "reason": "credit_layer_residue",
+                    "label": "non_lyric",
+                    "decision": "reject",
+                    "text": seg_text_raw,
+                })
+                continue
+
+            if not has_human_label and is_credit_or_staff_text(seg_text_raw):
+                # If a confirmed non-credit lyric layer accidentally concatenated a trailing
+                # CJK credit onto a long Latin/Romaji lyric (from older tracker output), strip
+                # the credit suffix instead of dropping the entire lyric line.
+                m_cred = _STAFF_CREDIT_RE.search(seg_text_raw)
+                prefix_before_credit = seg_text_raw[: m_cred.start()].strip() if m_cred else ""
+                if (
+                    features.get("layer_kind") == "lyric"
+                    and layer_id not in credit_layer_ids
+                    and len(re.findall(r"[A-Za-z]", prefix_before_credit)) >= 15
+                ):
+                    seg = dict(seg)
+                    seg["text"] = prefix_before_credit
+                    seg_text_raw = prefix_before_credit
+                else:
+                    skipped_records.append({
+                        "track_id": track.get("track_id"),
+                        "segment_id": seg_id,
+                        "reason": "credit_or_staff_text",
+                        "label": "non_lyric",
+                        "decision": "reject",
+                        "text": seg_text_raw,
+                    })
+                    continue
+
+            # Guard against 1-frame cross-script flashes (e.g. Katakana scene text in EN band)
+            # even when loading older tracks.json artifacts classified before this check existed.
+            is_single_frame_raw = (
+                len(track_occs) == 1
+                and int(track.get("end_ms") or 0) <= int(track.get("start_ms") or 0)
+            )
+            seg_line_lang = str(features.get("line_lang") or "").strip().lower()
+            track_lang_l = str(track_lang or "").strip().lower()
+            if (
+                not has_human_label
+                and not is_lockstep_verified
+                and is_single_frame_raw
+                and seg_line_lang not in ("", "und", "und-latn")
+                and track_lang_l not in ("", "und", "und-latn")
+                and ((seg_line_lang in ("ja", "zh", "ko")) != (track_lang_l in ("ja", "zh", "ko")))
+            ):
+                skipped_records.append({
+                    "track_id": track.get("track_id"),
+                    "segment_id": seg_id,
+                    "reason": "single_frame_cross_script",
+                    "label": "non_lyric",
+                    "decision": "reject",
+                    "text": seg_text_raw,
+                })
+                continue
 
             # Conservative rescue:
             # Trusted manual or LRCLIB reference can rescue a non_lyric track.
             # Human labels always win, and known card/credit/overlay subtypes
             # remain rejected even when their text happens to match a lyric.
-            has_human_label = bool(seg_h.get("human_label") or seg_h.get("human_decision"))
             blocked_rescue_flags = {
                 "intro_bounded_card",
                 "intro_credit_pattern",

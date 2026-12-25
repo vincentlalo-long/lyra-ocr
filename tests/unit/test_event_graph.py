@@ -138,3 +138,33 @@ def test_verify_multilingual_events_overrides_cross_script_layer_collision_only_
     assert res.lang_overrides.get("34") == "ja-Latn"
     # Track 70 has no simultaneous ja kanji counterpart -> must NOT be overridden out of ja
     assert "70" not in res.lang_overrides
+
+
+def test_verify_multilingual_events_rejects_op_theme_card_and_short_phone_ui():
+    vp = _make_vocal_profile(240, [(50, 225)])
+    tracks = [
+        # Real top/bottom subtitles at 61..67s
+        _track(74, 61000, 67000, "I can fly high if that moment is special", x1=0.15, x2=0.85, cy=0.08, lang="en", layer_id=2, layer_kind="lyric", label="lyric", decision="accept"),
+        _track(71, 61000, 67000, "I can fly high あの瞬間あの場面が", x1=0.15, x2=0.85, cy=0.86, lang="ja", layer_id=54, layer_kind="lyric", label="lyric", decision="accept"),
+        # Centered OP theme card stacked vertically at 62..65s (OCR dropped handakuten: オーフニングテーマ)
+        _track(79, 62000, 65000, "オーフニングテーマ", x1=0.42, x2=0.58, cy=0.37, lang="ja", layer_id=17),
+        _track(77, 62000, 65000, "「ファティマ」", x1=0.42, x2=0.58, cy=0.43, lang="ja", layer_id=21),
+        _track(80, 62000, 65000, "歌いとうかなこ", x1=0.44, x2=0.58, cy=0.51, lang="ja", layer_id=26),
+        # Isolated phone-screen UI pair (both 1-token, neither in a confirmed lyric layer)
+        _track(227, 212000, 213000, "Amadeus", x1=0.20, x2=0.44, cy=0.40, lang="zh", layer_id=18, layer_kind="sparse", label="lyric", decision="accept"),
+        _track(228, 212000, 213000, "着信中", x1=0.24, x2=0.36, cy=0.27, lang="ja", layer_id=12, layer_kind="overlay", label="non_lyric", decision="reject"),
+    ]
+
+    res = verify_multilingual_lyric_events(
+        tracks,
+        frame_width=854,
+        frame_height=480,
+        duration_ms=240_000,
+        vocal_profile=vp,
+    )
+
+    assert "74" in res.verified_track_ids
+    assert "71" in res.verified_track_ids
+    for bad in ("79", "77", "80", "227", "228"):
+        assert bad not in res.verified_track_ids
+

@@ -38,11 +38,15 @@ _NOISE_PATTERNS = [
     re.compile(r"\b(?:op|ed)\s*\d*\s*full\b", re.IGNORECASE),
     re.compile(r"\b(?:nightcore|daycore|sped\s+up|slowed(?:\s*\+\s*reverb)?)\b", re.IGNORECASE),
     re.compile(r"\b(?:english\s+romaji|romaji|english\s+sub(?:title)?s?)\b", re.IGNORECASE),
+    re.compile(r"\bcolor\s+coded(?:\s+lyrics?)?\b", re.IGNORECASE),
     re.compile(r"\bproject\s+diva\b", re.IGNORECASE),
     re.compile(r"\b(?:1080p|720p|4k|hd)\b", re.IGNORECASE),
 ]
 _FEAT_RE = re.compile(r"\s*[\(\[]?\b(?:feat|ft|prod)\.?\s+[^\)\]]+[\)\]]?", re.IGNORECASE)
 _HYPHEN_SPLIT_RE = re.compile(r"\s+[-–—]\s+")
+_SLASH_SPLIT_RE = re.compile(r"\s*[／]\s*")
+_QUOTED_TITLE_RE = re.compile(r'"([^"]{2,60})"')
+_OP_ED_FULL_RE = re.compile(r"\b(?:op|ed)\s*\d*\s*full\b", re.IGNORECASE)
 
 
 @dataclass
@@ -257,6 +261,39 @@ def parse_reference_query(
                 track = p0
                 artist = p1
                 break
+
+    if not track:
+        # 1b. Explicit quoted song title (e.g. 'STEINS GATE- "Hacking to the gate" Itou Kanako, Color coded lyrics')
+        q_match = _QUOTED_TITLE_RE.search(raw_title)
+        if q_match:
+            q_inner = q_match.group(1).strip()
+            if q_inner and not any(p.search(q_inner) for p in _NOISE_PATTERNS):
+                track = q_inner
+                trailing = raw_title[q_match.end():].strip()
+                for pattern in _NOISE_PATTERNS:
+                    trailing = pattern.sub("", trailing)
+                trailing = re.sub(r"^[\s,\-–—/|／]+|[\s,\-–—/|／]+$", "", trailing).strip()
+                trailing = re.sub(r"\s+", " ", trailing).strip()
+                if trailing:
+                    artist = trailing
+
+    if not track:
+        # 1c. Fullwidth slash artist separator (e.g. 'Steins;Gate 0 OP Full Fatima ／ Kanako Itou')
+        slash_parts = [p.strip() for p in _SLASH_SPLIT_RE.split(raw_title) if p.strip()]
+        if len(slash_parts) == 2:
+            left_s, right_s = slash_parts[0], slash_parts[1]
+            op_m = _OP_ED_FULL_RE.search(left_s)
+            if op_m and left_s[op_m.end():].strip():
+                left_s = left_s[op_m.end():].strip()
+            for pattern in _NOISE_PATTERNS:
+                left_s = pattern.sub("", left_s)
+                right_s = pattern.sub("", right_s)
+            left_s = _BRACKET_CONTENT_RE.sub("", left_s).strip()
+            right_s = _BRACKET_CONTENT_RE.sub("", right_s).strip()
+            left_s = re.sub(r"^\s*[-–—/|]+\s*|\s*[-–—/|]+\s*$", "", left_s).strip()
+            right_s = re.sub(r"^\s*[-–—/|]+\s*|\s*[-–—/|]+\s*$", "", right_s).strip()
+            if left_s and right_s:
+                track, artist = left_s, right_s
 
     if not track:
         cleaned_title = raw_title

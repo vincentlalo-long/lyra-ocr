@@ -70,12 +70,16 @@ class BaseTracker(ABC):
             cjk = len(re.findall(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff]", compact))
             return cjk > 0 and (cjk / len(compact)) >= 0.5
 
+        from lyra_ocr.classify import is_credit_or_staff_text
+
         def _can_join(a: DetectionOccurrence, b: DetectionOccurrence) -> tuple[bool, float, float]:
             if len(a.bbox) != 4 or len(b.bbox) != 4:
                 return False, 0.0, 1.0
             ta = a.text_norm.strip()
             tb = b.text_norm.strip()
             if not ta or not tb:
+                return False, 0.0, 1.0
+            if is_credit_or_staff_text(ta) or is_credit_or_staff_text(tb):
                 return False, 0.0, 1.0
             ax1, ay1, ax2, ay2 = a.bbox
             bx1, by1, bx2, by2 = b.bbox

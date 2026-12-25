@@ -89,7 +89,7 @@ from lyra_ocr.track import string_similarity
 
 logger = logging.getLogger(__name__)
 CAPTION_CACHE_TTL_SECONDS = 3600.0
-BUILD_CACHE_VERSION = 12
+BUILD_CACHE_VERSION = 13
 
 # Defaults for keys added to the config signature without a cache version change.
 _LEGACY_CACHE_CONFIG_DEFAULTS = {
@@ -1022,7 +1022,14 @@ def _evaluate_audio_evidence_and_gate(
 
         if "asr_unvoiced" not in cue.qa_flags:
             cue.qa_flags = list(cue.qa_flags) + ["asr_unvoiced"]
-        if cue.ocr_confidence is not None and cue.ocr_confidence < 0.65:
+        line_lang_now = detect_line_lang(cue.text)
+        cue_lang_now = (cue.lang or "").strip()
+        is_unvoiced_script_mismatch = (
+            line_lang_now not in ("", "und", "und-Latn")
+            and cue_lang_now not in ("", "und")
+            and ((line_lang_now in ("ja", "zh", "ko")) != (cue_lang_now in ("ja", "zh", "ko")))
+        )
+        if (cue.ocr_confidence is not None and cue.ocr_confidence < 0.65) or is_unvoiced_script_mismatch:
             if include_review:
                 cue.review_required = True
                 if "asr_unvoiced" not in cue.review_reasons:

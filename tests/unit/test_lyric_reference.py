@@ -272,6 +272,22 @@ def test_parse_reference_query_standard_formats():
     assert q4.track.lower() == "simple song"
     assert q4.artist.lower() == "artist"
 
+    q5 = parse_reference_query(
+        'STEINS GATE- "Hacking to the gate" Itou Kanako, Color coded lyrics',
+        "",
+        duration_ms=253774,
+    )
+    assert q5.track.lower() == "hacking to the gate"
+    assert q5.artist.lower() == "itou kanako"
+
+    q6 = parse_reference_query(
+        "『Lyrics AMV』 Steins;Gate 0 OP Full   Fatima ／ Kanako Itou",
+        "",
+        duration_ms=278114,
+    )
+    assert q6.track.lower() == "fatima"
+    assert q6.artist.lower() == "kanako itou"
+
 
 def test_parse_reference_text_preserves_lrc_timestamps():
     text = (

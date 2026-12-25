@@ -14,23 +14,18 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from lyra_ocr.audio.vad import vocal_active_ratio
-from lyra_ocr.classify import is_boundary_distractor_text
+from lyra_ocr.classify import is_boundary_distractor_text, is_credit_or_staff_text
 from lyra_ocr.config import DEFAULT_LAYER_DISCOVERY_THRESHOLDS
 from lyra_ocr.lang import detect_line_lang, romaji_score
-from lyra_ocr.layers import _count_distinct_texts, _script_family
+from lyra_ocr.layers import _count_distinct_texts, _credit_wall_co_aligned, _script_family
 from lyra_ocr.track import string_similarity
 
 _CJK_SCRIPT_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff]")
 _KANA_RE = re.compile(r"[\u3040-\u30ff]")
 _HANGUL_RE = re.compile(r"[\uac00-\ud7af]")
 _LATIN_RE = re.compile(r"[A-Za-z\u00c0-\u024f\u1e00-\u1eff]")
-_CREDIT_LINE_RE = re.compile(
-    r"(?:(?:^|\b)(?:director|produced|music|staff|cast|lyrics?|vocals?|vocal|song|artist|"
-    r"subtitle\s+languages?|subtitle\s+editing|video\s+edition|programs?|encode|timing|typeset|"
-    r"âm\s*nh[ạa]c|l[ờò]i|th[ểe]\s*hi[ệe]n|ca\s*s[ĩi]|tr[ìi]nh\s*b[àa]y)\s*:)|"
-    r"(?:作詞|作曲|編曲|プロデューサー|総作画監督|作画監督|音響監督|美術監督|撮影監督|"
-    r"アニメーション制作|シリーズ構成|キャラクターデザイン|色彩設計|"
-    r"オープニングテーマ|エンディングテーマ|テーマ制作|主題歌|スタッフ|キャスト)",
+_CREDIT_CARD_HEADER_RE = re.compile(
+    r"(?:[オォ][ー一][プフブ]ニングテーマ|エンディングテーマ|主題歌|^\s*(?:CAST|STAFF)\s*$)",
     re.IGNORECASE,
 )
 
@@ -118,6 +113,47 @@ def _effective_track_lang(text: str, layer_lang: str, line_lang: str) -> tuple[s
     return (layer_lang if layer_lang not in _UNKNOWN_LANGS else line_lang), False
 
 
+def _node_in_recurring_band(
+    idx: int,
+    nodes: list[dict[str, Any]],
+) -> bool:
+    """Return True when node ``idx`` sits in a recurring non-simultaneous subtitle band."""
+    cfg = DEFAULT_LAYER_DISCOVERY_THRESHOLDS
+    a = nodes[idx]
+    texts: list[str] = []
+    for j, b in enumerate(nodes):
+        if b["script_family"] != a["script_family"]:
+            continue
+        if abs(b["cy"] - a["cy"]) > cfg.cluster_cy_tolerance:
+            continue
+        aligned = (
+            (0.38 <= a["cx"] <= 0.62 and 0.38 <= b["cx"] <= 0.62 and abs(b["cx"] - a["cx"]) <= 0.08)
+            or (a["cx"] < 0.45 and b["cx"] < 0.45 and abs(b["x1"] - a["x1"]) <= 0.03)
+            or (a["cx"] > 0.55 and b["cx"] > 0.55 and abs(b["x2"] - a["x2"]) <= 0.03)
+        )
+        if not aligned:
+            continue
+        if j != idx:
+            ov = min(a["end_ms"], b["end_ms"]) - max(a["start_ms"], b["start_ms"])
+            if ov > 0:
+                continue
+        if b["text"] and not is_credit_or_staff_text(b["text"]):
+            texts.append(b["text"])
+    if len(texts) < cfg.credit_wall_recurring_band_min_distinct:
+        return False
+    return _count_distinct_texts(texts, sim_threshold=cfg.text_similarity_threshold) >= cfg.credit_wall_recurring_band_min_distinct
+
+
+def _is_short_ui_token(text: str) -> bool:
+    """Return True for 1-word Latin or <=3-char CJK UI labels (e.g. 'Amadeus', '着信中')."""
+    s = (text or "").strip()
+    if not s:
+        return True
+    if _CJK_SCRIPT_RE.search(s):
+        return len(re.sub(r"\s+", "", s)) <= 3
+    return len(re.findall(r"[A-Za-z0-9']+", s)) <= 1
+
+
 def _detect_dict_credit_wall_ids(
     nodes: list[dict[str, Any]],
 ) -> set[str]:
@@ -131,13 +167,15 @@ def _detect_dict_credit_wall_ids(
         fam_a = a["script_family"]
         if fam_a == "other":
             continue
+        if _node_in_recurring_band(i, nodes):
+            continue
         a_start, a_end = a["start_ms"], a["end_ms"]
         a_dur = max(1, a_end - a_start)
         co_cys = [a["cy"]]
         for j, b in enumerate(nodes):
             if i == j or b["script_family"] != fam_a:
                 continue
-            if abs(a["cx"] - b["cx"]) > cfg.credit_wall_max_cx_diff:
+            if not _credit_wall_co_aligned(a, b, cfg):
                 continue
             b_start, b_end = b["start_ms"], b["end_ms"]
             ov = min(a_end, b_end) - max(a_start, b_start)
@@ -150,15 +188,24 @@ def _detect_dict_credit_wall_ids(
         if len(co_cys) < cfg.credit_wall_min_simultaneous:
             continue
         co_cys.sort()
-        distinct_rows = 1
-        last_cy = co_cys[0]
+        chains: list[list[float]] = [[co_cys[0]]]
         for cy_val in co_cys[1:]:
+            if (cy_val - chains[-1][-1]) <= cfg.credit_wall_max_adj_y_gap:
+                chains[-1].append(cy_val)
+            else:
+                chains.append([cy_val])
+        target_chain = next((ch for ch in chains if a["cy"] in ch), chains[0])
+        if len(target_chain) < cfg.credit_wall_min_simultaneous:
+            continue
+        distinct_rows = 1
+        last_cy = target_chain[0]
+        for cy_val in target_chain[1:]:
             if (cy_val - last_cy) >= cfg.credit_wall_min_y_sep:
                 distinct_rows += 1
                 last_cy = cy_val
         if (
             distinct_rows >= cfg.credit_wall_min_simultaneous
-            and (co_cys[-1] - co_cys[0]) >= cfg.credit_wall_min_y_span
+            and (target_chain[-1] - target_chain[0]) >= cfg.credit_wall_min_y_span
         ):
             flagged.add(a["tid"])
     return flagged
@@ -238,9 +285,12 @@ def _spatial_coherence(a: dict[str, Any], b: dict[str, Any]) -> bool:
     center_aligned = abs(a["cx"] - b["cx"]) <= 0.08
     if y_diff <= 0.25 and (left_aligned or right_aligned or center_aligned):
         return True
-    # Case 2: Centered split-band parallel subtitles (e.g. top Kanji + bottom English/Romaji)
+    # Case 2: Centered top-margin <-> bottom-margin split-band parallel subtitles
+    # (e.g. top Kanji at y<=0.22 + bottom English/Romaji at y>=0.75).
+    is_top_bottom_pair = (a["cy"] <= 0.22 and b["cy"] >= 0.75) or (b["cy"] <= 0.22 and a["cy"] >= 0.75)
     if (
-        abs(a["cx"] - b["cx"]) <= 0.08
+        is_top_bottom_pair
+        and abs(a["cx"] - b["cx"]) <= 0.08
         and 0.38 <= a["cx"] <= 0.62
         and 0.38 <= b["cx"] <= 0.62
     ):
@@ -329,7 +379,7 @@ def verify_multilingual_lyric_events(
     explicit_credit_nodes = [
         node
         for node in all_nodes
-        if _CREDIT_LINE_RE.search(node["text"])
+        if is_credit_or_staff_text(node["text"])
         or _matches_metadata_entity(node["text"], artist)
         or _matches_metadata_entity(node["text"], channel)
     ]
@@ -337,19 +387,33 @@ def verify_multilingual_lyric_events(
     for cnode in explicit_credit_nodes:
         c_start, c_end = cnode["start_ms"], cnode["end_ms"]
         c_dur = max(1, c_end - c_start)
+        is_card_header = bool(_CREDIT_CARD_HEADER_RE.search(cnode["text"]))
         for other in all_nodes:
             if other["tid"] == cnode["tid"]:
                 continue
-            if abs(other["cy"] - cnode["cy"]) > 0.03:
+            y_diff = abs(other["cy"] - cnode["cy"])
+            same_row = y_diff <= 0.03
+            stacked_card_row = (
+                is_card_header
+                and y_diff <= 0.18
+                and abs(other["cx"] - cnode["cx"]) <= 0.12
+            )
+            if not (same_row or stacked_card_row):
                 continue
             ov = min(c_end, other["end_ms"]) - max(c_start, other["start_ms"])
             if ov <= 0:
                 continue
             union = c_dur + other["dur_ms"] - ov
-            if union > 0 and (ov / union) >= 0.50:
+            min_iou = 0.70 if stacked_card_row and not same_row else 0.50
+            if union > 0 and (ov / union) >= min_iou:
                 credit_row_partner_ids.add(other["tid"])
 
     # 2. Filter to eligible lyric candidate nodes
+    recurring_band_ids = {
+        all_nodes[i]["tid"]
+        for i in range(len(all_nodes))
+        if _node_in_recurring_band(i, all_nodes)
+    }
     candidates: list[dict[str, Any]] = []
     for node in all_nodes:
         tid = node["tid"]
@@ -361,7 +425,6 @@ def verify_multilingual_lyric_events(
             tid in credit_wall_ids
             or tid in static_overlay_ids
             or tid in credit_row_partner_ids
-            or features.get("is_credit_wall")
         ):
             continue
 
@@ -393,7 +456,7 @@ def verify_multilingual_lyric_events(
             continue
 
         # Reject explicit credit/distractor/metadata-entity text
-        if _CREDIT_LINE_RE.search(text):
+        if is_credit_or_staff_text(text):
             continue
         if _matches_metadata_entity(text, artist) or _matches_metadata_entity(text, channel):
             continue
@@ -459,6 +522,24 @@ def verify_multilingual_lyric_events(
     for comp in components.values():
         langs = {node["eff_lang"] for node in comp}
         if len(langs) < 2:
+            continue
+
+        has_confirmed_lyric_layer_member = any(
+            node["features"].get("layer_kind") == "lyric"
+            and node["track"].get("label") == "lyric"
+            and node["track"].get("decision") == "accept"
+            for node in comp
+        )
+        has_recurring_or_lyric_anchor = has_confirmed_lyric_layer_member or any(
+            node["tid"] in recurring_band_ids for node in comp
+        )
+        # Pure-Kanji Japanese staff/UI text often detects as 'zh' while Kana detects as 'ja';
+        # reject isolated overlay/sparse ja+zh-only pairs with no recurring lyric anchor.
+        if langs == {"ja", "zh"} and not has_recurring_or_lyric_anchor:
+            continue
+        # Reject isolated in-scene UI pairs where every member is a single short token
+        # (e.g. phone screen 'Amadeus' + '着信中') with no confirmed lyric layer anchor.
+        if not has_confirmed_lyric_layer_member and all(_is_short_ui_token(node["text"]) for node in comp):
             continue
 
         if vocal_profile is not None:

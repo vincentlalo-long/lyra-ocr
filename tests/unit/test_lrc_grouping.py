@@ -2413,3 +2413,101 @@ def test_dedupe_merges_same_band_segments_across_concurrent_other_band_voice():
     assert any("Hai ta cùng nhăn nhó" in c.text for c in res)
     assert sum(1 for c in res if "Khuon" in c.text) == 1
 
+
+def test_share_solitary_english_hook_from_non_en_layer_with_vocal_and_credit_guards():
+    import numpy as np
+    from lyra_ocr.lyric.grouping import share_solitary_cross_layer_cues
+
+    cues: list[LyricCue] = []
+    for idx in range(8):
+        s = 10000 + idx * 10000
+        e = s + 4000
+        cues.append(LyricCue(s, e, f"日本語の歌詞ライン{idx}", layer_id=2, lang="ja"))
+        cues.append(LyricCue(s, e, f"nihongo no kashi rain {idx}", layer_id=5, lang="ja-Latn"))
+        cues.append(LyricCue(s, e, f"English lyric line {idx}", layer_id=7, lang="en"))
+
+    # 1. Voiced solitary English hook landing in middle ja-Latn layer (55..58s) -> MUST clone to ja & en
+    cues.append(LyricCue(55000, 58000, "Hacking to the gate!", layer_id=5, lang="ja-Latn"))
+    # 2. Unvoiced English interlude card in ja-Latn layer (65..68s, VAD=0) -> MUST NOT clone
+    cues.append(LyricCue(65000, 68000, "Opening Theme Instrumental", layer_id=5, lang="ja-Latn"))
+    # 3. Single-word English exclamation in ja-Latn layer (75..77s, VAD=1) -> MUST NOT clone
+    cues.append(LyricCue(75000, 77000, "Gate", layer_id=5, lang="ja-Latn"))
+    # 4. Translator credit in en layer (45..48s, asr_unvoiced / credit pattern) -> MUST NOT clone
+    cues.append(
+        LyricCue(
+            45000,
+            48000,
+            "英文翻譯 English:s07091012",
+            layer_id=7,
+            lang="en",
+            qa_flags=["asr_unvoiced"],
+        )
+    )
+
+    # Vocal profile: voiced 0..60s and 70..90s; silent 60..70s
+    vp = np.ones(100 * 20, dtype=np.float32)
+    vp[60 * 20 : 70 * 20] = 0.0
+
+    res = share_solitary_cross_layer_cues(cues, vocal_profile=vp)
+    hooks = [c for c in res if c.text == "Hacking to the gate!"]
+    assert {c.layer_id for c in hooks} == {2, 5, 7}
+    assert all(c.lang == "en" for c in hooks if c.layer_id != 5)
+    assert len([c for c in res if c.text == "Opening Theme Instrumental"]) == 1
+    assert len([c for c in res if c.text == "Gate"]) == 1
+    assert len([c for c in res if "English:s07091012" in c.text]) == 1
+
+
+def test_dedupe_absorbs_karaoke_short_tail_and_cjk_remnant():
+    # 1. 2-char exact trailing karaoke syllable ('mu') on same Y-row with X overlap absorbs into line
+    c_main = LyricCue(
+        228000,
+        230000,
+        "ima zero wo umu",
+        lang="ja-Latn",
+        layer_id=58,
+        confidence=0.98,
+        y_center=0.927,
+        bbox=[332, 432, 517, 457],
+        source_track_ids=[251],
+    )
+    c_tail = LyricCue(
+        231000,
+        233000,
+        "mu",
+        lang="ja-Latn",
+        layer_id=58,
+        confidence=0.95,
+        y_center=0.927,
+        bbox=[496, 436, 550, 457],
+        source_track_ids=[271],
+    )
+    res_tail = dedupe_and_group([c_main, c_tail], sample_interval_ms=1000)
+    assert [c.text for c in res_tail] == ["ima zero wo umu"]
+
+    # 2. 1-frame CJK interior remnant with 1-char edge typo ('奇那些重要場') absorbs into full line
+    c_zh = LyricCue(
+        223000,
+        226000,
+        "比起創傷帶來的痛苦那些重要場景在那之中的",
+        lang="zh",
+        layer_id=5,
+        confidence=0.97,
+        y_center=0.138,
+        bbox=[120, 50, 730, 82],
+        source_track_ids=[238],
+    )
+    c_zh_rem = LyricCue(
+        227000,
+        227300,
+        "奇那些重要場",
+        lang="zh",
+        layer_id=5,
+        confidence=0.92,
+        y_center=0.138,
+        bbox=[300, 50, 520, 82],
+        source_track_ids=[242],
+    )
+    res_zh = dedupe_and_group([c_zh, c_zh_rem], sample_interval_ms=1000)
+    assert [c.text for c in res_zh] == ["比起創傷帶來的痛苦那些重要場景在那之中的"]
+
+
