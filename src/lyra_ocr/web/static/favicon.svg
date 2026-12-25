@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-labelledby="title">
+  <title id="title">Lyra OCR</title>
+  <!-- Pure-fill matte obsidian tile with subtle hairline rim (works on both light and dark tabs) -->
+  <rect x="6" y="6" width="244" height="244" rx="46" fill="#2D2D35"/>
+  <rect x="10" y="10" width="236" height="236" rx="42" fill="#151518"/>
+  <!-- OCR Reticle small-size cut with generous breathing gaps around center amber bar -->
+  <g id="symbol">
+    <path fill="#EFEDE8" d="M 40 40 H 108 V 64 H 64 V 108 H 40 Z M 216 216 H 148 V 192 H 192 V 148 H 216 Z"/>
+    <rect fill="#EFEDE8" x="82" y="100" width="20" height="56"/>
+    <rect fill="#E87A30" x="118" y="72" width="20" height="112"/>
+    <rect fill="#EFEDE8" x="154" y="88" width="20" height="80"/>
+  </g>
+</svg>

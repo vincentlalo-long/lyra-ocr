@@ -93,7 +93,7 @@ class LrcAPIMixin:
 
         fps = float(payload.get("fps", 1.0))
         tracker = str(payload.get("tracker", "bytetrack")).strip()
-        correct_method = str(payload.get("correct_method", "dictionary")).strip()
+        correct_method = str(payload.get("correct_method", "consensus")).strip()
         include_review = bool(payload.get("include_review", False))
         refine = bool(payload.get("refine", False))
         offset_ms = int(payload.get("offset_ms", 0))

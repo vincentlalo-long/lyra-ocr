@@ -125,6 +125,7 @@ class ReviewHandlerBase(BaseHTTPRequestHandler):
 
         self.send_response(200)
         self.send_header("Content-Type", f"{mime_type}; charset=utf-8" if "text" in mime_type or "javascript" in mime_type else mime_type)
+        self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(content)))
         self.end_headers()
         self.wfile.write(content)

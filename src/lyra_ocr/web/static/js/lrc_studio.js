@@ -174,6 +174,8 @@ export function resetStudioView() {
   if (refIn) refIn.value = "";
   const refCheck = document.getElementById("lrcUseReference");
   if (refCheck) refCheck.checked = false;
+  const corrSelect = document.getElementById("lrcCorrectSelect");
+  if (corrSelect) corrSelect.value = "consensus";
 
   const banner = document.getElementById("lrcStatusBanner");
   if (banner) banner.style.display = "none";
@@ -752,7 +754,7 @@ function renderCuesList() {
 
     const timeTag = formatTimestamp(cue.start_ms);
     const layerBadge = (cue.layer_id !== undefined && cue.layer_id !== null && allLayers.length > 1)
-      ? `<span class="cue-tag" style="background:#334155;color:#94a3b8;font-size:10px;margin-right:4px;">L${cue.layer_id}:${escapeHtml(cue.lang || 'und')}</span>`
+      ? `<span class="cue-layer-tag">L${cue.layer_id}:${escapeHtml(cue.lang || 'und')}</span>`
       : '';
 
     row.innerHTML = `

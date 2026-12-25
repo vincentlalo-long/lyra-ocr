@@ -72,6 +72,7 @@ def test_web_server_index_html(make_web_server, tmp_path):
         assert "lrcArtifactSelect" in content
         assert "lrcGenerateBtn" in content
         assert "advanced-drawer" in content
+        assert '<option value="consensus" selected>Consensus / Medoid (Recommended)</option>' in content
         assert "studioMainContainer" in content
         assert "frameCanvas" in content
         assert "/js/main.js" in content
@@ -79,6 +80,9 @@ def test_web_server_index_html(make_web_server, tmp_path):
     # Split static assets must be served by the same handler
     for asset in (
         "/css/app.css",
+        "/favicon.svg",
+        "/favicon.ico",
+        "/img/logo-mark.svg",
         "/js/core.js",
         "/js/router.js",
         "/js/review.js",

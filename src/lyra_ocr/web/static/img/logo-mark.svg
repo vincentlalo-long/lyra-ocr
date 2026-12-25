@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-labelledby="title">
+  <title id="title">Lyra OCR logo</title>
+  <g id="symbol">
+    <!-- Opposing optical OCR crop brackets -->
+    <path fill="#EFEDE8" d="M 28 28 H 112 V 56 H 56 V 112 H 28 Z M 228 228 H 144 V 200 H 200 V 144 H 228 Z"/>
+    <!-- Harmonic voice / lyric scan bars (center lead bar in signal amber) -->
+    <rect fill="#EFEDE8" x="78" y="96" width="22" height="64"/>
+    <rect fill="#E87A30" x="117" y="62" width="22" height="132"/>
+    <rect fill="#EFEDE8" x="156" y="84" width="22" height="88"/>
+  </g>
+</svg>
