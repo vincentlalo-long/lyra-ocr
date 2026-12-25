@@ -298,3 +298,69 @@ def test_align_cues_with_audio_ignores_energy_already_active_at_window_start():
 
 
 
+@pytest.mark.parametrize("tail_start", [2000, 2010, 2150])
+def test_previous_line_does_not_hide_new_attack(tail_start):
+    audio = np.zeros(5 * 16000, dtype=np.float32)
+    audio[tail_start * 16:2800 * 16] = _generate_tone(600, (2800 - tail_start) / 1000)
+    audio[3100 * 16:3900 * 16] = _generate_tone(800, 0.8)
+    cue = LyricCue(start_ms=3000, end_ms=4500, text="next line", layer_id=1)
+
+    align_cues_with_audio([cue], audio, is_isolated_vocals=True)
+
+    assert abs(cue.start_ms - 3100) <= 10
+
+
+def test_ignore_distant_tail_and_brief_spike_without_new_attack():
+    audio = np.zeros(5 * 16000, dtype=np.float32)
+    audio[2010 * 16:2610 * 16] = _generate_tone(600, 0.6)
+    audio[2900 * 16:2920 * 16] = _generate_tone(800, 0.02)
+    cue = LyricCue(start_ms=3000, end_ms=4500, text="next line", layer_id=1)
+
+    align_cues_with_audio([cue], audio, is_isolated_vocals=True)
+
+    assert cue.start_ms == 3000
+
+
+def test_nearest_sustained_attack_belongs_to_only_one_neighbor():
+    audio = np.zeros(5 * 16000, dtype=np.float32)
+    audio[2750 * 16:2850 * 16] = _generate_tone(600, 0.1)
+    audio[3050 * 16:3650 * 16] = _generate_tone(800, 0.6)
+    first = LyricCue(start_ms=3000, end_ms=3200, text="first", layer_id=1)
+    second = LyricCue(start_ms=3200, end_ms=4500, text="second", layer_id=1)
+    parallel = LyricCue(start_ms=3000, end_ms=4500, text="parallel", layer_id=2)
+
+    align_cues_with_audio([second, first, parallel], audio, is_isolated_vocals=True)
+
+    assert abs(first.start_ms - 3050) <= 10
+    assert parallel.start_ms == first.start_ms
+    assert second.start_ms == 3200
+
+
+def test_short_search_window_still_has_signal_context():
+    audio = np.zeros(32000, dtype=np.float32)
+    audio[1080 * 16:] = np.random.default_rng(0).normal(0, 0.2, 920 * 16)
+    cue = LyricCue(1000, 1800, "test")
+    align_cues_with_audio([cue], audio, window_pad_ms=100, is_isolated_vocals=True)
+    assert abs(cue.start_ms - 1080) <= 10
+    assert cue.timing_source == "vocal"
+    assert cue.timing["before_audio_ms"] == 1000
+
+
+@pytest.mark.parametrize("continuous", [True, False])
+def test_confirmed_opening_phrase_can_delay_early_visual_cue(continuous):
+    audio = np.random.default_rng(0).normal(0, 0.2, 64000)
+    if not continuous:
+        audio[:1800 * 16] = 0
+    cue = LyricCue(1000, 3500, "first phrase", lang="en")
+    transcript = ASRTranscript(language="en", segments=[
+        ASRSegment("first phrase", 1800, 3200, language="en",
+                   words=[ASRWord("first", 1800, 2200), ASRWord("phrase", 2200, 3200)])
+    ])
+    assert align_cues_words_with_asr([cue], transcript) == 1
+    align_cues_with_audio([cue], audio, is_isolated_vocals=True)
+    assert cue.start_ms == 1800
+    assert cue.timing_source == "asr_vocal"
+    assert cue.words_fit_span()
+    restored = LyricCue.from_dict(cue.to_dict())
+    assert restored.timing["final_ms"] == restored.timing["asr_ms"] == 1800
+    assert restored.timing["before_audio_ms"] == 1000

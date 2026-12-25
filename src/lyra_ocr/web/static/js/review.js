@@ -1,5 +1,5 @@
 import { activeTab } from "./router.js";
-import { clearHiddenArtifacts, escapeHtml, getHiddenArtifacts, hideArtifact, mustEl, showToast } from "./core.js";
+import { artifactOption, clearHiddenArtifacts, escapeHtml, getHiddenArtifacts, hideArtifact, mustEl, showToast } from "./core.js";
 
 // State
 let artifacts = [];
@@ -69,6 +69,7 @@ function renderReviewArtifactSelect() {
 
   artifacts = showDatasetRuns ? visible : (outputs.length ? outputs : visible);
 
+  artifactSelect.title = "";
   if (!artifacts.length) {
     currentArtifact = null;
     dataset = null;
@@ -84,34 +85,26 @@ function renderReviewArtifactSelect() {
     const gOut = document.createElement("optgroup");
     gOut.label = "Outputs";
     outputs.forEach(a => {
-      const opt = document.createElement("option");
-      opt.value = a.path;
-      opt.textContent = `${a.name} (${a.coverage_percent}%)`;
-      gOut.appendChild(opt);
+      gOut.appendChild(artifactOption(a, { showCoverage: true }));
     });
     artifactSelect.appendChild(gOut);
 
     const gDs = document.createElement("optgroup");
     gDs.label = `Dataset Runs (${datasetRuns.length})`;
     datasetRuns.forEach(a => {
-      const opt = document.createElement("option");
-      opt.value = a.path;
-      opt.textContent = `${a.name} (${a.coverage_percent}%)`;
-      gDs.appendChild(opt);
+      gDs.appendChild(artifactOption(a, { showCoverage: true }));
     });
     artifactSelect.appendChild(gDs);
   } else {
     artifacts.forEach(a => {
-      const opt = document.createElement("option");
-      opt.value = a.path;
-      opt.textContent = `${a.name} (${a.coverage_percent}%)`;
-      artifactSelect.appendChild(opt);
+      artifactSelect.appendChild(artifactOption(a, { showCoverage: true }));
     });
   }
 
   if (currentArtifact && [...artifactSelect.options].some(o => o.value === currentArtifact)) {
     artifactSelect.value = currentArtifact;
   }
+  artifactSelect.title = artifactSelect.selectedOptions[0]?.title || "";
 }
 
 // Wire header hide button
@@ -473,7 +466,10 @@ function togglePlay() {
 }
 
 // Event Listeners
-artifactSelect.addEventListener("change", e => loadArtifact(e.target.value));
+artifactSelect.addEventListener("change", () => {
+  artifactSelect.title = artifactSelect.selectedOptions[0]?.title || "";
+  loadArtifact(artifactSelect.value);
+});
 refreshBtn.addEventListener("click", () => loadArtifact(currentArtifact));
 prevBtn.addEventListener("click", () => seekToFrame(currentFrameIndex - 1));
 nextBtn.addEventListener("click", () => seekToFrame(currentFrameIndex + 1));

@@ -9,42 +9,89 @@ from typing import Any
 import numpy as np
 from scipy import signal
 
+from lyra_ocr.config import DEFAULT_TIMING_THRESHOLDS, TimingThresholds
 from lyra_ocr.lang import get_language_profile
 from lyra_ocr.lyric.models import LyricCue
 
 logger = logging.getLogger(__name__)
 
 
-def _compute_onset_envelope(
-    audio: np.ndarray,
-    sample_rate: int = 16000,
-    hop_ms: int = 10,
-) -> np.ndarray:
-    """Compute 10ms frame vocal band onset envelope."""
-    if len(audio) == 0:
-        return np.zeros(0, dtype=np.float32)
+def _nearest_vocal_onset(
+    audio: np.ndarray, sample_rate: int, anchor_ms: int, limit_ms: int,
+    cfg: TimingThresholds, *, matched_phrase: bool,
+) -> int | None:
+    """Find a sustained attack or verify speech at a text-matched ASR anchor."""
+    hop = max(1, round(sample_rate * cfg.hop_ms / 1000))
+    count = len(audio) // hop
+    quiet_frames = max(1, round(cfg.quiet_ms / cfg.hop_ms))
+    attack_frames = max(1, round(cfg.attack_ms / cfg.hop_ms))
+    if count < attack_frames or sample_rate / 2 * 0.99 <= 300:
+        return None
 
-    nyq = 0.5 * sample_rate
-    low = 300.0 / nyq
-    high = min(3400.0 / nyq, 0.99)
-    sos = signal.butter(2, [low, high], btype="bandpass", output="sos")
+    nyq = sample_rate / 2
+    sos = signal.butter(2, [300 / nyq, min(3400 / nyq, 0.99)], btype="bandpass", output="sos")
     filtered = signal.sosfiltfilt(sos, audio)
+    frames = filtered[:count * hop].reshape(count, hop)
+    rms = np.sqrt(np.mean(frames ** 2, axis=1))
+    # A peak alone can be a transient or bleed from the backing track.
+    active = max(cfg.noise_floor, cfg.active_ratio * np.percentile(rms, cfg.peak_percentile))
+    crossings = np.flatnonzero((rms[:-1] < active) & (rms[1:] >= active)) + 1
+    candidates = []
+    for index in crossings:
+        onset_ms = round(int(index) * hop * 1000 / sample_rate)
+        if abs(onset_ms - anchor_ms) > limit_ms:
+            continue
+        if index < quiet_frames or index + attack_frames > count:
+            continue
+        before = rms[index - quiet_frames:index]
+        after = rms[index:index + attack_frames]
+        if np.mean(after >= active) < cfg.sustained_ratio:
+            continue
+        if np.median(before) > min(active * cfg.quiet_ratio, np.median(after) * cfg.contrast_ratio):
+            continue
+        candidates.append(onset_ms)
+    if candidates:
+        return min(candidates, key=lambda ms: abs(ms - anchor_ms))
+    if matched_phrase:
+        # Legato and rap may have no silence between consecutive words.
+        index = round(anchor_ms * sample_rate / (1000 * hop))
+        attack = rms[index:index + attack_frames]
+        if len(attack) == attack_frames and np.mean(attack >= active) >= cfg.sustained_ratio:
+            return anchor_ms
+    return None
 
-    hop_samples = int(sample_rate * (hop_ms / 1000.0))
-    n_frames = int(len(filtered) / hop_samples)
-    if n_frames <= 0:
-        return np.zeros(0, dtype=np.float32)
 
-    energies = np.zeros(n_frames, dtype=np.float32)
-    for i in range(n_frames):
-        s = i * hop_samples
-        e = s + hop_samples
-        frame = filtered[s:e]
-        energies[i] = np.sqrt(np.mean(frame ** 2)) if len(frame) > 0 else 0.0
-
-    diff = np.diff(energies, prepend=energies[0])
-    onset_env = np.maximum(0.0, diff) + 0.3 * energies
-    return onset_env
+def _resolve_vocal_start(
+    cue: LyricCue, audio: np.ndarray, sample_rate: int, radius: int, cfg: TimingThresholds,
+) -> None:
+    if cue.timing_source not in ("ocr", "visual") or "asr_aligned" in cue.qa_flags:
+        return
+    start = cue.start_ms
+    anchor = start
+    matched = "asr_word_aligned" in cue.qa_flags
+    if matched:
+        if not cue.words or "asr_ms" not in cue.timing or cue.timing.get("asr_match_ratio", 0) < cfg.asr_match_ratio:
+            return
+        anchor = int(cue.timing["asr_ms"])
+        if not start <= anchor < cue.end_ms or anchor - start > radius:
+            return
+        if anchor != cue.words[0]["start_ms"]:
+            return
+    tolerance = cfg.asr_tolerance_ms if matched else cfg.visual_drift_ms
+    tolerance = min(tolerance, radius - abs(anchor - start))
+    # Signal context is independent of the permitted timestamp displacement.
+    # Use the same frame grid across layers even when their search radii differ.
+    left = max(0, anchor - tolerance - cfg.quiet_ms)
+    left -= left % cfg.hop_ms
+    right = anchor + tolerance + cfg.attack_ms + cfg.hop_ms
+    window = audio[left * sample_rate // 1000:right * sample_rate // 1000]
+    onset = _nearest_vocal_onset(window, sample_rate, anchor - left, tolerance, cfg, matched_phrase=matched)
+    if onset is None:
+        return
+    vocal_ms = left + onset
+    cue.timing = {**cue.timing, "before_audio_ms": start, "vocal_ms": vocal_ms}
+    cue.start_ms = anchor if matched else vocal_ms
+    cue.timing_source = "asr_vocal" if matched else "vocal"
 
 
 def _tokenize_words(text: str, *, lang: str = "und") -> list[str]:
@@ -92,12 +139,7 @@ def _clamp_cue_words(cue: LyricCue) -> None:
 
 
 def _resolve_layer_boundaries(lcues: list[LyricCue]) -> None:
-    """Resolve monotonic, non-overlapping [start_ms, end_ms] boundaries within a single layer."""
-    if not lcues:
-        return
-
-    lcues.sort(key=lambda c: (int(c.start_ms), int(c.end_ms)))
-
+    """Resolve non-overlapping boundaries within a layer sorted by start time."""
     # First split any tie groups that share the exact same start_ms.
     i = 0
     n = len(lcues)
@@ -178,6 +220,7 @@ def align_cues_with_audio(
     max_drift_ms: int = 1200,
     is_isolated_vocals: bool = False,
     generate_fallback_words: bool = False,
+    thresholds: TimingThresholds = DEFAULT_TIMING_THRESHOLDS,
 ) -> list[LyricCue]:
     """Refine cue start/end timestamps via acoustic onset detection and validate/generate word timings."""
     if not cues or audio_16k is None or len(audio_16k) == 0:
@@ -186,53 +229,31 @@ def align_cues_with_audio(
     audio_len_ms = int(len(audio_16k) / sample_rate * 1000)
     pad_ms = min(max(0, int(window_pad_ms)), max(0, int(max_drift_ms)))
 
-    # 1. Acoustic onset refinement (isolated vocals only, never shifting non-OCR or ASR-aligned cues)
-    for cue in cues:
-        has_asr_timing = "asr_aligned" in cue.qa_flags or "asr_word_aligned" in cue.qa_flags
-        if is_isolated_vocals and cue.timing_source == "ocr" and not has_asr_timing and pad_ms > 0:
-            search_start_ms = max(0, cue.start_ms - pad_ms)
-            search_end_ms = min(audio_len_ms, cue.start_ms + pad_ms)
-
-            start_samp = int(search_start_ms * sample_rate / 1000)
-            end_samp = int(search_end_ms * sample_rate / 1000)
-            search_audio = audio_16k[start_samp:end_samp]
-
-            onset_refined_ms = cue.start_ms
-
-            if len(search_audio) > sample_rate * 0.1:
-                hop_ms = 10
-                env = _compute_onset_envelope(search_audio, sample_rate=sample_rate, hop_ms=hop_ms)
-                if len(env) > 0:
-                    max_energy = np.max(env)
-                    if max_energy > 0.01:
-                        threshold = 0.25 * max_energy
-                        candidate_frames = np.where(env >= threshold)[0]
-                        if len(candidate_frames) > 0:
-                            first_frame = int(candidate_frames[0])
-                            # Ignore energy already active at the very start of the search
-                            # window: that is usually the tail of the previous vocal line,
-                            # not a fresh onset for this cue.
-                            if first_frame > 0:
-                                candidate_onset_ms = int(search_start_ms + first_frame * hop_ms)
-                                drift = abs(candidate_onset_ms - cue.start_ms)
-                                if drift <= max_drift_ms:
-                                    onset_refined_ms = candidate_onset_ms
-
-            if abs(onset_refined_ms - cue.start_ms) <= max_drift_ms:
-                cue.start_ms = int(onset_refined_ms)
-
-        if cue.end_ms <= cue.start_ms:
-            cue.end_ms = int(cue.start_ms + 2500)
-
-    # 2. Resolve monotonic non-overlapping cue boundaries per layer BEFORE word timing
     by_layer: dict[Any, list[LyricCue]] = {}
-    for c in cues:
-        by_layer.setdefault(c.layer_id, []).append(c)
+    for cue in cues:
+        by_layer.setdefault(cue.layer_id, []).append(cue)
 
     for lcues in by_layer.values():
+        lcues.sort(key=lambda c: (c.start_ms, c.end_ms))
+        starts = [c.start_ms for c in lcues]
+        for index, cue in enumerate(lcues):
+            start = starts[index]
+            if is_isolated_vocals and pad_ms and 0 <= start < audio_len_ms:
+                # Adjacent lines must not claim the same attack.
+                radius = min(pad_ms, cue.end_ms - start - 1)
+                if index:
+                    radius = min(radius, (start - starts[index - 1]) // 2)
+                if index + 1 < len(starts):
+                    radius = min(radius, (starts[index + 1] - start - 1) // 2)
+                if radius > 0:
+                    _resolve_vocal_start(cue, audio_16k, sample_rate, radius, thresholds)
+
+            if cue.end_ms <= cue.start_ms:
+                cue.end_ms = int(cue.start_ms + 2500)
+
         _resolve_layer_boundaries(lcues)
 
-    # 3. Clamp/validate existing words or optionally allocate proportional fallback words
+    # Allocate or clamp words only after all line boundaries are final.
     for cue in cues:
         has_asr_timing = "asr_aligned" in cue.qa_flags or "asr_word_aligned" in cue.qa_flags
         if cue.words and has_asr_timing:

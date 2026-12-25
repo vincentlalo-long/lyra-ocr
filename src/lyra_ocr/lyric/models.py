@@ -64,9 +64,19 @@ class LyricCue:
     timing_source: str = "ocr"
     audio_evidence: str = "missing"
     review_reasons: list[str] = field(default_factory=list)
+    timing: dict[str, int | float] = field(default_factory=dict)
+
+    def words_fit_span(self) -> bool:
+        return all(_word_timing_fits_span(w, self.start_ms, self.end_ms) for w in self.words)
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        data = asdict(self)
+        if self.timing:
+            data["timing"].update(final_ms=self.start_ms, final_end_ms=self.end_ms)
+        if self.words and not self.words_fit_span():
+            data["words"] = []
+            data["qa_flags"] = [flag for flag in self.qa_flags if flag != "asr_word_aligned"]
+        return data
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> LyricCue:
@@ -124,6 +134,7 @@ class LyricCue:
             timing_source=str(d.get("timing_source", "ocr")),
             audio_evidence=str(d.get("audio_evidence", "missing")),
             review_reasons=list(d.get("review_reasons") or []),
+            timing=dict(d["timing"]) if isinstance(d.get("timing"), dict) else {},
         )
 
 

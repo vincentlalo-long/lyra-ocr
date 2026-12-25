@@ -8,6 +8,23 @@ export function mustEl(id) {
   return el;
 }
 
+// Native select menus can expand to the longest option, even with a fixed field width.
+export function artifactOption(artifact, { showCoverage = false } = {}) {
+  const option = document.createElement("option");
+  const name = artifact.name || artifact.path;
+  const detail = showCoverage ? `${artifact.coverage_percent}%` : artifact.title || artifact.video_id;
+  const fullLabel = detail && detail !== name ? `${name} (${detail})` : name;
+  const chars = Array.from(name);
+  const shortName = chars.length > 44
+    ? chars.slice(0, 27).join("") + "…" + chars.slice(-16).join("")
+    : name;
+  const suffix = showCoverage ? ` (${detail})` : "";
+  option.value = artifact.path;
+  option.textContent = fullLabel.length <= 52 ? fullLabel : shortName + suffix;
+  option.title = fullLabel;
+  return option;
+}
+
 export function showToast(msg) {
   const toast = mustEl("toast");
   toast.textContent = msg;

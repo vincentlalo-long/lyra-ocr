@@ -429,8 +429,13 @@ class LrcAPIMixin:
                     if not isinstance(c, dict):
                         continue
                     cue = LyricCue.from_dict(c)
-                    if cue.words and not cue_words_match_text(cue.text, cue.words):
+                    if cue.words and (not cue.words_fit_span() or not cue_words_match_text(cue.text, cue.words)):
                         cue.words = []
+                        cue.qa_flags = [flag for flag in cue.qa_flags if flag != "asr_word_aligned"]
+                    if cue.timing.get("final_ms", cue.start_ms) != cue.start_ms or (
+                        cue.timing.get("final_end_ms", cue.end_ms) != cue.end_ms
+                    ):
+                        cue.timing_source = "manual"
                     cues.append(cue)
                 meta_dict = payload.get("metadata") or {}
                 meta = LrcMetadata(

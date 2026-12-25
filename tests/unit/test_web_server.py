@@ -1256,6 +1256,30 @@ assert.ok(
   enHtml.includes('</span> <span class="karaoke-word">'),
   "English karaoke word spans must keep space joiner: " + enHtml
 );
+
+// Preview should hold through adjacent OCR samples, but respect a real gap.
+const offset = makeEl("lrcOffsetMs");
+const stage = elements.get("studioKaraokeStage");
+function checkAt(ms, expected) {{
+  offset.value = String(-ms);
+  mod.renderKaraokeView();
+  assert.ok(stage.innerHTML.includes('class="karaoke-line active">' + expected + '</div>'), stage.innerHTML);
+}}
+const first = {{ text: "first", start_ms: 7230, end_ms: 9000, timing: {{ ocr_end_ms: 9000 }} }};
+const second = {{ text: "second", start_ms: 9930, end_ms: 12000, timing: {{ ocr_ms: 10000, ocr_end_ms: 12000 }} }};
+const last = {{ text: "last", start_ms: 20000, end_ms: 22000, timing: {{ ocr_ms: 20000 }} }};
+mod.applyLoadedLrcData({{ cues: [first, second, last] }});
+checkAt(9000, "first");
+checkAt(9929, "first");
+checkAt(9930, "second");
+checkAt(15000, "Instrumental");
+checkAt(22000, "Instrumental");
+assert.equal(first.end_ms, 9000);
+first.timing.sample_interval_ms = 500;
+checkAt(9500, "Instrumental");
+first.timing.sample_interval_ms = 1000;
+first.timing_source = "manual";
+checkAt(9500, "Instrumental");
 """
     proc = subprocess.run(
         [node_bin, "--input-type=module", "-e", script],

@@ -152,7 +152,7 @@ def write_lrc(
         seen.add(key)
 
         line_content = cleaned_text
-        if enhanced and cue.words:
+        if enhanced and cue.words and cue.words_fit_span():
             formatted = format_enhanced_line(cleaned_text, cue.words, min_start_ms=current_start_ms)
             if formatted is not None:
                 line_content = formatted

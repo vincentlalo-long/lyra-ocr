@@ -478,13 +478,16 @@ def test_enhanced_lrc_falls_back_to_line_level_on_mismatch_or_zero_ms_word(tmp_p
                 {"word": "word", "start_ms": 5000, "end_ms": 6000},
             ],
         ),
+        LyricCue(7000, 8000, "outside", words=[{"word": "outside", "start_ms": 7100, "end_ms": 9000}]),
     ]
+    assert cues[-1].to_dict()["words"] == []
     out = tmp_path / "fallback.lrc"
     write_lrc(out, cues, LrcMetadata(), enhanced=True)
     lines = [l for l in out.read_text(encoding="utf-8").splitlines() if l.startswith("[00:0")]
     assert lines == [
         "[00:01.00]Goodbye world",
         "[00:04.00]Zero duration word",
+        "[00:07.00]outside",
     ]
 
 

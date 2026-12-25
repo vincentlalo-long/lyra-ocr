@@ -25,7 +25,8 @@ def test_refine_timings_missing_files(tmp_path: Path):
     assert res == cues
 
 
-def test_refine_timings_with_mock_scan(tmp_path: Path):
+@pytest.mark.parametrize("config, expected_end", [({}, 2840), ({"sample_fps": 1}, 3000)])
+def test_refine_timings_with_mock_scan(tmp_path: Path, config, expected_end):
     video_path = tmp_path / "vid.mp4"
     video_path.write_bytes(b"data")
 
@@ -83,7 +84,7 @@ def test_refine_timings_with_mock_scan(tmp_path: Path):
         refined = refine_timings(
             [cue],
             str(video_path),
-            {"probe": {"duration": 10.0, "width": 200, "height": 100}},
+            {"probe": {"duration": 10.0, "width": 200, "height": 100}, "config": config},
             str(tmp_path),
             fps=25.0,
             window_ms=500,
@@ -93,8 +94,9 @@ def test_refine_timings_with_mock_scan(tmp_path: Path):
     assert len(refined) == 1
     # 900ms is the first matching frame, so start_ms should be 900
     assert refined[0].start_ms == 900
-    # 2800ms is the last matching frame + frame_interval (40ms) -> 2840ms
-    assert refined[0].end_ms == 2840
+    assert refined[0].end_ms == expected_end
+    assert refined[0].timing["ocr_ms"] == 1000
+    assert refined[0].timing_source == "visual"
 
 
 def test_refine_timings_uses_contiguous_run_around_peak(tmp_path: Path):
@@ -140,7 +142,8 @@ def test_refine_timings_uses_contiguous_run_around_peak(tmp_path: Path):
     assert refined[0].end_ms == 3840
 
 
-def test_refine_timings_scopes_occurrence_window_and_clamps_inward_shrinkage(tmp_path: Path):
+@pytest.mark.parametrize("config, expected_start", [({}, 2200), ({"sample_fps": 1.0}, 1000)])
+def test_refine_timings_scopes_occurrence_window_and_clamps_inward_shrinkage(tmp_path: Path, config, expected_start):
     import cv2
 
     video_path = tmp_path / "vid.mp4"
@@ -186,7 +189,8 @@ def test_refine_timings_scopes_occurrence_window_and_clamps_inward_shrinkage(tmp
 
     # Scan frames only match the in-window template (y=20..40) at 2800..3000ms
     # Without inward clamp, cue would shrink from [1000, 5000] to [2800, 3040].
-    # With <=1200ms inward clamp, start_ms <= 2200 and end_ms >= 3800.
+    # Legacy manifests clamp the shift. At 1 FPS this match is outside the
+    # first sample interval, so the original OCR span should survive intact.
     match_in = np.zeros((100, 200, 3), dtype=np.uint8)
     match_in[20:40, 20:40] = 255
     no_match = np.zeros((100, 200, 3), dtype=np.uint8)
@@ -202,7 +206,7 @@ def test_refine_timings_scopes_occurrence_window_and_clamps_inward_shrinkage(tmp
         refined = refine_timings(
             [cue],
             str(video_path),
-            {"probe": {"duration": 10.0, "width": 200, "height": 100}},
+            {"probe": {"duration": 10.0, "width": 200, "height": 100}, "config": config},
             str(tmp_path),
             fps=25.0,
             window_ms=500,
@@ -210,6 +214,6 @@ def test_refine_timings_scopes_occurrence_window_and_clamps_inward_shrinkage(tmp
         )
 
     assert len(refined) == 1
-    assert refined[0].start_ms == 2200
-    assert refined[0].end_ms >= 3800
+    assert refined[0].start_ms == expected_start
+    assert refined[0].end_ms == (5000 if config else 3840)
 

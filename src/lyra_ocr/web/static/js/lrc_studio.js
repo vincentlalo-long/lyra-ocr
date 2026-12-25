@@ -3,7 +3,7 @@
 // =========================================================================
 
 import { activeTab } from "./router.js";
-import { clearHiddenArtifacts, getHiddenArtifacts, hideArtifact, showToast } from "./core.js";
+import { artifactOption, clearHiddenArtifacts, getHiddenArtifacts, hideArtifact, showToast } from "./core.js";
 
 let currentCues = [];
 let currentMetadata = { title: "", artist: "", album: "", by: "Lyra OCR", offset_ms: 0 };
@@ -72,10 +72,7 @@ function renderArtifactDropdown() {
     const group = document.createElement("optgroup");
     group.label = "Outputs";
     for (const art of outputs) {
-      const opt = document.createElement("option");
-      opt.value = art.path;
-      opt.textContent = `${art.name} (${art.title || art.video_id || "video"})`;
-      group.appendChild(opt);
+      group.appendChild(artifactOption(art));
     }
     select.appendChild(group);
   }
@@ -84,10 +81,7 @@ function renderArtifactDropdown() {
     const group = document.createElement("optgroup");
     group.label = `Dataset Runs (${datasetRuns.length})`;
     for (const art of datasetRuns) {
-      const opt = document.createElement("option");
-      opt.value = art.path;
-      opt.textContent = `${art.name} (${art.title || art.video_id || "video"})`;
-      group.appendChild(opt);
+      group.appendChild(artifactOption(art));
     }
     select.appendChild(group);
   }
@@ -95,6 +89,8 @@ function renderArtifactDropdown() {
   if (currentVal && [...select.options].some(o => o.value === currentVal)) {
     select.value = currentVal;
   }
+
+  select.title = select.selectedOptions[0]?.title || "";
 
   const toggleBtn = document.getElementById("lrcToggleDatasetsBtn");
   if (toggleBtn) {
@@ -156,7 +152,10 @@ export function resetStudioView() {
   clearLoadedStudioState();
 
   const artSelect = document.getElementById("lrcArtifactSelect");
-  if (artSelect) artSelect.value = "";
+  if (artSelect) {
+    artSelect.value = "";
+    artSelect.title = "";
+  }
   const vidIn = document.getElementById("lrcVideoInput");
   if (vidIn) vidIn.value = "";
   const titleIn = document.getElementById("lrcTitleInput");
@@ -195,6 +194,7 @@ function bindStudioEvents() {
   if (artSelect && !artSelect.dataset.bound) {
     artSelect.dataset.bound = "true";
     artSelect.addEventListener("change", () => {
+      artSelect.title = artSelect.selectedOptions[0]?.title || "";
       const selectedDir = artSelect.value.trim();
       if (selectedDir) {
         const videoInput = document.getElementById("lrcVideoInput");
@@ -788,6 +788,25 @@ function renderCuesList() {
 }
 
 
+function karaokeDisplayEnd(cue, next) {
+  const nextStart = next?.start_ms ?? Infinity;
+  const end = Math.min(nextStart, cue.end_ms ?? nextStart);
+  if (!next || end >= nextStart || cue.timing_source === "manual") return end;
+
+  // OCR records the last positive sample. Consecutive samples leave no
+  // evidence of an instrumental break, even after vocal onset adjustment.
+  const lastSample = cue.timing?.ocr_end_ms;
+  const firstSample = next.timing?.ocr_ms;
+  if (!Number.isFinite(lastSample) || !Number.isFinite(firstSample)) return end;
+  // Older Studio exports used the default 1 FPS without recording the interval.
+  const interval = cue.timing.sample_interval_ms ?? 1000;
+  const sampleGap = firstSample - lastSample;
+  if (sampleGap >= 0 && sampleGap <= interval && nextStart - end <= 2 * interval) {
+    return nextStart;
+  }
+  return end;
+}
+
 export function renderKaraokeView() {
   const karaokeBox = document.getElementById("studioKaraokeStage");
   if (!karaokeBox) return;
@@ -803,9 +822,8 @@ export function renderKaraokeView() {
   let localIdx = -1;
   for (let i = 0; i < activeCues.length; i++) {
     const c = activeCues[i];
-    const nextStart = activeCues[i + 1] ? activeCues[i + 1].start_ms : Infinity;
-    const hardEnd = Math.min(nextStart, Math.max(c.end_ms || (c.start_ms + 4000), c.start_ms + 1500) + 1500);
-    if (effectiveTimeMs >= c.start_ms && effectiveTimeMs < hardEnd) {
+    if (effectiveTimeMs < c.start_ms) break;
+    if (effectiveTimeMs < karaokeDisplayEnd(c, activeCues[i + 1])) {
       localIdx = i;
       break;
     }

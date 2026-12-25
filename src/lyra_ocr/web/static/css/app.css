@@ -50,6 +50,44 @@ header {
   display: flex;
   align-items: center;
   gap: 14px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+#artifactSelect {
+  width: min(32vw, 420px);
+}
+#artifactSelect, #lrcArtifactSelect {
+  min-width: 0;
+  max-width: 100%;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  overflow: hidden;
+}
+@supports (appearance: base-select) {
+  :is(#artifactSelect, #lrcArtifactSelect),
+  :is(#artifactSelect, #lrcArtifactSelect)::picker(select) {
+    appearance: base-select;
+  }
+  :is(#artifactSelect, #lrcArtifactSelect)::picker(select) {
+    width: min(anchor-size(width), 95vw);
+    max-width: 95vw;
+    background: var(--bg-panel);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+  }
+  :is(#artifactSelect, #lrcArtifactSelect) option {
+    white-space: normal;
+    overflow-wrap: anywhere;
+    padding: 8px;
+  }
+  :is(#artifactSelect, #lrcArtifactSelect) option:is(:hover, :checked) {
+    background: var(--bg-card-hover);
+  }
+}
+@media (max-width: 960px) {
+  header { flex-wrap: wrap; }
+  #artifactSelect { flex: 1 1 200px; }
 }
 select, button, input {
   background: var(--bg-card);

@@ -76,6 +76,14 @@ def refine_timings(
             logger.warning("Failed to load tracks.json for refine: %s", e)
 
     frame_interval_ms = int(1000.0 / fps)
+    config = manifest.get("config")
+    try:
+        sample_fps = float(config.get("sample_fps", 0)) if isinstance(config, dict) else 0
+    except (TypeError, ValueError):
+        sample_fps = 0
+    # FFmpeg's fps filter samples around the middle of each output interval.
+    # A match far outside that interval can be a later background or text change.
+    start_tolerance = 500 / sample_fps + frame_interval_ms if sample_fps > 0 else None
     tmp_refine_dir = art_path / "refine_tmp"
     refined_indices: set[int] = set()
 
@@ -84,6 +92,7 @@ def refine_timings(
         best_occ = None
         best_conf = -1.0
         track_occs: list[dict[str, Any]] = []
+        last_seen_ms = cue.start_ms
         for tid in cue.source_track_ids:
             tr = tracks_by_id.get(int(tid))
             if tr:
@@ -98,6 +107,8 @@ def refine_timings(
                 occ_ts = frame_index.get(occ_fid, {}).get("timestamp_ms")
             if occ_ts is None:
                 continue
+            if cue.start_ms <= int(occ_ts) <= cue.end_ms:
+                last_seen_ms = max(last_seen_ms, int(occ_ts))
             if not (cue.start_ms - 500 <= int(occ_ts) <= cue.end_ms + 500):
                 continue
             c = float(occ.get("confidence", 0.0))
@@ -226,11 +237,27 @@ def refine_timings(
                     lo, hi = max(runs, key=_run_key)
                     visual_start = scores[lo][0]
                     visual_end = scores[hi][0]
-                    if cue.end_ms - cue.start_ms > 2000:
+                    if start_tolerance is not None and abs(visual_start - cue.start_ms) > start_tolerance:
+                        continue
+                    # A short template match cannot erase later OCR observations.
+                    # Keep the independently supported end even if the background changes.
+                    if start_tolerance is not None:
+                        visual_end = max(visual_end, cue.end_ms - frame_interval_ms)
+                    elif cue.end_ms - cue.start_ms > 2000:
                         visual_start = min(visual_start, cue.start_ms + 1200)
                         visual_end = max(visual_end, cue.end_ms - 1200)
+                    end_ms = max(last_seen_ms, visual_start + 300, visual_end + frame_interval_ms)
+                    if cue.timing_source == "ocr":
+                        cue.timing = {
+                            **cue.timing,
+                            "ocr_ms": cue.start_ms,
+                            "ocr_end_ms": cue.end_ms,
+                            "visual_ms": visual_start,
+                            "visual_end_ms": end_ms,
+                        }
+                        cue.timing_source = "visual"
                     cue.start_ms = visual_start
-                    cue.end_ms = max(visual_start + 300, visual_end + frame_interval_ms)
+                    cue.end_ms = end_ms
                     refined_indices.add(cue_idx)
         except Exception as e:
             logger.warning("Error during dense scan for cue '%s': %s", cue.text, e)
