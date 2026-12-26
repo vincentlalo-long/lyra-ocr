@@ -18,9 +18,14 @@ from lyra_ocr.classify import (
     BLOCKED_RESCUE_QA_FLAGS,
     is_boundary_distractor_text,
     is_credit_or_staff_text,
+    matches_supplementary_keyword,
 )
-from lyra_ocr.config import DEFAULT_LAYER_DISCOVERY_THRESHOLDS
+from lyra_ocr.config import (
+    DEFAULT_CLASSIFICATION_THRESHOLDS,
+    DEFAULT_LAYER_DISCOVERY_THRESHOLDS,
+)
 from lyra_ocr.lang import detect_line_lang, romaji_score
+from lyra_ocr.lang_lm import _classify_non_latin_script, compute_script_stats
 from lyra_ocr.layers import (
     _count_distinct_texts,
     _script_family,
@@ -30,9 +35,6 @@ from lyra_ocr.layers import (
 from lyra_ocr.track import string_similarity
 
 _CJK_SCRIPT_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff]")
-_KANA_RE = re.compile(r"[\u3040-\u30ff]")
-_HANGUL_RE = re.compile(r"[\uac00-\ud7af]")
-_LATIN_RE = re.compile(r"[A-Za-z\u00c0-\u024f\u1e00-\u1eff]")
 _CREDIT_CARD_HEADER_RE = re.compile(
     r"(?:[オォ][ー一][プフブ]ニングテーマ|エンディングテーマ|主題歌|^\s*(?:CAST|STAFF)\s*$)",
     re.IGNORECASE,
@@ -71,24 +73,24 @@ def _track_dominant_text(track: dict[str, Any]) -> str:
 def _effective_track_lang(text: str, layer_lang: str, line_lang: str) -> tuple[str, bool]:
     """Return ``(effective_lang, is_script_mismatch)`` for a track.
 
-    Prevents a pure-Latin track (e.g. a wrapped romaji line shifted vertically into
-    a Kanji Y-band) from inheriting a CJK spatial layer language.
+    Uses ratio-gated script classification from ``lang_lm`` so a single stray
+    OCR glyph cannot flip a Latin line to CJK, while preventing pure-Latin
+    tracks in a CJK Y-band from inheriting a CJK layer language.
     """
-    has_cjk = bool(_CJK_SCRIPT_RE.search(text))
-    has_hangul = bool(_HANGUL_RE.search(text))
-    has_latin = bool(_LATIN_RE.search(text))
+    stats = compute_script_stats(text)
+    non_latin = _classify_non_latin_script(stats)
 
-    if has_cjk:
+    if non_latin in ("ja", "zh"):
         if layer_lang in ("ja", "zh"):
             return layer_lang, False
-        if _KANA_RE.search(text):
+        if non_latin == "ja":
             return "ja", False
         return (line_lang if line_lang in ("ja", "zh") else "ja"), False
 
-    if has_hangul:
+    if non_latin == "ko":
         return "ko", False
 
-    if has_latin:
+    if non_latin is None and stats.latin > 0:
         if layer_lang in _CJK_LANGS:
             # Pure Latin text placed in a CJK spatial cluster: resolve by text itself
             if line_lang not in _UNKNOWN_LANGS and line_lang not in _CJK_LANGS:
@@ -138,6 +140,8 @@ def _detect_static_overlay_ids(nodes: list[dict[str, Any]]) -> set[str]:
     cfg = DEFAULT_LAYER_DISCOVERY_THRESHOLDS
     for grp in by_group.values():
         if len(grp) < cfg.overlay_min_tracks:
+            continue
+        if all(n["features"].get("layer_kind") == "lyric" for n in grp):
             continue
         texts = [n["text"] for n in grp if n["text"]]
         if not texts:
@@ -389,7 +393,31 @@ def verify_multilingual_lyric_events(
             continue
         if _matches_metadata_entity(text, artist) or _matches_metadata_entity(text, channel):
             continue
-        if is_boundary_distractor_text(text, title=title, artist=artist, channel=channel):
+        in_lyric_layer = features.get("layer_kind") == "lyric"
+        cls_cfg = DEFAULT_CLASSIFICATION_THRESHOLDS
+        in_boundary = False
+        if eff_dur > 0:
+            s_ratio = node["start_ms"] / eff_dur
+            e_ratio = node["end_ms"] / eff_dur
+            in_boundary = (
+                s_ratio <= cls_cfg.intro_signoff_window_ratio
+                or s_ratio >= (1.0 - cls_cfg.outro_signoff_window_ratio)
+                or e_ratio >= (1.0 - cls_cfg.outro_signoff_window_ratio)
+            )
+        if in_boundary:
+            if is_boundary_distractor_text(
+                text,
+                title=title,
+                artist=artist,
+                channel=channel,
+                in_lyric_layer=in_lyric_layer,
+            ):
+                continue
+        elif matches_supplementary_keyword(
+            text,
+            in_lyric_layer=in_lyric_layer,
+            in_boundary_window=False,
+        ) is not None:
             continue
 
         # Reject unvoiced tracks when vocal activity profile is available

@@ -106,7 +106,9 @@ def vocal_active_ratio(
         return 1.0  # neutral fallback if no audio profile available
 
     start_frame = max(0, int(start_ms / hop_ms))
-    end_frame = min(len(profile), int(end_ms / hop_ms))
+    if start_frame >= len(profile):
+        return 0.0
+    end_frame = min(len(profile), max(start_frame + 1, (end_ms + hop_ms - 1) // hop_ms))
 
     if start_frame >= end_frame:
         return 0.0

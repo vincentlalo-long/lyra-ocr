@@ -38,8 +38,9 @@ class ByteTextTracker(BaseTracker):
         frame_height: int = 720,
         high_threshold: float = 0.70,
         low_threshold: float = 0.25,
-        match_threshold_high: float = 0.20,
+        match_threshold_high: float | None = None,
         match_threshold_low: float = 0.15,
+        iou_threshold: float | None = None,
         max_gap_ms: int = 2000,
         **kwargs: Any,
     ) -> None:
@@ -51,7 +52,12 @@ class ByteTextTracker(BaseTracker):
         )
         self.high_threshold = high_threshold
         self.low_threshold = low_threshold
-        self.match_threshold_high = match_threshold_high
+        if match_threshold_high is not None:
+            self.match_threshold_high = match_threshold_high
+        elif iou_threshold is not None:
+            self.match_threshold_high = iou_threshold
+        else:
+            self.match_threshold_high = 0.20
         self.match_threshold_low = match_threshold_low
 
     def update(self, frame_data: dict[str, Any]) -> None:

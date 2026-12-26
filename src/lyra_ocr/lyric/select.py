@@ -78,7 +78,6 @@ def _segment_confidence(seg: dict[str, Any], track: dict[str, Any]) -> float | N
         features = {}
     for container, key in (
         (seg, "confidence"),
-        (track, "confidence"),
         (features, "avg_confidence"),
     ):
         if key in container and container.get(key) is not None:
@@ -289,7 +288,8 @@ def select_cues(
         )
         if segments and track_occs and not has_seg_human_labels:
             segments = split_sustained_segment_transitions(segments, track_occs)
-        segments = consolidate_track_segments(segments)
+        if not has_seg_human_labels:
+            segments = consolidate_track_segments(segments)
         if not segments:
             fallback_seg: dict[str, Any] = {
                 "segment_id": None,
@@ -334,7 +334,10 @@ def select_cues(
             # 3. Acceptance condition per segment
             is_ref_rescued = False
             seg_text_raw = seg.get("text", "") or features.get("dominant_text", "")
-            seg_dur = (seg.get("end_ms", 0) - seg.get("start_ms", 0)) or (track.get("end_ms", 0) - track.get("start_ms", 0))
+            if seg.get("start_ms") is not None and seg.get("end_ms") is not None:
+                seg_dur = max(0, int(seg["end_ms"]) - int(seg["start_ms"]))
+            else:
+                seg_dur = max(0, int(track.get("end_ms", 0)) - int(track.get("start_ms", 0)))
             eff_seg_dur = seg_dur if seg_dur > 0 else sample_interval_ms
             qa_flags = list(track.get("qa_flags") or [])
             has_human_label = bool(seg_h.get("human_label") or seg_h.get("human_decision"))

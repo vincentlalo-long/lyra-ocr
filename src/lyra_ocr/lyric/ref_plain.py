@@ -68,8 +68,19 @@ def _select_cross_layer_gap_cues(
         return spans
 
     if len(best_group) > needed:
+        # Pick the ``needed`` longest-duration cues (preserving chronological order)
+        # rather than blindly truncating the tail of the gap.
+        chosen_ids = {
+            id(c)
+            for c in sorted(
+                best_group,
+                key=lambda c: (-(c.end_ms - c.start_ms), c.start_ms),
+            )[:needed]
+        }
         spans = []
-        for cue in best_group[:needed]:
+        for cue in best_group:
+            if id(cue) not in chosen_ids:
+                continue
             s = max(window_start, cue.start_ms)
             e = min(window_end, cue.end_ms)
             if e <= s:
@@ -111,26 +122,63 @@ def _select_asr_gap_timings(
         return None
     gap_segs.sort(key=lambda s: (s.start_ms, s.end_ms))
 
-    spans: list[tuple[int, int]] = []
-    seg_cursor = 0
-    min_sim = 0.35 if (len(missing_refs) == 1 and len(gap_segs) == 1) else 0.45
-    for ref in missing_refs:
-        best_idx = -1
-        best_sim = -1.0
-        for idx in range(seg_cursor, len(gap_segs)):
-            sim = line_similarity(ref.text, gap_segs[idx].text)
-            if sim >= min_sim and sim > best_sim:
-                best_sim = sim
-                best_idx = idx
-        if best_idx < 0:
+    m_refs = len(missing_refs)
+    n_segs = len(gap_segs)
+    if n_segs < m_refs:
+        return None
+    min_sim = 0.35 if (m_refs == 1 and n_segs == 1) else 0.45
+
+    # Exact monotonic DP matching missing_refs[0..m-1] strictly increasing onto gap_segs[0..n-1]
+    # so a later repeated chorus cannot greedily steal an earlier reference line.
+    neg_inf = -1e9
+    dp = [[neg_inf] * (n_segs + 1) for _ in range(m_refs + 1)]
+    back: list[list[tuple[int, int] | None]] = [[None] * (n_segs + 1) for _ in range(m_refs + 1)]
+    for j in range(n_segs + 1):
+        dp[0][j] = 0.0
+
+    for i in range(1, m_refs + 1):
+        ref_txt = missing_refs[i - 1].text
+        for j in range(i, n_segs + 1):
+            # Option 1: skip gap_segs[j - 1]
+            best_val = dp[i][j - 1]
+            best_prev = back[i][j - 1]
+            # Option 2: match missing_refs[i - 1] to gap_segs[j - 1]
+            if dp[i - 1][j - 1] > neg_inf / 2:
+                seg = gap_segs[j - 1]
+                s = max(window_start, int(seg.start_ms))
+                e = min(window_end, int(seg.end_ms))
+                if e > s:
+                    sim = line_similarity(ref_txt, seg.text)
+                    if sim >= min_sim:
+                        cand_val = dp[i - 1][j - 1] + sim
+                        if cand_val > best_val + 1e-9:
+                            best_val = cand_val
+                            best_prev = (i - 1, j - 1)
+            dp[i][j] = best_val
+            back[i][j] = best_prev
+
+    if dp[m_refs][n_segs] <= neg_inf / 2:
+        return None
+
+    matched_indices: list[int] = []
+    cur_i, cur_j = m_refs, n_segs
+    while cur_i > 0:
+        step = back[cur_i][cur_j]
+        if step is None:
             return None
-        seg = gap_segs[best_idx]
+        prev_i, matched_seg_idx = step
+        matched_indices.append(matched_seg_idx)
+        cur_i, cur_j = prev_i, matched_seg_idx
+    matched_indices.reverse()
+
+    spans: list[tuple[int, int]] = []
+    for seg_idx in matched_indices:
+        seg = gap_segs[seg_idx]
         s = max(window_start, int(seg.start_ms))
         e = min(window_end, int(seg.end_ms))
         if e <= s:
             return None
         spans.append((s, e))
-        seg_cursor = best_idx + 1
 
     return spans
 

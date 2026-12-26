@@ -14,6 +14,7 @@ from lyra_ocr.lyric.ref_models import (
     ReferenceBundle,
     ReferenceLine,
     _WORD_RE,
+    _estimate_ref_clock_offset,
     _squash,
     _tokenize,
     best_reference_similarity,
@@ -161,7 +162,7 @@ def _project_ref_onto_cues(cue_texts: list[str], ref_text: str) -> list[str]:
         curr_len += 1
 
     joined_cues = " ".join(cue_texts)
-    sm = SequenceMatcher(None, joined_cues, ref_text)
+    sm = SequenceMatcher(None, joined_cues.lower(), ref_text.lower())
     matching_blocks = sm.get_matching_blocks()
 
     ref_splits: list[int] = []
@@ -176,16 +177,19 @@ def _project_ref_onto_cues(cue_texts: list[str], ref_text: str) -> list[str]:
         ref_splits.append(best_ref_pos)
 
     adjusted_splits: list[int] = []
+    prev_sp = 0
     for sp in ref_splits:
-        best_sp = sp
+        clamped_sp = max(prev_sp, min(len(ref_text), sp))
+        best_sp = clamped_sp
         min_dist = 999
         for offset in range(-8, 9):
-            pos = sp + offset
-            if 0 <= pos < len(ref_text) and ref_text[pos].isspace():
+            pos = clamped_sp + offset
+            if prev_sp <= pos < len(ref_text) and ref_text[pos].isspace():
                 if abs(offset) < min_dist:
                     min_dist = abs(offset)
                     best_sp = pos
         adjusted_splits.append(best_sp)
+        prev_sp = best_sp
 
     parts: list[str] = []
     prev_idx = 0
@@ -426,6 +430,11 @@ def reconcile_reference_overlaps(
             groups.append([cue])
             group_end = cue.end_ms
 
+    overlapping_ids = {id(c) for grp in groups if len(grp) >= 2 for c in grp}
+    global_offset = _estimate_ref_clock_offset(
+        cues, ref_lines, pairs, exclude_cue_ids=overlapping_ids
+    )
+
     warnings: list[str] = []
     for group in groups:
         if len(group) < 2:
@@ -456,9 +465,14 @@ def reconcile_reference_overlaps(
 
         group_start = min(cue.start_ms for cue in group)
         group_end = max(cue.end_ms for cue in group)
+        offset_ms = global_offset if global_offset is not None else (group_start - starts[0])
+        shifted_boundaries = [s + offset_ms for s in starts[1:]]
+        if not all(group_start < b < group_end for b in shifted_boundaries):
+            local_offset = group_start - starts[0]
+            shifted_boundaries = [s + local_offset for s in starts[1:]]
         boundaries = [
-            max(group_start + 1, min(group_end - 1, (a + b) // 2))
-            for a, b in zip(starts, starts[1:])
+            max(group_start + 1, min(group_end - 1, b))
+            for b in shifted_boundaries
         ]
         if any(b <= a for a, b in zip(boundaries, boundaries[1:])) or any(not (group_start < b < group_end) for b in boundaries):
             warnings.append(unres_msg)
@@ -543,6 +557,7 @@ def fill_reference_gaps(
 
     pairs = matched_pairs if matched_pairs is not None else _infer_anchor_pairs(cues, ref_lines, cfg.review_similarity)
     anchors = sorted({j for _, j in pairs if 0 <= j < len(ref_lines)})
+    clock_offset_ms = _estimate_ref_clock_offset(cues, ref_lines, pairs) or 0
 
     allow_edges = cfg.allow_edge_gap_fill if allow_edge_gap_fill is None else allow_edge_gap_fill
     if anchors:
@@ -567,13 +582,18 @@ def fill_reference_gaps(
         if not ref_clean or len(_tokenize(ref_clean)) < 2:
             continue
 
-        cand_start = ref.start_ms
-        if cand_start is None:
+        if ref.start_ms is None:
             continue
+        cand_start = max(0, int(ref.start_ms) + clock_offset_ms)
 
-        follow_start = next_start.get(orig_idx)
-        if ref.end_ms is not None and ref.end_ms > cand_start:
-            cand_end = ref.end_ms
+        follow_start_raw = next_start.get(orig_idx)
+        follow_start = (
+            max(0, int(follow_start_raw) + clock_offset_ms)
+            if follow_start_raw is not None
+            else None
+        )
+        if ref.end_ms is not None and (int(ref.end_ms) + clock_offset_ms) > cand_start:
+            cand_end = int(ref.end_ms) + clock_offset_ms
         elif follow_start is not None and follow_start > cand_start:
             cand_end = max(cand_start + 1, follow_start - 100)
         else:

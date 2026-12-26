@@ -14,6 +14,7 @@ from lyra_ocr.track import (
     TextTrack,
     compute_track_features,
     consolidate_track_segments,
+    resolve_segment_consensus_texts,
     split_sustained_segment_transitions,
     string_similarity,
 )
@@ -290,13 +291,13 @@ class BaseTracker(ABC):
         for tr in self.finished_tracks:
             if tr.segments:
                 seg_dicts = [s.to_dict() for s in tr.segments]
-                if tr.occurrences:
-                    seg_dicts = split_sustained_segment_transitions(
-                        seg_dicts,
-                        [o.to_dict() for o in tr.occurrences],
-                    )
+                occ_dicts = [o.to_dict() for o in tr.occurrences] if tr.occurrences else []
+                if occ_dicts:
+                    seg_dicts = split_sustained_segment_transitions(seg_dicts, occ_dicts)
                 if len(seg_dicts) >= 2:
                     seg_dicts = consolidate_track_segments(seg_dicts)
+                if occ_dicts:
+                    seg_dicts = resolve_segment_consensus_texts(seg_dicts, occ_dicts)
                 if len(seg_dicts) != len(tr.segments) or any(
                     seg_dicts[i]["text"] != tr.segments[i].text
                     or int(seg_dicts[i]["start_ms"]) != tr.segments[i].start_ms

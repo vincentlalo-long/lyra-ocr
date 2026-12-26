@@ -88,14 +88,17 @@ def build_corpus_vocab(
             if isinstance(occ, dict) and occ.get("text_norm"):
                 texts.append(occ["text_norm"])
 
-        # The same line appears as dominant_text and as segment text; count it
-        # once per track so a single noisy line cannot look corpus-frequent.
-        for t in dict.fromkeys(texts):
+        # The same line appears as dominant_text, segment text, and occurrences
+        # (sometimes with minor punctuation/spacing jitter); count each normalized
+        # token at most once per track so a single noisy track cannot look corpus-frequent.
+        track_tokens: set[str] = set()
+        for t in texts:
             cleaned = _normalize_string(t)
-            tokens = re.findall(r"\b\w+\b", cleaned)
-            for tok in tokens:
+            for tok in re.findall(r"\b\w+\b", cleaned):
                 if not _is_cjk(tok) and not re.search(r"\d", tok):
-                    vocab[tok.lower()] += 1
+                    track_tokens.add(tok.lower())
+        for tok in track_tokens:
+            vocab[tok] += 1
     return vocab
 
 
@@ -886,6 +889,8 @@ def correct_text(
 
     def _replace_token(match: re.Match) -> str:
         tok = match.group(0)
+        if "'" in tok or "\u2019" in tok:
+            return tok
         if _is_cjk(tok) or tok.isdigit() or ordinal_or_code_re.match(tok):
             return tok
         if len(tok) < config.min_token_len:
@@ -914,7 +919,7 @@ def correct_text(
         return tok
 
     if track_lang == "en":
-        corrected = re.sub(r"\b\w+\b", _replace_token, medoid)
+        corrected = re.sub(r"[A-Za-z0-9]+(?:['\u2019][A-Za-z0-9]+)*", _replace_token, medoid)
     else:
         corrected = medoid
     cleaned_final = _normalize_string(corrected)

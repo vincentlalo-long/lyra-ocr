@@ -729,13 +729,22 @@ def resolve_simultaneous_multiline_cues(
             if not asr_ok:
                 weights = [max(1, len(re.sub(r"\s+", "", c.text))) for c in grp]
                 total_w = sum(weights)
-                delta_eff = max(max(0, t_end - t_start), len(grp) * eff_stagger_gap)
-                cum_w = 0
+                raw_span = max(0, t_end - t_start)
+                # Keep staggered cues inside [t_start, t_end] whenever the span fits;
+                # only extend past t_end if raw_span < len(grp).
+                delta_eff = raw_span if raw_span >= len(grp) else len(grp) * eff_stagger_gap
+                n_grp = len(grp)
                 timings: list[tuple[int, int]] = []
                 start_ms = t_start
-                for weight in weights:
+                cum_w = 0
+                for idx_g, weight in enumerate(weights):
                     cum_w += weight
-                    end_ms = t_start + (delta_eff * cum_w) // total_w
+                    if idx_g == n_grp - 1:
+                        end_ms = t_start + delta_eff
+                    else:
+                        max_end = t_start + delta_eff - (n_grp - 1 - idx_g)
+                        prop_end = t_start + (delta_eff * cum_w) // total_w
+                        end_ms = max(start_ms + 1, min(max_end, prop_end))
                     timings.append((start_ms, end_ms))
                     start_ms = end_ms
 
@@ -925,6 +934,72 @@ def _fade_text_matches(
     )
 
 
+def _compact_lower(text: str) -> str:
+    return re.sub(r"\s+", "", (text or "").lower())
+
+
+def _is_karaoke_tail_remnant(
+    existing: LyricCue,
+    cue: LyricCue,
+    a_compact: str,
+    b_compact: str,
+    *,
+    y_diff: float,
+    gap_ms: int,
+    cue_dur: int,
+    eff_fade_max_gap_ms: int,
+    cfg: GroupingThresholds,
+) -> bool:
+    """Return True when ``cue`` is a short wipe-out tail suffix remaining on the same Y row."""
+    if not (
+        y_diff < cfg.same_y_band_tolerance
+        and 0 <= gap_ms <= max(eff_fade_max_gap_ms, 2000)
+        and len(b_compact) >= 2
+        and len(a_compact) >= max(8, 2 * len(b_compact))
+        and a_compact.endswith(b_compact)
+    ):
+        return False
+    if cue_dur <= eff_fade_max_gap_ms and _bbox_horizontally_contained(cue.bbox, existing.bbox):
+        return True
+    same_x_overlap = (
+        isinstance(existing.bbox, list)
+        and isinstance(cue.bbox, list)
+        and len(existing.bbox) == 4
+        and len(cue.bbox) == 4
+        and (min(existing.bbox[2], cue.bbox[2]) - max(existing.bbox[0], cue.bbox[0])) > 0
+    )
+    return len(b_compact) <= 3 and cue_dur <= 2500 and y_diff < 0.015 and same_x_overlap
+
+
+def _is_same_track_sweep_in(
+    existing: LyricCue,
+    cue: LyricCue,
+    a_compact: str,
+    b_compact: str,
+    *,
+    y_diff: float,
+    gap_ms: int,
+    existing_dur: int,
+    cue_dur: int,
+    single_frame_max_dur: int,
+    eff_fade_max_gap_ms: int,
+    cfg: GroupingThresholds,
+) -> bool:
+    """Return True when ``existing`` is a 1-frame same-track karaoke sweep-in before ``cue``."""
+    return (
+        bool(set(existing.source_track_ids) & set(cue.source_track_ids))
+        and existing_dur <= single_frame_max_dur < cue_dur
+        and y_diff < cfg.same_y_band_tolerance
+        and 0 <= gap_ms <= eff_fade_max_gap_ms
+        and len(a_compact) >= 6
+        and len(b_compact) >= 6
+        and any(
+            b_compact.startswith(a_compact[k : k + 3])
+            for k in range(max(0, len(a_compact) - 6), len(a_compact) - 2)
+        )
+    )
+
+
 def _should_merge_duplicate_cue(
     existing: LyricCue,
     cue: LyricCue,
@@ -967,51 +1042,39 @@ def _should_merge_duplicate_cue(
         else cfg.fade_max_gap_ms
     )
     single_frame_max_dur = _single_frame_max_dur_ms(sample_interval_ms)
-    shorter_cue, longer_cue = (
-        (existing, cue)
-        if len(re.sub(r"\s+", "", existing.text)) <= len(re.sub(r"\s+", "", cue.text))
-        else (cue, existing)
-    )
-    a_compact = re.sub(r"\s+", "", (existing.text or "").lower())
-    b_compact = re.sub(r"\s+", "", (cue.text or "").lower())
+    a_compact = _compact_lower(existing.text)
+    b_compact = _compact_lower(cue.text)
+    shorter_cue, longer_cue = (existing, cue) if len(a_compact) <= len(b_compact) else (cue, existing)
+
     spatial_partial_fragment = (
         y_diff < cfg.same_y_band_tolerance
         and gap_ms <= eff_fade_max_gap_ms
-        and _is_compact_affix(existing.text, cue.text)
+        and _is_compact_affix(a_compact, b_compact)
         and _bbox_horizontally_contained(shorter_cue.bbox, longer_cue.bbox)
     )
-    # Karaoke left-to-right wipe-out tail remnant (e.g. 2-5 char exact suffix 'ma', 'nai',
-    # 'zu', 'nara', 'mu' remaining on the same Y-row overlapping the preceding cue's span).
-    same_x_overlap = (
-        isinstance(existing.bbox, list)
-        and isinstance(cue.bbox, list)
-        and len(existing.bbox) == 4
-        and len(cue.bbox) == 4
-        and (min(existing.bbox[2], cue.bbox[2]) - max(existing.bbox[0], cue.bbox[0])) > 0
+    karaoke_short_tail_fragment = _is_karaoke_tail_remnant(
+        existing,
+        cue,
+        a_compact,
+        b_compact,
+        y_diff=y_diff,
+        gap_ms=gap_ms,
+        cue_dur=cue_dur,
+        eff_fade_max_gap_ms=eff_fade_max_gap_ms,
+        cfg=cfg,
     )
-    karaoke_short_tail_fragment = (
-        y_diff < cfg.same_y_band_tolerance
-        and 0 <= gap_ms <= max(eff_fade_max_gap_ms, 2000)
-        and len(b_compact) >= 2
-        and len(a_compact) >= max(8, 2 * len(b_compact))
-        and a_compact.endswith(b_compact)
-        and (
-            (cue_dur <= eff_fade_max_gap_ms and _bbox_horizontally_contained(cue.bbox, existing.bbox))
-            or (len(b_compact) <= 3 and cue_dur <= 2500 and y_diff < 0.015 and same_x_overlap)
-        )
-    )
-    # Single-frame same-track karaoke sweep-in (e.g. 'hikari ga ima zo' [0ms] -> 'ima zero wo umu')
-    same_track_sweep_in = (
-        bool(set(existing.source_track_ids) & set(cue.source_track_ids))
-        and existing_dur <= single_frame_max_dur < cue_dur
-        and y_diff < cfg.same_y_band_tolerance
-        and 0 <= gap_ms <= eff_fade_max_gap_ms
-        and len(a_compact) >= 6
-        and len(b_compact) >= 6
-        and any(
-            b_compact.startswith(a_compact[k : k + 3])
-            for k in range(max(0, len(a_compact) - 6), len(a_compact) - 2)
-        )
+    same_track_sweep_in = _is_same_track_sweep_in(
+        existing,
+        cue,
+        a_compact,
+        b_compact,
+        y_diff=y_diff,
+        gap_ms=gap_ms,
+        existing_dur=existing_dur,
+        cue_dur=cue_dur,
+        single_frame_max_dur=single_frame_max_dur,
+        eff_fade_max_gap_ms=eff_fade_max_gap_ms,
+        cfg=cfg,
     )
     fade_transition_match = (
         y_diff < cfg.same_y_band_tolerance
@@ -1084,7 +1147,6 @@ def _should_merge_duplicate_cue(
     )
     in_merge_window = (
         start_delta <= cfg.merge_max_start_delta_ms
-        or gap_ms <= cfg.merge_overlap_gap_ms
         or gap_ms <= max_gap
     )
     if not in_merge_window:
@@ -1143,6 +1205,12 @@ def _merge_cue_into_target(target: LyricCue, cue: LyricCue, cfg: GroupingThresho
         target.text = cue.text
         target.raw_text = cue.raw_text
         target.confidence = cue.confidence
+        if cue.ocr_confidence is not None:
+            target.ocr_confidence = cue.ocr_confidence
+        if cue.text_quality is not None:
+            target.text_quality = cue.text_quality
+        if cue.text_source:
+            target.text_source = cue.text_source
         target.bbox = cue.bbox
         target.x_center = cue.x_center
         target.y_center = cue.y_center
@@ -1154,6 +1222,8 @@ def _merge_cue_into_target(target: LyricCue, cue: LyricCue, cfg: GroupingThresho
     target.source_segment_ids = sorted(
         set(target.source_segment_ids + cue.source_segment_ids), key=_track_sort_key
     )
+    target.qa_flags = list(dict.fromkeys(list(target.qa_flags) + list(cue.qa_flags)))
+    target.review_reasons = list(dict.fromkeys(list(target.review_reasons) + list(cue.review_reasons)))
     target.review_required = target.review_required or cue.review_required
     target.end_ms = max(target.end_ms, cue.end_ms)
     if target.layer_id is None and cue.layer_id is not None:
@@ -1209,7 +1279,7 @@ def _merge_duplicate_cues_pass(
                         max_dissimilar_start = existing.start_ms
 
         matched_target: LyricCue | None = None
-        for existing in merged:
+        for existing in reversed(merged):
             if id(existing) not in intervening_by_id:
                 continue
             if max_gap_ms is not None and (cue.start_ms - existing.end_ms) > max_gap_ms:

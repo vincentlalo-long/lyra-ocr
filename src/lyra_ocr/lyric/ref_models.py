@@ -570,3 +570,31 @@ def load_reference_file(path_str: str) -> list[str]:
     except OSError as exc:
         logger.warning("Cannot read reference lyrics file %s: %s", path_str, exc)
         return []
+
+
+def _estimate_ref_clock_offset(
+    cues: list[Any],
+    ref_lines: list[ReferenceLine],
+    pairs: list[tuple[int, int]],
+    *,
+    exclude_cue_ids: set[int] | None = None,
+    max_mad_ms: int = 1500,
+) -> int | None:
+    """Estimate median video-minus-reference clock offset (ms) from matched anchors."""
+    import statistics
+
+    excluded = exclude_cue_ids or set()
+    deltas = [
+        int(cues[ci].start_ms) - int(ref_lines[ri].start_ms)
+        for ci, ri in pairs
+        if 0 <= ci < len(cues)
+        and 0 <= ri < len(ref_lines)
+        and id(cues[ci]) not in excluded
+        and ref_lines[ri].start_ms is not None
+    ]
+    if len(deltas) < 2:
+        return None
+    med = statistics.median(deltas)
+    if statistics.median(abs(d - med) for d in deltas) > max_mad_ms:
+        return None
+    return int(round(med))

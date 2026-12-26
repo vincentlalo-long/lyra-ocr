@@ -586,6 +586,16 @@ def transcribe_audio_words(
             logger.warning("ASR audio source does not exist: %s", p)
             return None
         audio_input = str(p)
+        if p.suffix.lower() == ".wav":
+            try:
+                import wave
+
+                with wave.open(audio_input, "rb") as wf:
+                    rate = wf.getframerate()
+                    if rate > 0:
+                        audio_dur_sec = float(wf.getnframes()) / float(rate)
+            except Exception:
+                audio_dur_sec = None
 
     cache_file = Path(cache_dir) / "asr_transcript.json" if cache_dir else None
     audio_hash = ""
@@ -718,7 +728,8 @@ def asr_to_reference_bundle(
 
 
 def _clean_match_str(text: str) -> str:
-    return re.sub(r"[^a-z0-9\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7af]+", " ", (text or "").lower()).strip()
+    norm = unicodedata.normalize("NFC", (text or "").lower())
+    return re.sub(r"[^\w]+|_", " ", norm).strip()
 
 
 def align_multiline_cues_with_asr(
@@ -1179,28 +1190,48 @@ def align_cues_words_with_asr(
             _clear_asr_word_alignment(cue)
             continue
 
-        # Normalize matched spans monotonically before interpolating gaps
+        # Normalize matched spans monotonically before interpolating gaps.
+        # Reserve >= 1 ms per token so touching Whisper words never collapse an
+        # intervening unmatched token to zero duration.
+        n_toks = len(cue_tokens)
         prev_matched_idx: int | None = None
         for i, span in enumerate(clamped_spans):
             if span is None:
                 continue
-            cs, ce = span
+            lo_i = cue_start + i
+            hi_i = cue_end - (n_toks - 1 - i)
+            cs = max(lo_i, min(span[0], hi_i - 1))
+            ce = max(cs + 1, min(span[1], hi_i))
             if prev_matched_idx is not None:
                 ps, pe = clamped_spans[prev_matched_idx]  # type: ignore[misc]
-                if cs < pe:
-                    if cs >= ps:
-                        mid = (cs + min(pe, ce)) // 2
-                        clamped_spans[prev_matched_idx] = (ps, mid)
-                        # Leave at least 1 ms per intervening token when splitting overlaps.
-                        cs = min(ce, mid + i - prev_matched_idx - 1)
+                gap_tokens = i - prev_matched_idx - 1
+                min_cs = pe + gap_tokens
+                if cs < min_cs:
+                    deficit = min_cs - cs
+                    spare_p = max(0, pe - ps - 1)
+                    spare_i = max(0, ce - cs - 1)
+                    total_spare = spare_p + spare_i
+                    if total_spare > 0:
+                        shrink_p = min(spare_p, (deficit * spare_p) // total_spare)
+                        rem = deficit - shrink_p
+                        shrink_i = min(spare_i, rem)
+                        rem -= shrink_i
+                        if rem > 0 and spare_p > shrink_p:
+                            extra_p = min(spare_p - shrink_p, rem)
+                            shrink_p += extra_p
+                            rem -= extra_p
+                        pe -= shrink_p
+                        clamped_spans[prev_matched_idx] = (ps, pe)
+                        cs += shrink_i
                     else:
-                        cs = pe
-                        ce = max(cs, ce)
+                        rem = deficit
+                    if rem > 0:
+                        cs = min(hi_i - 1, cs + rem)
+                        ce = max(cs + 1, min(hi_i, ce + rem))
             clamped_spans[i] = (cs, ce)
             prev_matched_idx = i
 
         # Linearly interpolate contiguous runs of unmatched tokens between neighbors
-        n_toks = len(cue_tokens)
         idx = 0
         while idx < n_toks:
             if clamped_spans[idx] is not None:
@@ -1218,24 +1249,37 @@ def align_cues_words_with_asr(
                 if next_span is not None:
                     right_ms = next_span[0]
                     break
-            right_ms = max(left_ms, right_ms)
-
             cnt = run_end - run_start + 1
+            if right_ms - left_ms < cnt:
+                right_ms = left_ms + cnt
+
             span_ms = right_ms - left_ms
             for k in range(cnt):
-                t0 = left_ms + int(round(span_ms * k / cnt))
-                t1 = right_ms if k == cnt - 1 else left_ms + int(round(span_ms * (k + 1) / cnt))
-                clamped_spans[run_start + k] = (t0, max(t0, t1))
+                t0 = left_ms + (span_ms * k) // cnt
+                t1 = right_ms if k == cnt - 1 else left_ms + (span_ms * (k + 1)) // cnt
+                clamped_spans[run_start + k] = (t0, max(t0 + 1, t1))
 
-        # Final monotonic non-decreasing enforcement within [cue_start, cue_end]
+        # Two-pass monotonic feasibility projection within [cue_start, cue_end].
+        # Since cue_end - cue_start >= n_toks (checked above), this guarantees
+        # cue_start <= s_0 < e_0 <= s_1 < e_1 ... <= cue_end with zero drops.
+        final_spans: list[tuple[int, int]] = []
         prev_end = cue_start
-        for i, span in enumerate(clamped_spans):
-            if span is None:
-                continue
-            cs = max(prev_end, min(cue_end, span[0]))
-            ce = min(cue_end, max(cs, span[1]))
-            clamped_spans[i] = (cs, ce)
+        for span in clamped_spans:
+            assert span is not None
+            cs = max(prev_end, span[0])
+            ce = max(cs + 1, span[1])
+            final_spans.append((cs, ce))
             prev_end = ce
+
+        next_start = cue_end
+        for i in range(n_toks - 1, -1, -1):
+            cs, ce = final_spans[i]
+            ce = min(next_start, ce)
+            cs = min(ce - 1, cs)
+            final_spans[i] = (cs, ce)
+            next_start = cs
+
+        clamped_spans = list(final_spans)
 
         if any(span is None or span[0] >= span[1] for span in clamped_spans):
             _clear_asr_word_alignment(cue)

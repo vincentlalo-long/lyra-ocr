@@ -254,14 +254,59 @@ def compute_track_features(
 
 
 def _track_dominant_text(track: TextTrack) -> str:
+    if track.segments:
+        return max(track.segments, key=lambda s: s.num_occurrences).text
     feat_text = (track.features or {}).get("dominant_text", "")
     if feat_text:
         return feat_text
-    if track.segments:
-        return max(track.segments, key=lambda s: s.num_occurrences).text
     if track.occurrences:
         return track.occurrences[0].text_norm
     return ""
+
+
+def resolve_segment_consensus_texts(
+    segments: list[dict[str, Any]],
+    occurrences: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Set each segment's text to the frequency/confidence consensus of its occurrences.
+
+    Prevents a single fade-in first frame from freezing ``segment.text`` and
+    ``dominant_text`` permanently when later frames in the same segment hold
+    the clean reading.
+    """
+    if not segments or not occurrences:
+        return segments
+
+    out: list[dict[str, Any]] = []
+    for seg in segments:
+        s_start = int(seg.get("start_ms", 0))
+        s_end = int(seg.get("end_ms", s_start))
+        in_span = [
+            o
+            for o in occurrences
+            if isinstance(o, dict) and s_start <= int(o.get("timestamp_ms", -1)) <= s_end
+        ]
+        texts = [
+            str(o.get("text_norm") or o.get("text_raw") or "").strip()
+            for o in in_span
+        ]
+        non_empty = [t for t in texts if t]
+        if non_empty:
+            counts = Counter(non_empty)
+            conf_by_text: dict[str, list[float]] = {}
+            for o, t in zip(in_span, texts):
+                if t:
+                    conf_by_text.setdefault(t, []).append(float(o.get("confidence", 0.0) or 0.0))
+            best_text = max(
+                counts.keys(),
+                key=lambda t: (counts[t], sum(conf_by_text[t]) / len(conf_by_text[t]), len(t)),
+            )
+            seg_copy = dict(seg)
+            seg_copy["text"] = best_text
+            out.append(seg_copy)
+        else:
+            out.append(seg)
+    return out
 
 
 def _seg_occ_count(seg: dict[str, Any]) -> int:
@@ -611,13 +656,12 @@ def _merge_occurrences(dst: TextTrack, src: TextTrack) -> None:
             )
 
     if dst.segments:
+        occ_dicts = [o.to_dict() for o in dst.occurrences]
         seg_dicts = [s.to_dict() for s in dst.segments]
-        seg_dicts = split_sustained_segment_transitions(
-            seg_dicts,
-            [o.to_dict() for o in dst.occurrences],
-        )
+        seg_dicts = split_sustained_segment_transitions(seg_dicts, occ_dicts)
         if len(seg_dicts) >= 2:
             seg_dicts = consolidate_track_segments(seg_dicts)
+        seg_dicts = resolve_segment_consensus_texts(seg_dicts, occ_dicts)
         if len(seg_dicts) != len(dst.segments) or any(
             seg_dicts[i]["text"] != dst.segments[i].text
             or int(seg_dicts[i]["start_ms"]) != dst.segments[i].start_ms
@@ -636,6 +680,8 @@ def _merge_occurrences(dst: TextTrack, src: TextTrack) -> None:
                 for idx, s in enumerate(seg_dicts)
             ]
             dst.n_text_changes = max(0, len(dst.segments) - 1)
+    if isinstance(dst.features, dict):
+        dst.features.pop("dominant_text", None)
 
 
 def _track_avg_confidence(track: TextTrack) -> float:

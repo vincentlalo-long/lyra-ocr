@@ -370,9 +370,6 @@ def _repair_token(
     return _match_casing(corrected, token)
 
 
-_ROMAN_CONJ_RN_RE = re.compile(r"(?<![A-Za-z])([Rr])([Nn])(?=[aeiouAEIOU])|([Rr])([Nn])(?=[aeiouAEIOU])")
-
-
 _ROMAJI_PROTECTED_ENGLISH = frozenset({
     "clear",
     "clean",
@@ -413,7 +410,15 @@ def repair_romaji_confusables(text: str) -> str:
             return tok
 
         # Protect all-caps alphanumeric codes (e.g. '00A01', 'OP1', 'ICBM')
+        # and ordinals / decades / numeric units (e.g. '1st', '20s', '1990s', '100m').
         has_lower = any("a" <= ch <= "z" for ch in tok)
+        is_ordinal_or_unit = bool(
+            re.match(
+                r"^(?:\d+(?:st|nd|rd|th)|\d{2,4}s|\d{1,4}[a-zA-Z]{1,2})$",
+                tok,
+                re.IGNORECASE,
+            )
+        )
 
         fixed = re.sub(
             r"([Rr])([Nn])(?=[aeiouAEIOU])",
@@ -430,7 +435,7 @@ def repair_romaji_confusables(text: str) -> str:
             lambda m: "D" if m.group(1).isupper() else "d",
             fixed,
         )
-        if has_lower:
+        if has_lower and not is_ordinal_or_unit:
             fixed = re.sub(r"(?<=[A-Za-z])0|0(?=[A-Za-z])", "o", fixed)
             fixed = re.sub(r"(?<=[A-Za-z])1|1(?=[A-Za-z])", "i", fixed)
         return fixed
@@ -493,7 +498,8 @@ def repair_text(
                 cfg=cfg,
             )
         out.append(repaired)
-        prev_word = repaired.lower()
+        repaired_parts = repaired.lower().split()
+        prev_word = repaired_parts[-1] if repaired_parts else ""
         last = match.end()
     out.append(text[last:])
 
