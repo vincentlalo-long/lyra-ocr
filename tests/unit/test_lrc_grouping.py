@@ -2736,5 +2736,88 @@ def test_share_solitary_uses_configured_share_min_vocal_ratio():
     assert not any(c.layer_id == 2 and c.text == "Fly to the sky" for c in res_block)
 
 
+def test_single_frame_max_dur_ms_scales_and_gates_merge():
+    from lyra_ocr.config import DEFAULT_GROUPING_THRESHOLDS
+    from lyra_ocr.lyric.grouping import (
+        _should_merge_duplicate_cue,
+        _single_frame_max_dur_ms,
+    )
+
+    assert _single_frame_max_dur_ms(0) == 500
+    assert _single_frame_max_dur_ms(1000) == 500
+    assert _single_frame_max_dur_ms(500) == 300
+    assert _single_frame_max_dur_ms(200) == 200
+
+    # 1) same_track_sweep_in: 400ms lead-in cue merges at 1fps (cutoff 500ms) but NOT at 2fps (cutoff 300ms)
+    lead_in = LyricCue(
+        start_ms=1000,
+        end_ms=1400,
+        text="hikariga imazo",
+        lang="ja-Latn",
+        layer_id=1,
+        confidence=0.90,
+        y_center=0.80,
+        bbox=[200, 560, 600, 590],
+        source_track_ids=[1],
+    )
+    full_cue = LyricCue(
+        start_ms=1500,
+        end_ms=3500,
+        text="imazero woumu",
+        lang="ja-Latn",
+        layer_id=1,
+        confidence=0.95,
+        y_center=0.80,
+        bbox=[200, 560, 600, 590],
+        source_track_ids=[1],
+    )
+    assert not _should_merge_duplicate_cue(
+        lead_in, full_cue, None, DEFAULT_GROUPING_THRESHOLDS, sample_interval_ms=500
+    )
+    assert _should_merge_duplicate_cue(
+        lead_in, full_cue, None, DEFAULT_GROUPING_THRESHOLDS, sample_interval_ms=1000
+    )
+
+    # 2) is_single_frame crossfade blend (different tracks): 400ms cue merges at 1fps but NOT at 2fps
+    fade_a = LyricCue(
+        start_ms=1000,
+        end_ms=1400,
+        text="brightlights abcdefghijk",
+        lang="en",
+        layer_id=1,
+        confidence=0.90,
+        y_center=0.80,
+        bbox=[200, 560, 600, 590],
+        source_track_ids=[1],
+    )
+    fade_b = LyricCue(
+        start_ms=1500,
+        end_ms=3500,
+        text="brightlights zyxwvutsrqpo",
+        lang="en",
+        layer_id=1,
+        confidence=0.95,
+        y_center=0.80,
+        bbox=[200, 560, 600, 590],
+        source_track_ids=[2],
+    )
+    assert not _should_merge_duplicate_cue(
+        fade_a, fade_b, None, DEFAULT_GROUPING_THRESHOLDS, sample_interval_ms=500
+    )
+    assert _should_merge_duplicate_cue(
+        fade_a, fade_b, None, DEFAULT_GROUPING_THRESHOLDS, sample_interval_ms=1000
+    )
 
 
+def test_bbox_horizontally_contained_scales_padding_with_height():
+    from lyra_ocr.lyric.grouping import _bbox_horizontally_contained
+
+    # Small font height: avg_h=8 -> pad=max(4.0, 0.5*8)=4.0 (previously floored at 12.0)
+    small_parent = [100, 100, 300, 108]
+    assert not _bbox_horizontally_contained([90, 100, 290, 108], small_parent)  # 10px outside
+    assert _bbox_horizontally_contained([97, 100, 297, 108], small_parent)  # 3px outside
+
+    # Normal 1080p height: avg_h=30 -> pad=max(4.0, 0.5*30)=15.0
+    hd_parent = [100, 900, 500, 930]
+    assert _bbox_horizontally_contained([86, 900, 486, 930], hd_parent)  # 14px outside
+    assert not _bbox_horizontally_contained([84, 900, 484, 930], hd_parent)  # 16px outside
