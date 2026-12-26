@@ -31,15 +31,22 @@
   --accent-hover: #1237a3;
   --accent-ink: #ffffff;
   --accent-soft: #e9effd;
+  --accent-wash: rgba(23, 69, 200, 0.1);
   --accent-monitor: #6ea1ff;
 
   /* Semantic status (used strictly in notices & data status cells) */
   --ok-ink: #166534;
   --ok-bg: #e7f6ec;
+  --ok-line: #bfe4cb;
   --warn-ink: #9a3412;
   --warn-bg: #fef1e6;
   --err-ink: #b91c1c;
   --err-bg: #fdecec;
+  --err-line: #f3bcbc;
+  --backdrop: rgba(15, 18, 23, 0.32);
+  --timeline-bar: #94a3b8;
+  --timeline-warn: #c2571a;
+  --timeline-hover: rgba(17, 22, 31, 0.28);
 
   /* Typography (2 families max) */
   --font-sans: "Plus Jakarta Sans", "Noto Sans JP", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
@@ -55,6 +62,47 @@
   --radius-sm: 4px;
   --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
   --topbar-h: 56px;
+  color-scheme: light;
+}
+
+:root[data-theme="dark"] {
+  --bg: #0c0f15;
+  --surface: #131822;
+  --surface-subtle: #1a2130;
+  --surface-hover: #212a3c;
+  --monitor-bg: #07090d;
+  --monitor-surface: #0f141d;
+  --monitor-line: #232c3e;
+
+  --line: #242d3f;
+  --line-strong: #38455e;
+
+  --ink: #edf2f8;
+  --ink-secondary: #c2ccdc;
+  --ink-muted: #909eb4;
+  --monitor-ink: #f4f7fb;
+  --monitor-muted: #93a1b7;
+
+  --accent: #3264e8;
+  --accent-hover: #4474f0;
+  --accent-ink: #ffffff;
+  --accent-soft: #182542;
+  --accent-wash: rgba(75, 128, 255, 0.16);
+  --accent-monitor: #7eb0ff;
+
+  --ok-ink: #86efac;
+  --ok-bg: #112a1d;
+  --ok-line: #1f4d34;
+  --warn-ink: #fdba74;
+  --warn-bg: #331e10;
+  --err-ink: #fca5a5;
+  --err-bg: #331518;
+  --err-line: #5c2329;
+  --backdrop: rgba(4, 6, 10, 0.62);
+  --timeline-bar: #64748b;
+  --timeline-warn: #f59e56;
+  --timeline-hover: rgba(237, 242, 248, 0.35);
+  color-scheme: dark;
 }
 
 *,
@@ -276,7 +324,7 @@ a:focus-visible {
 
 .icon-btn.danger:hover:not(:disabled) {
   background: var(--err-bg);
-  border-color: #f3bcbc;
+  border-color: var(--err-line);
   color: var(--err-ink);
 }
 
@@ -393,13 +441,13 @@ a:focus-visible {
 .status-notice.success {
   background: var(--ok-bg);
   color: var(--ok-ink);
-  border-bottom-color: #bfe4cb;
+  border-bottom-color: var(--ok-line);
 }
 
 .status-notice.error {
   background: var(--err-bg);
   color: var(--err-ink);
-  border-bottom-color: #f3c4c4;
+  border-bottom-color: var(--err-line);
 }
 
 /* ==========================================================================
@@ -410,7 +458,7 @@ a:focus-visible {
   flex: 1 1 auto;
   min-height: 0;
   display: grid;
-  grid-template-columns: minmax(440px, 46%) 1fr;
+  grid-template-columns: minmax(480px, 50%) 1fr;
   overflow: hidden;
 }
 
@@ -430,13 +478,14 @@ a:focus-visible {
   border-bottom: 1px solid var(--line);
   display: flex;
   flex-direction: column;
+  flex-shrink: 0;
 }
 
 .video-frame {
   position: relative;
   width: 100%;
   aspect-ratio: 16 / 9;
-  max-height: 360px;
+  max-height: 58vh;
   background: #080a0d;
   display: flex;
   align-items: center;
@@ -494,15 +543,15 @@ a:focus-visible {
 }
 
 .lyric-stage {
-  padding: 20px 24px 22px;
+  padding: 12px 20px 14px;
   background: var(--monitor-surface);
   border-top: 1px solid var(--monitor-line);
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 6px;
-  min-height: 118px;
+  gap: 3px;
+  min-height: 82px;
   text-align: center;
 }
 
@@ -539,23 +588,24 @@ a:focus-visible {
 
 /* Transport & Cue Density Timeline */
 .transport-section {
-  padding: 16px 20px;
+  padding: 12px 18px;
   border-bottom: 1px solid var(--line);
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: 10px;
   background: var(--surface);
+  flex-shrink: 0;
 }
 
 .timeline-shell {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 4px;
 }
 
 .timeline-canvas {
   width: 100%;
-  height: 52px;
+  height: 44px;
   display: block;
   border-radius: var(--radius-sm);
   background: var(--bg);
@@ -602,66 +652,77 @@ a:focus-visible {
   min-width: 92px;
 }
 
-/* Session Metadata Summary (Plain typographic hierarchy, zero chips) */
+/* Session Metadata Summary (Compact single-strip footer) */
 .session-summary {
-  padding: 18px 20px 22px;
+  padding: 10px 18px 12px;
   display: flex;
   flex-direction: column;
-  gap: 16px;
+  gap: 8px;
+  margin-top: auto;
+  background: var(--surface);
 }
 
 .session-track-header {
   display: flex;
-  flex-direction: column;
-  gap: 4px;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  min-width: 0;
 }
 
 .track-heading {
   margin: 0;
-  font-size: var(--text-heading);
+  font-size: var(--text-body);
   font-weight: 700;
-  letter-spacing: -0.02em;
+  letter-spacing: -0.015em;
   line-height: 1.3;
   color: var(--ink);
-  overflow-wrap: anywhere;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .track-artist {
   margin: 0;
   font-size: var(--text-sm);
   color: var(--ink-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex-shrink: 1;
 }
 
 .session-metrics {
   margin: 0;
-  padding-top: 14px;
+  padding-top: 8px;
   border-top: 1px solid var(--line);
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 12px 16px;
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 6px 18px;
 }
 
 .metric-item {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
   min-width: 0;
 }
 
 .metric-file {
-  grid-column: 1 / -1;
-  padding-top: 10px;
-  border-top: 1px solid var(--surface-subtle);
+  flex: 1 1 180px;
+  min-width: 0;
 }
 
 .metric-item dt {
   font-size: var(--text-sm);
   color: var(--ink-muted);
+  flex-shrink: 0;
 }
 
 .metric-item dd {
   margin: 0;
-  font-size: var(--text-body);
+  font-size: var(--text-sm);
   font-weight: 600;
   font-variant-numeric: tabular-nums;
   color: var(--ink);
@@ -861,7 +922,7 @@ a:focus-visible {
 .cue-seek-btn:hover,
 .cue-row.playing .cue-seek-btn {
   color: var(--accent);
-  background: rgba(23, 69, 200, 0.1);
+  background: var(--accent-wash);
 }
 
 .cue-time-input {
@@ -975,7 +1036,7 @@ a:focus-visible {
 
 .row-action-btn.danger:hover {
   background: var(--err-bg);
-  border-color: #f3bcbc;
+  border-color: var(--err-line);
   color: var(--err-ink);
 }
 
@@ -1053,7 +1114,7 @@ a:focus-visible {
 .drawer-backdrop {
   position: fixed;
   inset: 0;
-  background: rgba(15, 18, 23, 0.32);
+  background: var(--backdrop);
   z-index: 40;
 }
 

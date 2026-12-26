@@ -59,6 +59,11 @@
         <button type="button" role="tab" id="modeStudioBtn" class="segmented-btn active" aria-selected="true" data-mode="studio">Studio</button>
         <button type="button" role="tab" id="modeRawBtn" class="segmented-btn" aria-selected="false" data-mode="raw">Raw LRC</button>
       </div>
+      <button type="button" id="themeToggleBtn" class="icon-btn" title="Switch to dark mode" aria-label="Switch to dark mode" aria-pressed="false">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>
+        </svg>
+      </button>
       <button type="button" id="pipelineDrawerToggle" class="control-btn" aria-expanded="false" aria-controls="pipelineDrawer">
         <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <line x1="4" y1="21" x2="4" y2="14"/>
@@ -134,7 +139,7 @@
               </svg>
             </button>
             <label class="switch-field" for="overlayToggle">
-              <input type="checkbox" id="overlayToggle" role="switch" checked>
+              <input type="checkbox" id="overlayToggle" role="switch">
               <span>Video overlay</span>
             </label>
             <label class="sr-only" for="speedSelect">Playback speed</label>

@@ -5,6 +5,10 @@
 // =========================================================================
 
 const HIDDEN_STORAGE_KEY = "lyra_hidden_artifacts";
+const THEME_STORAGE_KEY = "lyra_studio_theme";
+
+const ICON_MOON = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>`;
+const ICON_SUN = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="5"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/></svg>`;
 
 const ICON_PLAY = `<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="6 3 20 12 6 21 6 3"/></svg>`;
 const ICON_PAUSE = `<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/></svg>`;
@@ -31,7 +35,8 @@ const state = {
   rawDirty: false,
   searchQuery: "",
   reviewOnly: false,
-  overlayEnabled: true,
+  overlayEnabled: false,
+  theme: "light",
   playbackTimeMs: 0,
   durationMs: 180000,
   isPlaying: false,
@@ -55,7 +60,7 @@ const el = {};
 function cacheElements() {
   const ids = [
     "artifactSelect", "hideArtifactBtn", "deleteArtifactBtn", "restoreHiddenBtn",
-    "modeStudioBtn", "modeRawBtn", "pipelineDrawerToggle", "statusNotice",
+    "modeStudioBtn", "modeRawBtn", "themeToggleBtn", "pipelineDrawerToggle", "statusNotice",
     "studioVideo", "videoPlaceholder", "videoPlaceholderText",
     "videoLyricOverlay", "videoLyricOverlayText",
     "stagePrev", "stageActive", "stageNext",
@@ -1219,10 +1224,18 @@ function drawTimeline(layerCues, activeCue) {
   const height = rect.height;
   const duration = Math.max(1000, state.durationMs);
 
+  const styles = getComputedStyle(document.documentElement);
+  const colTick = styles.getPropertyValue("--line").trim() || "#d6dce6";
+  const colAccent = styles.getPropertyValue("--accent").trim() || "#1745c8";
+  const colWarn = styles.getPropertyValue("--timeline-warn").trim() || "#c2571a";
+  const colBar = styles.getPropertyValue("--timeline-bar").trim() || "#94a3b8";
+  const colWash = styles.getPropertyValue("--accent-wash").trim() || "rgba(23, 69, 200, 0.08)";
+  const colHover = styles.getPropertyValue("--timeline-hover").trim() || "rgba(17, 22, 31, 0.25)";
+
   ctx.clearRect(0, 0, width, height);
 
   // Subtle baseline ruler ticks every 30s
-  ctx.fillStyle = "#d6dce6";
+  ctx.fillStyle = colTick;
   const stepMs = duration > 360000 ? 60000 : 30000;
   for (let t = stepMs; t < duration; t += stepMs) {
     const x = Math.round((t / duration) * width) + 0.5;
@@ -1230,8 +1243,8 @@ function drawTimeline(layerCues, activeCue) {
   }
 
   // Cue density blocks & waveform-inspired acoustic bars
-  const barTop = 10;
-  const barHeight = height - 22;
+  const barTop = 8;
+  const barHeight = height - 18;
 
   for (let i = 0; i < layerCues.length; i++) {
     const c = layerCues[i];
@@ -1241,11 +1254,11 @@ function drawTimeline(layerCues, activeCue) {
     const isCurrent = activeCue === c;
 
     if (isCurrent) {
-      ctx.fillStyle = "#1745c8";
+      ctx.fillStyle = colAccent;
     } else if (c.review_required) {
-      ctx.fillStyle = "#c2571a";
+      ctx.fillStyle = colWarn;
     } else {
-      ctx.fillStyle = "#94a3b8";
+      ctx.fillStyle = colBar;
     }
 
     const density = Math.min(1, Math.max(0.32, String(c.text || "").length / 36));
@@ -1256,18 +1269,18 @@ function drawTimeline(layerCues, activeCue) {
 
   // Played region wash
   const playX = Math.max(0, Math.min(width, (state.playbackTimeMs / duration) * width));
-  ctx.fillStyle = "rgba(23, 69, 200, 0.08)";
+  ctx.fillStyle = colWash;
   ctx.fillRect(0, 0, playX, height);
 
   // Hover indicator
   if (state.hoverTimeMs !== null) {
     const hx = (state.hoverTimeMs / duration) * width;
-    ctx.fillStyle = "rgba(17, 22, 31, 0.25)";
+    ctx.fillStyle = colHover;
     ctx.fillRect(Math.round(hx), 0, 1, height);
   }
 
   // Playhead needle
-  ctx.fillStyle = "#1745c8";
+  ctx.fillStyle = colAccent;
   ctx.fillRect(Math.round(playX) - 1, 0, 2, height);
 
   ctx.restore();
@@ -1531,6 +1544,13 @@ function bindEvents() {
   });
   el.studioVideo.addEventListener("click", togglePlayback);
 
+  // Theme toggle
+  if (el.themeToggleBtn) {
+    el.themeToggleBtn.addEventListener("click", () => {
+      applyTheme(state.theme === "dark" ? "light" : "dark", { persist: true });
+    });
+  }
+
   // Transport controls
   el.playToggleBtn.addEventListener("click", togglePlayback);
   el.stepBackBtn.addEventListener("click", () => seekTo(state.playbackTimeMs - 5000));
@@ -1667,8 +1687,55 @@ function bindEvents() {
 // Bootstrap
 // -------------------------------------------------------------------------
 
+function applyTheme(theme, { persist = false } = {}) {
+  const next = theme === "dark" ? "dark" : "light";
+  state.theme = next;
+  if (next === "dark") {
+    document.documentElement.setAttribute("data-theme", "dark");
+  } else {
+    document.documentElement.removeAttribute("data-theme");
+  }
+  if (el.themeToggleBtn) {
+    const isDark = next === "dark";
+    el.themeToggleBtn.setAttribute("aria-pressed", isDark ? "true" : "false");
+    el.themeToggleBtn.setAttribute("aria-label", isDark ? "Switch to light mode" : "Switch to dark mode");
+    el.themeToggleBtn.setAttribute("title", isDark ? "Switch to light mode" : "Switch to dark mode");
+    el.themeToggleBtn.innerHTML = isDark ? ICON_SUN : ICON_MOON;
+  }
+  if (persist) {
+    try {
+      localStorage.setItem(THEME_STORAGE_KEY, next);
+    } catch {
+      // Ignore storage errors
+    }
+  }
+  renderPlaybackFrame();
+}
+
+function initTheme() {
+  let initial = "light";
+  const params = new URLSearchParams(window.location.search);
+  const qTheme = params.get("theme");
+  if (qTheme === "dark" || qTheme === "light") {
+    initial = qTheme;
+  } else {
+    try {
+      const saved = localStorage.getItem(THEME_STORAGE_KEY);
+      if (saved === "dark" || saved === "light") {
+        initial = saved;
+      } else if (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches) {
+        initial = "dark";
+      }
+    } catch {
+      // Ignore storage errors
+    }
+  }
+  applyTheme(initial, { persist: false });
+}
+
 document.addEventListener("DOMContentLoaded", () => {
   cacheElements();
+  initTheme();
   bindEvents();
   renderAll();
   fetchArtifacts({ autoSelect: true });
