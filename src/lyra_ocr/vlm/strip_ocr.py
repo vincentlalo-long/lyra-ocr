@@ -628,7 +628,16 @@ def apply_ctc_hallucination_guard(
                 length_ratio=round(len_ratio, 3),
                 max_plausible_chars=round(max_chars, 2),
             )
-        if len_ratio < cfg.guard_min_shrink_ratio_high_conf and not _has_mixed_script_credit_bleed(ctc_norm):
+        is_proper_substring_trunc = (
+            len_ratio < 0.85
+            and len(vlm_norm) >= 6
+            and vlm_norm.lower() in ctc_norm.lower()
+            and not _has_mixed_script_credit_bleed(ctc_norm)
+        )
+        if (
+            (len_ratio < max(0.75, cfg.guard_min_shrink_ratio_high_conf) and not _has_mixed_script_credit_bleed(ctc_norm))
+            or is_proper_substring_trunc
+        ):
             return GuardDecision(
                 accepted=False,
                 final_text=ctc_norm,
