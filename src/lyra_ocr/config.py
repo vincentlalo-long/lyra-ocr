@@ -395,6 +395,59 @@ class TrackScoringWeights:
     tau_reject: float = 0.28
 
 
+@dataclass(frozen=True)
+class VLMHybridConfig:
+    """Configuration for the event-triggered Stage 2A/2B VLM hybrid pipeline."""
+
+    model: str = "gemini-3.5-flash-lite"
+    api_base_url: str = "https://generativelanguage.googleapis.com/v1beta"
+    timeout_s: float = 45.0
+    max_retries: int = 3
+    retry_backoff_base_s: float = 1.0
+
+    # Stage 2A: Video-level contact-sheet profiling
+    contact_sheet_target_frames: int = 16
+    contact_sheet_min_frames: int = 12
+    contact_sheet_cols: int = 4
+    contact_sheet_rows: int = 4
+    contact_sheet_width: int = 1600
+    contact_sheet_height: int = 900
+    contact_sheet_header_px: int = 24
+    contact_sheet_jpeg_quality: int = 85
+    contact_sheet_min_confidence: float = 0.65
+
+    # Stage 2B: Event-triggered native-res vertical strip batching
+    strip_batch_size: int = 6
+    strip_min_height_px: int = 48
+    strip_max_width_px: int = 1280
+    strip_pad_x_ratio: float = 0.08
+    strip_pad_x_min_px: int = 12
+    strip_pad_y_top_ratio: float = 0.25
+    strip_pad_y_top_min_px: int = 10
+    strip_pad_y_bottom_ratio: float = 0.20
+    strip_pad_y_bottom_min_px: int = 8
+    strip_label_width_px: int = 64
+    strip_separator_px: int = 6
+    strip_jpeg_quality: int = 90
+    candidate_conf_threshold: float = 0.85
+    candidate_max_tracks_per_video: int = 48
+    candidate_min_fluctuation_distinct: int = 5
+    candidate_max_fluctuation_sim: float = 0.80
+
+    # OCRAssistor anti-hallucination guard
+    guard_high_conf_threshold: float = 0.85
+    guard_low_conf_threshold: float = 0.75
+    guard_max_expansion_ratio: float = 2.0
+    guard_min_shrink_ratio_high_conf: float = 0.35
+    guard_min_similarity_high_conf: float = 0.35
+    guard_min_folded_similarity_high_conf: float = 0.45
+    guard_min_similarity_mid_conf: float = 0.25
+    guard_min_vlm_confidence: float = 0.55
+    guard_cjk_chars_per_aspect: float = 2.4
+    guard_latin_chars_per_aspect: float = 4.5
+    guard_capacity_slack: float = 1.45
+
+
 DEFAULT_TIMING_THRESHOLDS = TimingThresholds()
 DEFAULT_SLIDING_KARAOKE_THRESHOLDS = SlidingKaraokeThresholds()
 DEFAULT_LAYER_DISCOVERY_THRESHOLDS = LayerDiscoveryThresholds()
@@ -404,6 +457,7 @@ DEFAULT_TRACK_SCORING_WEIGHTS = TrackScoringWeights()
 DEFAULT_OCR_PREPROCESS_THRESHOLDS = OcrPreprocessThresholds()
 DEFAULT_VOCAL_ISOLATION_THRESHOLDS = VocalIsolationThresholds()
 DEFAULT_ASR_ALIGNMENT_THRESHOLDS = ASRAlignmentThresholds()
+DEFAULT_VLM_HYBRID_CONFIG = VLMHybridConfig()
 
 __all__ = [
     "TimingThresholds",
@@ -413,9 +467,11 @@ __all__ = [
     "ASRAlignmentThresholds",
     "ClassificationThresholds",
     "TrackScoringWeights",
+    "VLMHybridConfig",
     "DEFAULT_ASR_ALIGNMENT_THRESHOLDS",
     "DEFAULT_CLASSIFICATION_THRESHOLDS",
     "DEFAULT_TRACK_SCORING_WEIGHTS",
+    "DEFAULT_VLM_HYBRID_CONFIG",
     "DEFAULT_GROUPING_THRESHOLDS",
     "DEFAULT_LAYER_DISCOVERY_THRESHOLDS",
     "DEFAULT_OCR_PREPROCESS_THRESHOLDS",

@@ -2190,6 +2190,12 @@ def build_lrc_from_artifacts(
     source_url: str | None = None,
     enhanced: bool | None = None,
     use_ml_structured: bool = False,
+    use_vlm_hybrid: bool = False,
+    vlm_client: Any = None,
+    vlm_config: Any = None,
+    vlm_cache_dir: str | Path | None = None,
+    vlm_dry_run: bool = False,
+    vlm_preview_dir: str | Path | None = None,
 ) -> dict[str, Any]:
     art_path = Path(artifacts_dir)
     out_path = Path(out_lrc)
@@ -2231,6 +2237,8 @@ def build_lrc_from_artifacts(
     }
     if use_ml_structured:
         target_options["use_ml_structured"] = True
+    if use_vlm_hybrid:
+        target_options["use_vlm_hybrid"] = True
 
     ref_cache = reference_cache_dir(art_path) if use_online_reference else None
     cues_json_path = out_path.with_suffix(".cues.json")
@@ -2334,6 +2342,50 @@ def build_lrc_from_artifacts(
             human_labels=human_labels,
         )
         ml_layer_summary["n_tracks_reclassified"] = n_reclassified
+
+    vlm_report = None
+    if use_vlm_hybrid:
+        from lyra_ocr.vlm.pipeline import run_vlm_hybrid_stage
+
+        vlm_report = run_vlm_hybrid_stage(
+            art_path,
+            tracks,
+            frame_width=frame_width,
+            frame_height=frame_height,
+            client=vlm_client,
+            config=vlm_config,
+            cache_dir=vlm_cache_dir,
+            dry_run=vlm_dry_run,
+            preview_dir=vlm_preview_dir,
+        )
+        if (
+            vlm_report.strip_result.n_vlm_repairs_accepted > 0
+            or vlm_report.strip_result.n_review_rescued > 0
+        ):
+            if use_ml_structured:
+                ml_layer_summary = refresh_dict_tracks_ml_layers(
+                    tracks,
+                    frame_width,
+                    frame_height,
+                    duration_ms,
+                    sample_interval_ms=init_sample_interval_ms,
+                    artifact_dir=art_path,
+                )
+                color_by_track = {
+                    str(t.get("track_id")): tuple(t["features"]["color_lab"])
+                    for t in tracks
+                    if isinstance(t.get("features"), dict)
+                    and isinstance(t["features"].get("color_lab"), (list, tuple))
+                    and len(t["features"]["color_lab"]) >= 3
+                }
+            else:
+                refresh_dict_tracks_layers(
+                    tracks,
+                    frame_width,
+                    frame_height,
+                    duration_ms,
+                    sample_interval_ms=init_sample_interval_ms,
+                )
 
     # 1-2. Preliminary OCR lines, decoupled VAD/ASR audio extraction, lockstep verification, vocal LID
     prelim_pairs, tracks_langs = _extract_preliminary_ocr_lines_and_langs(tracks, human_labels)
@@ -2466,6 +2518,8 @@ def build_lrc_from_artifacts(
             },
             "ctc": ctc_diag,
         }
+    if vlm_report is not None:
+        res["vlm_hybrid"] = vlm_report.to_dict()
     return res
 
 
