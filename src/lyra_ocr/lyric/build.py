@@ -43,6 +43,7 @@ from lyra_ocr.config import (
 )
 from lyra_ocr.lang import detect_line_lang, get_language_profile, vote_layer_lang
 from lyra_ocr.layers import refresh_dict_tracks_layers
+from lyra_ocr.ml_layers import refresh_dict_tracks_layers_ml
 from lyra_ocr.lyric.event_graph import verify_multilingual_lyric_events
 from lyra_ocr.lyric.export import write_cues_json, write_lrc_layers
 from lyra_ocr.lyric.grouping import (
@@ -51,6 +52,10 @@ from lyra_ocr.lyric.grouping import (
     dedupe_and_group,
     share_solitary_cross_layer_cues,
     synchronize_parallel_layer_timestamps,
+)
+from lyra_ocr.lyric.multicut_grouping import (
+    MulticutStats,
+    multicut_dedupe_and_group_with_stats,
 )
 
 from lyra_ocr.lyric.models import CorrectionConfig, LrcMetadata, LyricCue, ReferenceConfig
@@ -1586,6 +1591,9 @@ def _align_layers_with_references(
     duration_ms: int,
     sample_interval_ms: int,
     reference_cfg: ReferenceConfig,
+    use_ml_structured: bool = False,
+    color_by_track: dict[Any, tuple[float, float, float]] | None = None,
+    multicut_stats_acc: MulticutStats | None = None,
 ) -> tuple[list[LyricCue], str, int, int, list[str], list[str]]:
     """Run Step 5 per-layer pre-dedupe, reference selection, synced/plain alignment, and gap fill."""
     n_reference_matches = 0
@@ -1744,12 +1752,23 @@ def _align_layers_with_references(
                         gc.lang = layer_lang
 
                 if layer_changed:
-                    layer_cues = dedupe_and_group(
-                        layer_cues,
-                        asr_transcript=asr_for_lang_ops,
-                        primary_layer_cues=primary_layer_cues,
-                        sample_interval_ms=sample_interval_ms,
-                    )
+                    if use_ml_structured:
+                        layer_cues, mc_stats = multicut_dedupe_and_group_with_stats(
+                            layer_cues,
+                            asr_transcript=asr_for_lang_ops,
+                            primary_layer_cues=primary_layer_cues,
+                            sample_interval_ms=sample_interval_ms,
+                            color_by_track=color_by_track,
+                        )
+                        if multicut_stats_acc is not None:
+                            _accumulate_multicut_stats(multicut_stats_acc, mc_stats)
+                    else:
+                        layer_cues = dedupe_and_group(
+                            layer_cues,
+                            asr_transcript=asr_for_lang_ops,
+                            primary_layer_cues=primary_layer_cues,
+                            sample_interval_ms=sample_interval_ms,
+                        )
                 layer_groups[layer_id] = layer_cues
                 if layer_changed and ordered_layer_ids and layer_id == ordered_layer_ids[0]:
                     primary_layer_cues = _select_primary_layer_cues(
@@ -1783,6 +1802,16 @@ def _cue_group_signature(
     )
 
 
+def _accumulate_multicut_stats(acc: MulticutStats, delta: MulticutStats) -> None:
+    acc.n_input_cues += delta.n_input_cues
+    acc.n_output_cues += delta.n_output_cues
+    acc.n_components += delta.n_components
+    acc.max_component_size = max(acc.max_component_size, delta.max_component_size)
+    acc.n_ilp_solves += delta.n_ilp_solves
+    acc.solver_time_ms += delta.solver_time_ms
+    acc.total_time_ms += delta.total_time_ms
+
+
 def _refine_and_sync_cues(
     cues: list[LyricCue],
     tracks: list[dict[str, Any]],
@@ -1807,17 +1836,37 @@ def _refine_and_sync_cues(
     correction_cfg: CorrectionConfig,
     reference_cfg: ReferenceConfig,
     post_step4_sig: tuple[tuple[int, int, str, str, str, float], ...] | None = None,
+    use_ml_structured: bool = False,
+    color_by_track: dict[Any, tuple[float, float, float]] | None = None,
+    multicut_stats_acc: MulticutStats | None = None,
 ) -> tuple[list[LyricCue], list[str]]:
     """Run Step 6 consolidation/grouping/sharing/audit/ASR-align/forced-align and parallel sync."""
+    def _run_grouping(
+        cur_cues: list[LyricCue],
+        primary_cues: list[LyricCue] | None,
+    ) -> list[LyricCue]:
+        if use_ml_structured:
+            grouped, mc_stats = multicut_dedupe_and_group_with_stats(
+                cur_cues,
+                asr_transcript=asr_for_lang_ops,
+                primary_layer_cues=primary_cues,
+                sample_interval_ms=sample_interval_ms,
+                color_by_track=color_by_track,
+            )
+            if multicut_stats_acc is not None:
+                _accumulate_multicut_stats(multicut_stats_acc, mc_stats)
+            return grouped
+        return dedupe_and_group(
+            cur_cues,
+            asr_transcript=asr_for_lang_ops,
+            primary_layer_cues=primary_cues,
+            sample_interval_ms=sample_interval_ms,
+        )
+
     if not did_pre_consolidate:
         primary_layer_cues = _select_primary_layer_cues(cues, vocal_lang)
         if primary_layer_cues is not None:
-            cues = dedupe_and_group(
-                cues,
-                asr_transcript=asr_for_lang_ops,
-                primary_layer_cues=primary_layer_cues,
-                sample_interval_ms=sample_interval_ms,
-            )
+            cues = _run_grouping(cues, primary_layer_cues)
         pre_consol_sig = _cue_group_signature(cues)
         cues = consolidate_language_layers(
             cues,
@@ -1832,12 +1881,7 @@ def _refine_and_sync_cues(
 
     if need_post_dedupe:
         primary_layer_cues = _select_primary_layer_cues(cues, vocal_lang)
-        cues = dedupe_and_group(
-            cues,
-            asr_transcript=asr_for_lang_ops,
-            primary_layer_cues=primary_layer_cues,
-            sample_interval_ms=sample_interval_ms,
-        )
+        cues = _run_grouping(cues, primary_layer_cues)
 
     cues = share_solitary_cross_layer_cues(
         cues,
@@ -2142,6 +2186,7 @@ def build_lrc_from_artifacts(
     reference_config: ReferenceConfig | None = None,
     source_url: str | None = None,
     enhanced: bool | None = None,
+    use_ml_structured: bool = False,
 ) -> dict[str, Any]:
     art_path = Path(artifacts_dir)
     out_path = Path(out_lrc)
@@ -2181,6 +2226,8 @@ def build_lrc_from_artifacts(
             art_path, enable_asr=bool(reference_cfg.enable_asr)
         ),
     }
+    if use_ml_structured:
+        target_options["use_ml_structured"] = True
 
     ref_cache = reference_cache_dir(art_path) if use_online_reference else None
     cues_json_path = out_path.with_suffix(".cues.json")
@@ -2215,13 +2262,41 @@ def build_lrc_from_artifacts(
     except (TypeError, ValueError):
         manifest_fps = 0.0
     init_sample_interval_ms = int(round(1000.0 / manifest_fps)) if manifest_fps > 0 else 0
-    refresh_dict_tracks_layers(
-        tracks,
-        frame_width,
-        frame_height,
-        duration_ms,
-        sample_interval_ms=init_sample_interval_ms,
-    )
+    color_by_track: dict[Any, tuple[float, float, float]] = {}
+    ml_layer_summary: dict[str, Any] = {}
+    multicut_stats_acc = MulticutStats()
+    if use_ml_structured:
+        ml_layers = refresh_dict_tracks_layers_ml(
+            tracks,
+            frame_width,
+            frame_height,
+            duration_ms,
+            sample_interval_ms=init_sample_interval_ms,
+            artifact_dir=art_path,
+        )
+        ml_layer_summary = {
+            "total_layers": len(ml_layers),
+            "lyric_layers": sum(1 for l in ml_layers if l.kind == "lyric"),
+            "overlay_layers": sum(1 for l in ml_layers if l.kind == "overlay"),
+            "sparse_layers": sum(1 for l in ml_layers if l.kind == "sparse"),
+            "lyric_langs": [l.lang for l in ml_layers if l.kind == "lyric"],
+        }
+        for tr in tracks:
+            if not isinstance(tr, dict):
+                continue
+            feats = tr.get("features") or {}
+            clab = feats.get("color_lab") if isinstance(feats, dict) else None
+            tid = tr.get("track_id")
+            if tid is not None and isinstance(clab, list) and len(clab) == 3:
+                color_by_track[tid] = (float(clab[0]), float(clab[1]), float(clab[2]))
+    else:
+        refresh_dict_tracks_layers(
+            tracks,
+            frame_width,
+            frame_height,
+            duration_ms,
+            sample_interval_ms=init_sample_interval_ms,
+        )
 
     tracker_raw = manifest.get("tracker")
     tracker_name = tracker_raw.get("name", "bytetrack") if isinstance(tracker_raw, dict) else (tracker_raw or "bytetrack")
@@ -2302,6 +2377,9 @@ def build_lrc_from_artifacts(
             vocal_lang=vocal_lang, asr_transcript=asr_transcript, asr_for_lang_ops=asr_for_lang_ops,
             vocal_profile=vocal_profile, duration_ms=duration_ms, sample_interval_ms=sample_interval_ms,
             reference_cfg=reference_cfg,
+            use_ml_structured=use_ml_structured,
+            color_by_track=color_by_track or None,
+            multicut_stats_acc=multicut_stats_acc if use_ml_structured else None,
         )
     )
     if not n_reference_matches and not n_reference_gap_fills:
@@ -2315,11 +2393,14 @@ def build_lrc_from_artifacts(
         frame_width=frame_width, frame_height=frame_height, m_title=m_title, m_artist=m_artist,
         m_channel=m_channel, sample_interval_ms=sample_interval_ms, include_review=include_review,
         correction_cfg=correction_cfg, reference_cfg=reference_cfg, post_step4_sig=post_step4_sig,
+        use_ml_structured=use_ml_structured,
+        color_by_track=color_by_track or None,
+        multicut_stats_acc=multicut_stats_acc if use_ml_structured else None,
     )
     reference_warnings.extend(audit_warnings)
 
     # 7. Export LRC layers and .cues.json
-    return _export_lrc_and_cues(
+    res = _export_lrc_and_cues(
         out_path, cues_json_path, art_path, cues, metadata,
         video_id=video_id, eff_video_path=eff_video_path, duration_ms=duration_ms,
         tracker_name=tracker_name, skipped=skipped, target_options=target_options,
@@ -2328,6 +2409,42 @@ def build_lrc_from_artifacts(
         ref_bundle_warnings=ref_bundle_warnings, primary_ref_bundle=primary_ref_bundle,
         eff_enhanced=eff_enhanced, vocal_lang=vocal_lang, enable_asr=bool(reference_cfg.enable_asr),
     )
+    if use_ml_structured:
+        ctc_diag: dict[str, Any] = {}
+        if vocal_profile is not None or asr_transcript is not None:
+            from lyra_ocr.audio.ctc_align import select_best_ctc_backend
+
+            ctc_backend = select_best_ctc_backend(
+                vocal_profile=vocal_profile,
+                asr_transcript=asr_transcript,
+            )
+            primary_cues = _select_primary_layer_cues(cues, vocal_lang) or cues
+            llrs: list[float] = []
+            svocals: list[float] = []
+            for c in primary_cues:
+                sc = ctc_backend.score_text_window(c.text, c.start_ms, c.end_ms)
+                if np.isfinite(sc.llr_sung):
+                    llrs.append(float(sc.llr_sung))
+                svocals.append(float(sc.s_vocal))
+            ctc_diag = {
+                "backend": ctc_backend.name,
+                "n_scored": len(llrs),
+                "mean_llr_sung": round(float(np.mean(llrs)), 4) if llrs else None,
+                "mean_s_vocal": round(float(np.mean(svocals)), 4) if svocals else None,
+            }
+        res["ml_structured_metrics"] = {
+            "layers": ml_layer_summary,
+            "n_tracks_with_color": len(color_by_track),
+            "multicut": {
+                "n_components": multicut_stats_acc.n_components,
+                "max_component_size": multicut_stats_acc.max_component_size,
+                "n_ilp_solves": multicut_stats_acc.n_ilp_solves,
+                "solver_time_ms": round(multicut_stats_acc.solver_time_ms, 3),
+                "total_time_ms": round(multicut_stats_acc.total_time_ms, 3),
+            },
+            "ctc": ctc_diag,
+        }
+    return res
 
 
 def build_lrc_from_video(

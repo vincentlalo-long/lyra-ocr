@@ -21,6 +21,18 @@ from lyra_ocr.audio.extract import (
     isolate_vocals_midside_hpss,
     separate_vocals_demucs,
 )
+from lyra_ocr.audio.ctc_align import (
+    CTCAcousticBackend,
+    CTCScoreResult,
+    CTCTokenSpan,
+    MMSFACtcBackend,
+    WhisperPosteriorCTCBackend,
+    build_acoustic_posterior_matrix,
+    compute_ctc_llr_scores,
+    ctc_forward_log_prob,
+    ctc_viterbi_align,
+    select_best_ctc_backend,
+)
 from lyra_ocr.audio.forced_align import align_cues_with_audio
 from lyra_ocr.audio.vad import compute_vocal_activity_profile, vocal_active_ratio
 
@@ -43,4 +55,14 @@ __all__ = [
     "compute_vocal_activity_profile",
     "vocal_active_ratio",
     "align_cues_with_audio",
+    "CTCAcousticBackend",
+    "CTCScoreResult",
+    "CTCTokenSpan",
+    "MMSFACtcBackend",
+    "WhisperPosteriorCTCBackend",
+    "build_acoustic_posterior_matrix",
+    "compute_ctc_llr_scores",
+    "ctc_forward_log_prob",
+    "ctc_viterbi_align",
+    "select_best_ctc_backend",
 ]
