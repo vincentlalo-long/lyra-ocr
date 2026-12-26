@@ -123,3 +123,8 @@ Thumbs.db
 .superpowers/
 lyra_output/
 .worktrees/
+
+# Local API keys / secrets
+key.txt
+.env
+.env.*

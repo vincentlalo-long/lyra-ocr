@@ -59,26 +59,29 @@ def make_web_server():
 
 
 def test_web_server_index_html(make_web_server, tmp_path):
-    """Verify that GET / returns the HTML review application."""
+    """Verify that GET / returns the redesigned Lyra OCR Studio application."""
     web_server = make_web_server(tmp_path)
     url = f"{web_server['url']}/"
     req = urllib.request.Request(url)
     with urllib.request.urlopen(req) as resp:
         assert resp.status == 200
         content = resp.read().decode("utf-8")
-        assert "LYRA OCR" in content
-        assert "LRC Studio" in content
-        assert "lrcVideoInput" in content
-        assert "lrcArtifactSelect" in content
-        assert "lrcGenerateBtn" in content
-        assert "advanced-drawer" in content
-        assert '<option value="consensus" selected>Consensus / Medoid (Recommended)</option>' in content
-        assert "studioMainContainer" in content
-        assert "frameCanvas" in content
-        assert "/js/main.js" in content
+        assert "Lyra OCR" in content
+        assert "Lyra OCR Studio" in content
+        assert "videoPathInput" in content
+        assert "artifactSelect" in content
+        assert "generateLrcBtn" in content
+        assert "pipelineDrawer" in content
+        assert '<option value="consensus" selected>Consensus medoid</option>' in content
+        assert "timelineCanvas" in content
+        assert "/css/studio.css" in content
+        assert "/js/studio.js" in content
 
-    # Split static assets must be served by the same handler
+    # Split static assets (Studio + Labeling Tool) must be served by the same handler
     for asset in (
+        "/css/studio.css",
+        "/js/studio.js",
+        "/labeling.html",
         "/css/app.css",
         "/favicon.svg",
         "/favicon.ico",

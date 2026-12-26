@@ -3,568 +3,380 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Lyra OCR — LRC Studio</title>
+  <title>Lyra OCR Studio</title>
   <link rel="icon" type="image/svg+xml" href="/favicon.svg">
   <link rel="icon" href="/favicon.ico" sizes="any">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:wght@400;500;600;700&family=Newsreader:ital,opsz,wght@0,6..72,500;0,6..72,600;1,6..72,400&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="/css/app.css">
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/css/studio.css">
 </head>
 <body>
-
-  <!-- Top Header -->
-  <header class="studio-header">
-    <div class="brand">
-      <img class="brand-logo" src="/img/logo-mark.svg" alt="Lyra OCR" width="22" height="22">
-      <span class="brand-title">LYRA OCR</span>
-      <span class="brand-divider" aria-hidden="true">/</span>
-      <span class="brand-subtitle">LRC Studio</span>
+  <header class="topbar" id="topbar">
+    <div class="topbar-brand">
+      <a href="/" class="brand-link" aria-label="Lyra OCR Studio home">
+        <svg class="brand-mark" width="24" height="24" viewBox="0 0 256 256" aria-hidden="true">
+          <path fill="currentColor" d="M 28 28 H 112 V 56 H 56 V 112 H 28 Z M 228 228 H 144 V 200 H 200 V 144 H 228 Z"/>
+          <rect fill="currentColor" x="78" y="96" width="22" height="64"/>
+          <rect fill="var(--accent)" x="117" y="62" width="22" height="132"/>
+          <rect fill="currentColor" x="156" y="84" width="22" height="88"/>
+        </svg>
+        <span class="brand-wordmark">Lyra OCR</span>
+      </a>
     </div>
-    <div class="header-controls" id="reviewHeaderControls" style="display:none">
-      <label for="artifactSelect" style="color:var(--text-muted);font-size:12px">Artifact:</label>
-      <select id="artifactSelect"></select>
-      <button id="reviewHideArtifactBtn" class="mini-btn" title="Hide this artifact from web dropdown (keeps files on disk)">Hide</button>
-      <button id="reviewDeleteArtifactBtn" class="mini-btn danger" title="Delete this artifact directory and all its files from disk">Delete</button>
-      <div id="coveragePill" class="badge badge-lyric">100% Labeled</div>
-      <button id="refreshBtn" title="Reload state">Refresh</button>
+
+    <div class="topbar-source">
+      <label class="sr-only" for="artifactSelect">Select artifact</label>
+      <select id="artifactSelect" class="source-select" aria-label="Select artifact">
+        <option value="">Choose an artifact...</option>
+      </select>
+      <button type="button" id="hideArtifactBtn" class="icon-btn" title="Hide artifact from list" aria-label="Hide artifact from list">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94"/>
+          <path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19"/>
+          <line x1="1" y1="1" x2="23" y2="23"/>
+        </svg>
+      </button>
+      <button type="button" id="deleteArtifactBtn" class="icon-btn danger" title="Delete artifact from disk" aria-label="Delete artifact from disk">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <polyline points="3 6 5 6 21 6"/>
+          <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/>
+          <path d="M10 11v6"/>
+          <path d="M14 11v6"/>
+          <path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/>
+        </svg>
+      </button>
+      <button type="button" id="restoreHiddenBtn" class="icon-btn" hidden title="Restore hidden artifacts" aria-label="Restore hidden artifacts">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <polyline points="1 4 1 10 7 10"/>
+          <path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10"/>
+        </svg>
+      </button>
+    </div>
+
+    <div class="topbar-controls">
+      <div class="segmented" role="tablist" aria-label="Editor mode">
+        <button type="button" role="tab" id="modeStudioBtn" class="segmented-btn active" aria-selected="true" data-mode="studio">Studio</button>
+        <button type="button" role="tab" id="modeRawBtn" class="segmented-btn" aria-selected="false" data-mode="raw">Raw LRC</button>
+      </div>
+      <button type="button" id="pipelineDrawerToggle" class="control-btn" aria-expanded="false" aria-controls="pipelineDrawer">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <line x1="4" y1="21" x2="4" y2="14"/>
+          <line x1="4" y1="10" x2="4" y2="3"/>
+          <line x1="12" y1="21" x2="12" y2="12"/>
+          <line x1="12" y1="8" x2="12" y2="3"/>
+          <line x1="20" y1="21" x2="20" y2="16"/>
+          <line x1="20" y1="12" x2="20" y2="3"/>
+          <line x1="1" y1="14" x2="7" y2="14"/>
+          <line x1="9" y1="8" x2="15" y2="8"/>
+          <line x1="17" y1="16" x2="23" y2="16"/>
+        </svg>
+        <span>Pipeline</span>
+      </button>
     </div>
   </header>
 
-  <!-- Hidden Legacy Tab Navigation (preserved for router.js compatibility) -->
-  <nav class="tabbar" style="display:none" aria-hidden="true">
-    <button class="tab-btn active" data-tab="lrc">LRC Studio</button>
-    <button class="tab-btn" data-tab="review">Review Tracks</button>
-    <button class="tab-btn" data-tab="datasets">Datasets</button>
-    <button class="tab-btn" data-tab="runs">Runs</button>
-    <button class="tab-btn" data-tab="eval">Eval</button>
-    <a href="/labeling.html" target="_blank" class="tab-external-link">Labeling Tool</a>
-  </nav>
+  <div id="statusNotice" class="status-notice" role="status" aria-live="polite" hidden></div>
 
-  <!-- LRC Studio View -->
-  <div class="view active" id="view-lrc">
-    <div class="studio-layout">
-
-      <!-- Command Bar & Collapsible Advanced Options -->
-      <div class="studio-config-card">
-        <div class="studio-command-bar">
-          <div class="command-field command-video">
-            <label for="lrcVideoInput">Video File Path / YouTube URL</label>
-            <div class="input-with-icon">
-              <svg class="field-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <polygon points="23 7 16 12 23 17 23 7"></polygon>
-                <rect x="1" y="5" width="15" height="14" rx="2" ry="2"></rect>
-              </svg>
-              <input type="text" id="lrcVideoInput" placeholder="https://www.youtube.com/watch?v=... or local video path">
-            </div>
+  <main class="workbench" id="workbench">
+    <!-- Left Column: Media Monitor, Synchronized Stage, Timeline, and Session Info -->
+    <section class="monitor-column" aria-label="Media preview and transport">
+      <div class="monitor-bay">
+        <div class="video-frame" id="videoFrame">
+          <video id="studioVideo" class="studio-video" playsinline preload="metadata" hidden></video>
+          <div class="video-placeholder" id="videoPlaceholder">
+            <svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="2" y="4" width="20" height="16" rx="2"/>
+              <polygon points="10 9 15 12 10 15 10 9" fill="currentColor" stroke="none"/>
+            </svg>
+            <p class="video-placeholder-text" id="videoPlaceholderText">Select an artifact or open Pipeline to generate lyrics from a video.</p>
           </div>
-
-          <div class="command-field command-artifact">
-            <label for="lrcArtifactSelect">Cached Artifact</label>
-            <div class="artifact-select-group">
-              <select id="lrcArtifactSelect">
-                <option value="">-- Choose Existing Artifact Directory --</option>
-              </select>
-              <button type="button" id="lrcHideArtifactBtn" class="icon-btn" title="Hide selected artifact from dropdown (keeps files on disk)" aria-label="Hide artifact">
-                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94"></path>
-                  <path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19"></path>
-                  <line x1="1" y1="1" x2="23" y2="23"></line>
-                </svg>
-              </button>
-              <button type="button" id="lrcDeleteArtifactBtn" class="icon-btn danger" title="Delete selected artifact directory and all its files from disk" aria-label="Delete artifact">
-                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <polyline points="3 6 5 6 21 6"></polyline>
-                  <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"></path>
-                  <path d="M10 11v6"></path>
-                  <path d="M14 11v6"></path>
-                  <path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"></path>
-                </svg>
-              </button>
-              <button type="button" id="lrcRestoreHiddenBtn" class="icon-btn" style="display:none;" title="Restore hidden artifacts" aria-label="Restore hidden artifacts">
-                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <polyline points="1 4 1 10 7 10"></polyline>
-                  <path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10"></path>
-                </svg>
-              </button>
-            </div>
-          </div>
-
-          <div class="command-actions">
-            <label class="toggle-pill" title="Look up lyrics on lrclib.net, with automatic fallback to YouTube captions if LRCLIB is unavailable.">
-              <input type="checkbox" id="lrcUseReference">
-              <span>Auto Reference</span>
-            </label>
-            <button type="button" id="lrcResetStudioBtn" class="secondary-btn" title="Reset studio view and clear inputs">
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <polyline points="1 4 1 10 7 10"></polyline>
-                <path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10"></path>
-              </svg>
-              <span>Reset View</span>
-            </button>
-            <button type="button" id="lrcGenerateBtn" class="primary cta-btn">
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-                <polygon points="6 3 20 12 6 21 6 3"></polygon>
-              </svg>
-              <span>Generate LRC</span>
-            </button>
+          <div class="video-lyric-overlay" id="videoLyricOverlay" hidden>
+            <span class="video-lyric-overlay-text" id="videoLyricOverlayText"></span>
           </div>
         </div>
 
-        <div id="lrcStatusBanner" class="status-banner" style="display:none"></div>
-
-        <details class="advanced-drawer">
-          <summary class="advanced-summary">
-            <span class="advanced-summary-label">
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <line x1="4" y1="21" x2="4" y2="14"></line>
-                <line x1="4" y1="10" x2="4" y2="3"></line>
-                <line x1="12" y1="21" x2="12" y2="12"></line>
-                <line x1="12" y1="8" x2="12" y2="3"></line>
-                <line x1="20" y1="21" x2="20" y2="16"></line>
-                <line x1="20" y1="12" x2="20" y2="3"></line>
-                <line x1="1" y1="14" x2="7" y2="14"></line>
-                <line x1="9" y1="8" x2="15" y2="8"></line>
-                <line x1="17" y1="16" x2="23" y2="16"></line>
-              </svg>
-              <span>Advanced Pipeline &amp; Metadata Options</span>
-            </span>
-            <svg class="drawer-chevron" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <polyline points="6 9 12 15 18 9"></polyline>
-            </svg>
-          </summary>
-
-          <div class="advanced-body">
-            <div class="advanced-grid">
-              <div class="config-group">
-                <label for="lrcTitleInput">Song Title</label>
-                <input type="text" id="lrcTitleInput" placeholder="Track title">
-              </div>
-
-              <div class="config-group">
-                <label for="lrcArtistInput">Artist</label>
-                <input type="text" id="lrcArtistInput" placeholder="Artist name">
-              </div>
-
-              <div class="config-group">
-                <label for="lrcOffsetMs">Sync Offset (ms)</label>
-                <input type="number" id="lrcOffsetMs" value="0" step="50">
-              </div>
-
-              <div class="config-group">
-                <label for="lrcTrackerSelect">Tracker</label>
-                <select id="lrcTrackerSelect">
-                  <option value="bytetrack" selected>ByteTrack (Recommended)</option>
-                  <option value="greedy">Greedy</option>
-                </select>
-              </div>
-
-              <div class="config-group">
-                <label for="lrcCorrectSelect">OCR Text Correction</label>
-                <select id="lrcCorrectSelect">
-                  <option value="consensus" selected>Consensus / Medoid (Recommended)</option>
-                  <option value="dictionary">Dictionary + Medoid</option>
-                  <option value="none">None (Raw OCR)</option>
-                </select>
-              </div>
-
-              <div class="config-group">
-                <label for="lrcVocalLangSelect">Vocal Language</label>
-                <select id="lrcVocalLangSelect">
-                  <option value="auto" selected>Auto</option>
-                  <option value="en">English</option>
-                  <option value="ja">Japanese</option>
-                  <option value="vi">Vietnamese</option>
-                  <option value="es">Spanish</option>
-                  <option value="ko">Korean</option>
-                  <option value="zh">Chinese</option>
-                </select>
-              </div>
-
-              <div class="config-group">
-                <label for="lrcReferencePath">Reference Lyrics File</label>
-                <input type="text" id="lrcReferencePath" placeholder="Path to .lrc or .txt file">
-              </div>
-
-              <div class="config-group">
-                <label for="lrcLoadPath">Load Existing .LRC</label>
-                <div class="inline-input-btn">
-                  <input type="text" id="lrcLoadPath" placeholder="outputs/.../song.lrc">
-                  <button type="button" id="lrcLoadBtn" class="mini-btn">Load</button>
-                </div>
-              </div>
-
-              <div class="config-group config-group-action">
-                <label>Dataset Artifacts</label>
-                <button type="button" id="lrcToggleDatasetsBtn" class="secondary-btn compact-btn">Show Dataset Runs</button>
-              </div>
-            </div>
-
-            <div class="advanced-flags">
-              <label class="checkbox-row" title="Snap start timestamp to visual subtitle onset using difference peaks">
-                <input type="checkbox" id="lrcRefineTiming">
-                <span>Refine Visual Timing</span>
-              </label>
-              <label class="checkbox-row" title="Include medium-confidence cues needing auditor review">
-                <input type="checkbox" id="lrcIncludeReview">
-                <span>Include Review Cues</span>
-              </label>
-              <label class="checkbox-row" title="Bypass cache and force-rerun extraction">
-                <input type="checkbox" id="lrcForceRerun" checked>
-                <span>Force Re-run</span>
-              </label>
-              <label class="checkbox-row" title="Disable automatic fallback to YouTube captions when LRCLIB has no lyrics.">
-                <input type="checkbox" id="lrcNoCaptionFallback">
-                <span>No Caption Fallback</span>
-              </label>
-            </div>
-          </div>
-        </details>
+        <div class="lyric-stage" id="lyricStage" aria-live="off">
+          <p class="stage-line stage-prev" id="stagePrev"></p>
+          <p class="stage-line stage-active" id="stageActive">Ready for playback</p>
+          <p class="stage-line stage-next" id="stageNext"></p>
+        </div>
       </div>
 
-      <!-- Studio Workspace (Always-visible 2-column split view) -->
-      <div id="studioMainContainer" class="studio-workspace">
-
-        <!-- Left: Synchronized Karaoke Player & Visualizer -->
-        <div class="studio-left-panel">
-          <div class="panel-header">
-            <span class="panel-title">
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <circle cx="12" cy="12" r="10"></circle>
-                <polygon points="10 8 16 12 10 16 10 8"></polygon>
-              </svg>
-              <span>Karaoke Preview &amp; Timing</span>
-            </span>
+      <div class="transport-section">
+        <div class="timeline-shell">
+          <canvas id="timelineCanvas" class="timeline-canvas" height="52" aria-label="Cue density timeline scrubber" role="slider" tabindex="0" aria-valuemin="0" aria-valuemax="180000" aria-valuenow="0"></canvas>
+          <div class="timeline-ticks">
+            <span id="timeCurrent" class="mono-time">00:00.00</span>
+            <span id="timeHover" class="mono-time timeline-hover-readout"></span>
+            <span id="timeDuration" class="mono-time">03:00.00</span>
           </div>
+        </div>
 
-          <div class="studio-video-wrapper" id="studioVideoWrapper" style="display:none">
-            <video id="studioVideo" class="studio-video" controls preload="metadata"></video>
-          </div>
-
-          <div class="karaoke-stage-wrapper">
-            <div id="studioKaraokeStage" class="karaoke-stage">
-              <div class="karaoke-line prev"></div>
-              <div class="karaoke-line active">Press Play to Synchronize</div>
-              <div class="karaoke-line next"></div>
-            </div>
-          </div>
-
-          <div class="studio-player-bar">
-            <button type="button" id="studioPlayBtn" class="primary player-play-btn">
+        <div class="transport-bar">
+          <div class="transport-primary">
+            <button type="button" id="playToggleBtn" class="btn-primary transport-play-btn">
               <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-                <polygon points="6 3 20 12 6 21 6 3"></polygon>
+                <polygon points="6 3 20 12 6 21 6 3"/>
               </svg>
               <span>Play</span>
             </button>
-            <span id="studioCurrentTime" class="studio-time-code">00:00.00</span>
-            <input type="range" id="studioScrubber" min="0" max="180000" value="0" style="flex:1">
+            <button type="button" id="stepBackBtn" class="control-btn" title="Seek back 5 seconds">-5s</button>
+            <button type="button" id="stepFwdBtn" class="control-btn" title="Seek forward 5 seconds">+5s</button>
           </div>
 
-          <div id="studioStatsBar" class="studio-stats-bar"></div>
-        </div>
-
-        <!-- Right: Interactive Cue Inspector & Raw LRC Editor -->
-        <div class="studio-right-panel">
-          <div class="panel-header studio-right-header">
-            <div class="studio-tab-switcher">
-              <button type="button" id="studioTabCues" class="mini-btn active">Cue Inspector</button>
-              <button type="button" id="studioTabRaw" class="mini-btn">Raw .LRC</button>
-              <select id="studioLayerSelect" class="layer-select" style="display:none"></select>
-            </div>
-            <div class="studio-editor-actions">
-              <button type="button" id="lrcAddCueBtn" class="mini-btn">
-                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <line x1="12" y1="5" x2="12" y2="19"></line>
-                  <line x1="5" y1="12" x2="19" y2="12"></line>
-                </svg>
-                <span>Add Line</span>
-              </button>
-              <button type="button" id="lrcSaveBtn" class="mini-btn">
-                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"></path>
-                  <polyline points="17 21 17 13 7 13 7 21"></polyline>
-                  <polyline points="7 3 7 8 15 8"></polyline>
-                </svg>
-                <span>Save</span>
-              </button>
-              <button type="button" id="lrcCopyBtn" class="mini-btn">
-                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
-                  <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
-                </svg>
-                <span>Copy</span>
-              </button>
-              <button type="button" id="lrcDownloadBtn" class="mini-btn primary">
-                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
-                  <polyline points="7 10 12 15 17 10"></polyline>
-                  <line x1="12" y1="15" x2="12" y2="3"></line>
-                </svg>
-                <span>Download .lrc</span>
-              </button>
-            </div>
-          </div>
-
-          <!-- Cue List Editor -->
-          <div id="studioCuesView" class="studio-tab-content">
-            <div class="cues-list-header">
-              <span style="width:78px">Timestamp</span>
-              <span style="flex:1">Lyric Text</span>
-              <span style="width:94px; text-align:right">Confidence</span>
-            </div>
-            <div id="studioCuesList" class="cues-list"></div>
-          </div>
-
-          <!-- Raw LRC Editor -->
-          <div id="studioRawView" class="studio-tab-content" style="display:none">
-            <textarea id="studioRawLrcText" class="raw-lrc-textarea" spellcheck="false" placeholder="[ti:]&#10;[ar:]&#10;[00:00.00]Lyric line"></textarea>
+          <div class="transport-secondary">
+            <button type="button" id="muteToggleBtn" class="icon-btn" title="Mute or unmute audio" aria-label="Mute audio" aria-pressed="false">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/>
+                <path d="M15.54 8.46a5 5 0 0 1 0 7.07"/>
+                <path d="M19.07 4.93a10 10 0 0 1 0 14.14"/>
+              </svg>
+            </button>
+            <label class="switch-field" for="overlayToggle">
+              <input type="checkbox" id="overlayToggle" role="switch" checked>
+              <span>Video overlay</span>
+            </label>
+            <label class="sr-only" for="speedSelect">Playback speed</label>
+            <select id="speedSelect" class="compact-select" aria-label="Playback speed">
+              <option value="0.5">0.5x</option>
+              <option value="0.75">0.75x</option>
+              <option value="1" selected>1.0x</option>
+              <option value="1.25">1.25x</option>
+              <option value="1.5">1.5x</option>
+            </select>
           </div>
         </div>
-
       </div>
 
+      <div class="session-summary" id="sessionSummary">
+        <div class="session-track-header">
+          <h1 class="track-heading" id="trackHeading">No track loaded</h1>
+          <p class="track-artist" id="trackArtist">Choose an artifact from the header or paste a video source in Pipeline.</p>
+        </div>
+        <dl class="session-metrics" id="sessionMetrics">
+          <div class="metric-item">
+            <dt>Cues</dt>
+            <dd id="metricCues">0</dd>
+          </div>
+          <div class="metric-item">
+            <dt>Review</dt>
+            <dd id="metricReview">0</dd>
+          </div>
+          <div class="metric-item">
+            <dt id="metricThirdLabel">Layers</dt>
+            <dd id="metricRef">Single</dd>
+          </div>
+          <div class="metric-item metric-file">
+            <dt>Output</dt>
+            <dd id="metricOutput">Not saved</dd>
+          </div>
+        </dl>
+      </div>
+    </section>
+
+    <!-- Right Column: Multi-layer Language Switcher, Cue Mastering Table, and Raw LRC -->
+    <section class="editor-column" aria-label="Lyric mastering editor">
+      <div class="editor-toolbar">
+        <div class="editor-toolbar-left">
+          <h2 class="section-heading" id="editorHeading">Lyric cues</h2>
+          <div class="segmented layer-tabs" id="layerTabs" role="tablist" aria-label="Language layers" hidden></div>
+        </div>
+
+        <div class="editor-toolbar-actions">
+          <span class="dirty-indicator" id="dirtyIndicator" hidden>Unsaved edits</span>
+          <button type="button" id="addCueBtn" class="control-btn">Add line</button>
+          <button type="button" id="copyLrcBtn" class="control-btn">Copy</button>
+          <button type="button" id="downloadLrcBtn" class="control-btn">Export .lrc</button>
+          <button type="button" id="saveLrcBtn" class="btn-primary">Save</button>
+        </div>
+      </div>
+
+      <div class="editor-filterbar" id="editorFilterBar">
+        <div class="search-field">
+          <svg class="search-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="11" cy="11" r="8"/>
+            <line x1="21" y1="21" x2="16.65" y2="16.65"/>
+          </svg>
+          <input type="search" id="cueSearchInput" placeholder="Filter lines by text or timecode..." aria-label="Filter lyric lines">
+        </div>
+        <label class="switch-field" id="reviewOnlyField" hidden>
+          <input type="checkbox" id="reviewOnlyToggle" role="switch">
+          <span>Review flagged only</span>
+        </label>
+        <span class="filter-count" id="filterCount">0 lines</span>
+      </div>
+
+      <!-- Studio Cue Table View -->
+      <div class="cue-sheet" id="cueSheetView">
+        <div class="cue-table-head" aria-hidden="true">
+          <span class="col-time">Timestamp</span>
+          <span class="col-text">Lyric line</span>
+          <span class="col-conf">Confidence</span>
+          <span class="col-actions">Actions</span>
+        </div>
+        <div class="cue-list" id="cueList" role="list"></div>
+      </div>
+
+      <!-- Raw LRC Editor View -->
+      <div class="raw-sheet" id="rawSheetView" hidden>
+        <div class="raw-toolbar">
+          <p class="raw-hint" id="rawHint">Editing raw LRC output for the active layer. Saving persists changes to disk.</p>
+          <button type="button" id="syncRawToCuesBtn" class="control-btn">Apply to cue list</button>
+        </div>
+        <textarea id="rawLrcEditor" class="raw-editor" spellcheck="false" aria-label="Raw LRC text" placeholder="[ti:]&#10;[ar:]&#10;[00:00.00]Lyric line"></textarea>
+      </div>
+    </section>
+  </main>
+
+  <!-- Collapsible Pipeline & Reference Drawer -->
+  <div class="drawer-backdrop" id="drawerBackdrop" hidden></div>
+  <aside class="pipeline-drawer" id="pipelineDrawer" aria-label="Pipeline and reference settings" aria-hidden="true">
+    <div class="drawer-header">
+      <h2 class="section-heading">Pipeline and reference</h2>
+      <button type="button" id="closeDrawerBtn" class="icon-btn" aria-label="Close pipeline settings">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <line x1="18" y1="6" x2="6" y2="18"/>
+          <line x1="6" y1="6" x2="18" y2="18"/>
+        </svg>
+      </button>
     </div>
-  </div>
-  <!-- /view-lrc -->
 
-  <!-- Hidden Legacy Container: Review Tracks -->
-  <div class="main-container view" id="view-review" style="display:none">
-    <div class="left-panel">
-      <div class="panel-header">
-        <span>Video Tracks (<span id="trackCount">0</span>)</span>
-      </div>
-      <div class="filter-bar">
-        <button class="filter-btn active" data-filter="all">All</button>
-        <button class="filter-btn" data-filter="unlabeled">Unlabeled</button>
-        <button class="filter-btn" data-filter="lyric">Lyric</button>
-        <button class="filter-btn" data-filter="non_lyric">Non-lyric</button>
-      </div>
-      <div class="track-list" id="trackList"></div>
-    </div>
-
-    <div class="center-panel">
-      <div class="frame-toolbar">
-        <div>
-          <strong>Frame <span id="frameNum">0</span></strong> / <span id="frameTotal">0</span>
-          <span style="color:var(--text-muted);margin-left:10px" id="ptsTime">00:00.000</span>
+    <div class="drawer-body">
+      <section class="drawer-section">
+        <h3 class="drawer-subheading">Source input</h3>
+        <div class="field-group">
+          <label for="videoPathInput">YouTube URL or local video path</label>
+          <input type="text" id="videoPathInput" placeholder="https://www.youtube.com/watch?v=... or outputs/downloads/song.mp4">
         </div>
-        <div style="display:flex;gap:10px;align-items:center;">
-          <label style="font-size:12px;color:var(--text-muted);display:flex;align-items:center;gap:4px">
-            <input type="checkbox" id="showAllBoxes" checked> Show All Boxes
+        <div class="field-group">
+          <label for="loadLrcPathInput">Load existing .lrc file</label>
+          <div class="inline-field">
+            <input type="text" id="loadLrcPathInput" placeholder="outputs/.../song.lrc">
+            <button type="button" id="loadLrcPathBtn" class="control-btn">Load</button>
+          </div>
+        </div>
+      </section>
+
+      <section class="drawer-section">
+        <h3 class="drawer-subheading">Reference alignment</h3>
+        <div class="switch-row">
+          <label class="switch-field" for="useReferenceToggle">
+            <input type="checkbox" id="useReferenceToggle" role="switch">
+            <span>Auto reference (LRCLIB and captions)</span>
           </label>
         </div>
-      </div>
-
-      <div class="canvas-container" id="canvasContainer">
-        <canvas id="frameCanvas"></canvas>
-      </div>
-
-      <div class="playback-bar">
-        <button id="prevBtn" title="Previous frame (A / Left Arrow)">Prev</button>
-        <button id="playBtn" class="primary" title="Play/Pause (Space)">Play</button>
-        <button id="nextBtn" title="Next frame (D / Right Arrow)">Next</button>
-        <div class="slider-container">
-          <input type="range" id="frameSlider" min="0" max="0" value="0">
-        </div>
-        <select id="fpsSelect" style="width:70px">
-          <option value="1">1.0x</option>
-          <option value="2" selected>2.0x</option>
-          <option value="4">4.0x</option>
-        </select>
-      </div>
-    </div>
-
-    <div class="right-panel">
-      <div>
-        <div class="section-title">Selected Track</div>
-        <div class="info-card" id="trackInfoCard">
-          <div style="color:var(--text-muted);font-style:italic">Select a track or click a bounding box</div>
-        </div>
-      </div>
-
-      <div>
-        <div class="section-title">Human Annotation</div>
-        <div class="info-card" style="gap:12px">
-          <div class="label-grid" id="labelOptions">
-            <div class="label-option" data-label="lyric"><span class="hotkey-badge">1</span> Lyric</div>
-            <div class="label-option" data-label="non_lyric"><span class="hotkey-badge">2</span> Non-Lyric</div>
+        <div class="field-grid">
+          <div class="field-group">
+            <label for="vocalLangSelect">Vocal language</label>
+            <select id="vocalLangSelect">
+              <option value="auto" selected>Auto</option>
+              <option value="ja">Japanese</option>
+              <option value="en">English</option>
+              <option value="vi">Vietnamese</option>
+              <option value="es">Spanish</option>
+              <option value="ko">Korean</option>
+              <option value="zh">Chinese</option>
+            </select>
           </div>
-
-          <label class="checkbox-row">
-            <input type="checkbox" id="trackingErrorCheckbox">
-            <span>Tracking Error / Fragmented Track <span class="hotkey-badge">E</span></span>
+          <div class="field-group">
+            <label for="referencePathInput">Local reference file</label>
+            <input type="text" id="referencePathInput" placeholder="Optional .lrc or .txt path">
+          </div>
+        </div>
+        <div class="checkbox-grid">
+          <label class="checkbox-field">
+            <input type="checkbox" id="enableAsrToggle" checked>
+            <span>Enable ASR</span>
           </label>
-
-          <div class="form-group">
-            <label for="correctedTextInput">Corrected Text (optional):</label>
-            <input type="text" id="correctedTextInput" placeholder="Override OCR errors">
-          </div>
-
-          <div class="form-group">
-            <label for="notesInput">Review Notes:</label>
-            <input type="text" id="notesInput" placeholder="Auditor rationale / observations">
-          </div>
-
-          <button id="saveLabelBtn" class="primary" style="padding:10px;font-size:14px;margin-top:4px">
-            Save Label (Enter)
-          </button>
-        </div>
-      </div>
-    </div>
-  </div>
-  <!-- /view-review -->
-
-  <!-- Hidden Legacy Container: Datasets View -->
-  <div class="view" id="view-datasets" style="display:none">
-    <div class="datasets-layout">
-      <div class="ds-sidebar">
-        <div class="ds-card">
-          <h4>Dataset</h4>
-          <select id="dsSelect"></select>
-          <input type="text" id="dsNewName" placeholder="New dataset name">
-          <input type="text" id="dsNewDesc" placeholder="Description (optional)">
-          <button class="primary" id="dsCreateBtn">+ Create Dataset</button>
-        </div>
-
-        <div class="ds-card">
-          <h4>YouTube Channel / Playlist</h4>
-          <input type="text" id="ytUrl" placeholder="https://www.youtube.com/@channel/videos">
-          <div class="opts-row">
-            <div>Max items
-              <input type="number" id="ytLimit" value="200" min="1" max="1000">
-            </div>
-            <div style="flex:0 0 auto; justify-content:flex-end">
-              <button id="ytFetchBtn">Fetch list</button>
-            </div>
-          </div>
-          <div id="ytStatus" style="font-size:12px;color:var(--text-muted)"></div>
-          <div id="ytResults" style="max-height:260px; overflow-y:auto; border:1px solid var(--border); border-radius:4px; display:none">
-            <table class="data-table" id="ytTable"></table>
-          </div>
-        </div>
-
-        <div class="ds-card">
-          <h4>Local Video Files</h4>
-          <textarea id="localPaths" placeholder="outputs/raw/myvideo.mp4"></textarea>
-        </div>
-
-        <div class="ds-card">
-          <h4>Download / Ingest</h4>
-          <div class="opts-row">
-            <div>Max height
-              <input type="number" id="optMaxHeight" value="720" step="60" min="0">
-            </div>
-          </div>
-          <button class="primary" id="downloadBtn">Download selected videos</button>
-        </div>
-      </div>
-
-      <div class="ds-main">
-        <div id="dsStats" class="stat-chips"></div>
-        <div class="panel-header">
-          <span id="dsTitle">No dataset selected</span>
-          <span style="display:flex;gap:8px">
-            <button class="mini-btn" id="dsClearJobsBtn">Clear Finished</button>
-            <button class="mini-btn danger" id="dsCancelAllBtn">Cancel All</button>
-            <button class="mini-btn" id="dsRunsBtn">Runs</button>
-            <button class="mini-btn" id="dsRefreshBtn">Refresh</button>
-          </span>
-        </div>
-        <div>
-          <table class="data-table" id="dsVideoTable"></table>
-        </div>
-        <div id="dsDetailError" style="font-size:12px;color:var(--channel)"></div>
-      </div>
-    </div>
-  </div>
-
-  <!-- Hidden Legacy Container: Runs View -->
-  <div class="view" id="view-runs" style="display:none">
-    <div class="datasets-layout">
-      <div class="ds-sidebar">
-        <div class="ds-card">
-          <h4>Dataset</h4>
-          <select id="runDsSelect"></select>
-        </div>
-
-        <div class="ds-card">
-          <h4>New Run</h4>
-          <div class="opts-row">
-            <div>Tracker
-              <select id="runTracker">
-                <option value="greedy" selected>greedy</option>
-                <option value="bytetrack">bytetrack</option>
-              </select>
-            </div>
-            <div>FPS <input type="number" id="runFps" value="1.0" step="0.5" min="0.1" max="8"></div>
-          </div>
-          <div class="opts-row">
-            <div>Device
-              <select id="runDevice">
-                <option value="auto" selected>auto</option>
-                <option value="cpu">cpu</option>
-                <option value="cuda">cuda</option>
-              </select>
-            </div>
-            <div>Rec batch <input type="number" id="runRecBatch" value="8" step="1" min="1" max="64"></div>
-          </div>
-          <label class="checkbox-row">
-            <input type="checkbox" id="runDedup"> Frame dedup
+          <label class="checkbox-field">
+            <input type="checkbox" id="enableAudioAlignToggle" checked>
+            <span>Audio alignment</span>
           </label>
-          <label class="checkbox-row">
-            <input type="checkbox" id="runForce"> Force re-run
+          <label class="checkbox-field">
+            <input type="checkbox" id="noCaptionFallbackToggle">
+            <span>No caption fallback</span>
           </label>
-          <button class="primary" id="runCreateBtn">+ Create run</button>
+        </div>
+      </section>
+
+      <section class="drawer-section">
+        <h3 class="drawer-subheading">Tracking and metadata</h3>
+        <div class="field-grid">
+          <div class="field-group">
+            <label for="titleInput">Track title</label>
+            <input type="text" id="titleInput" placeholder="Track title">
+          </div>
+          <div class="field-group">
+            <label for="artistInput">Artist</label>
+            <input type="text" id="artistInput" placeholder="Artist name">
+          </div>
+          <div class="field-group">
+            <label for="trackerSelect">Tracker</label>
+            <select id="trackerSelect">
+              <option value="bytetrack" selected>ByteTrack</option>
+              <option value="greedy">Greedy</option>
+            </select>
+          </div>
+          <div class="field-group">
+            <label for="fpsInput">Sampling FPS</label>
+            <input type="number" id="fpsInput" value="1.0" min="0.2" max="8.0" step="0.5">
+          </div>
+          <div class="field-group">
+            <label for="offsetMsInput">Sync offset (ms)</label>
+            <input type="number" id="offsetMsInput" value="0" step="50">
+          </div>
+          <div class="field-group">
+            <label for="correctMethodSelect">OCR correction</label>
+            <select id="correctMethodSelect">
+              <option value="consensus" selected>Consensus medoid</option>
+              <option value="dictionary">Dictionary and medoid</option>
+              <option value="none">None (raw OCR)</option>
+            </select>
+          </div>
         </div>
 
-        <div class="ds-card">
-          <h4>Run</h4>
-          <select id="runSelect"></select>
-          <div id="runMeta" style="font-size:11px;color:var(--text-muted)"></div>
-          <button class="primary" id="runQueueAllBtn">Queue all videos</button>
-          <button id="runQueueMissingBtn">Queue missing videos</button>
-          <button class="danger" id="runCancelAllBtn">Cancel all jobs</button>
-          <button class="danger" id="runDeleteBtn">Delete run</button>
-          <button id="runPromoteBtn">Promote labels to Ground Truth</button>
-          <button id="runEvalBtn">Eval this run</button>
+        <div class="checkbox-grid">
+          <label class="checkbox-field">
+            <input type="checkbox" id="refineTimingToggle">
+            <span>Refine visual timing</span>
+          </label>
+          <label class="checkbox-field">
+            <input type="checkbox" id="includeReviewToggle">
+            <span>Include review cues</span>
+          </label>
+          <label class="checkbox-field">
+            <input type="checkbox" id="forceRerunToggle" checked>
+            <span>Force re-run</span>
+          </label>
+          <label class="checkbox-field">
+            <input type="checkbox" id="enhancedLrcToggle">
+            <span>Enhanced word timing</span>
+          </label>
         </div>
-      </div>
+      </section>
 
-      <div class="ds-main">
-        <div id="runStats" class="stat-chips"></div>
-        <div class="panel-header">
-          <span id="runTitle">No run selected</span>
-          <span style="display:flex;gap:8px">
-            <button class="mini-btn danger" id="runTableDeleteBtn">Delete Run</button>
-            <button class="mini-btn danger" id="runTableCancelAllBtn">Cancel All</button>
-            <button class="mini-btn" id="runRefreshBtn">Refresh</button>
-          </span>
+      <section class="drawer-section">
+        <h3 class="drawer-subheading">Workspace scope</h3>
+        <div class="switch-row">
+          <label class="switch-field" for="showDatasetRunsToggle">
+            <input type="checkbox" id="showDatasetRunsToggle" role="switch">
+            <span id="datasetRunsLabel">Include dataset runs in switcher</span>
+          </label>
         </div>
-        <div>
-          <table class="data-table" id="runVideoTable"></table>
+        <div class="job-status-box" id="jobStatusBox" hidden>
+          <p class="job-status-title" id="jobStatusTitle">Job status</p>
+          <p class="job-status-detail" id="jobStatusDetail"></p>
         </div>
-        <div id="runDetailError" style="font-size:12px;color:var(--channel)"></div>
-      </div>
+      </section>
     </div>
-  </div>
 
-  <!-- Hidden Legacy Container: Eval View -->
-  <div class="view" id="view-eval" style="display:none">
-    <div class="eval-layout">
-      <div class="eval-toolbar">
-        <label style="color:var(--text-muted);font-size:12px" for="evalDatasetSelect">Dataset:</label>
-        <select id="evalDatasetSelect" style="min-width:220px"></select>
-        <label style="color:var(--text-muted);font-size:12px" for="evalRunSelect">Run:</label>
-        <select id="evalRunSelect" style="min-width:220px"></select>
-        <button class="primary" id="evalRunBtn">Run Evaluation</button>
-        <span id="evalStatus" style="font-size:12px;color:var(--text-muted)"></span>
-      </div>
-      <div id="evalContent"></div>
+    <div class="drawer-footer">
+      <button type="button" id="resetStudioBtn" class="control-btn">Reset workspace</button>
+      <button type="button" id="generateLrcBtn" class="btn-primary">Generate LRC</button>
     </div>
-  </div>
+  </aside>
 
-  <div id="toast">Label Saved Successfully!</div>
-
-  <script type="module" src="/js/main.js"></script>
+  <script type="module" src="/js/studio.js"></script>
 </body>
 </html>
