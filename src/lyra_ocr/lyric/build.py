@@ -90,7 +90,7 @@ from lyra_ocr.track import string_similarity
 
 logger = logging.getLogger(__name__)
 CAPTION_CACHE_TTL_SECONDS = 3600.0
-BUILD_CACHE_VERSION = 14
+BUILD_CACHE_VERSION = 15
 
 # Defaults for keys added to the config signature without a cache version change.
 _LEGACY_CACHE_CONFIG_DEFAULTS = {
@@ -1210,193 +1210,129 @@ def _select_best_ref_bundle_for_buckets(
     return best_bundle, best_cov
 
 
-def build_lrc_from_artifacts(
-    artifacts_dir: str | Path,
-    out_lrc: str | Path,
+def _try_load_cached_build(
+    art_path: Path,
+    out_path: Path,
+    cues_json_path: Path,
+    target_options: dict[str, Any],
     *,
-    video_path: str | Path | None = None,
-    include_review: bool = False,
-    correct_method: str = "dictionary",
-    refine: bool = False,
-    offset_ms: int = 0,
-    title: str | None = None,
-    artist: str | None = None,
-    force: bool = False,
-    correction_config: CorrectionConfig | None = None,
-    reference_text: str | None = None,
-    use_online_reference: bool = False,
-    no_caption_fallback: bool = False,
-    reference_config: ReferenceConfig | None = None,
-    source_url: str | None = None,
-    enhanced: bool | None = None,
-) -> dict[str, Any]:
-    art_path = Path(artifacts_dir)
-    out_path = Path(out_lrc)
-
-    correction_cfg = correction_config or CorrectionConfig(method=correct_method)
-    reference_cfg = reference_config or ReferenceConfig()
-    eff_enhanced = bool(reference_cfg.enhanced_lrc) if enhanced is None else bool(enhanced)
-    asr_digest = _asr_transcript_digest(art_path, enable_asr=bool(reference_cfg.enable_asr))
-    ref_cfg_cache = asdict(reference_cfg)
-    ref_cfg_cache.pop("enhanced_lrc", None)
-
-    target_options = {
-        "cache_version": BUILD_CACHE_VERSION,
-        "include_review": bool(include_review),
-        "correct_method": str(correct_method),
-        "refine": bool(refine),
-        "offset_ms": int(offset_ms),
-        "title": title or "",
-        "artist": artist or "",
-        # Gate/repair thresholds and ASR digest are part of the analysis cache
-        # signature; `enhanced` / `enhanced_lrc` are excluded so toggling export format re-exports.
-        "correction_config": asdict(correction_cfg),
-        "reference_config": ref_cfg_cache,
-        "source_url": source_url or "",
-        "reference": _reference_signature(
-            reference_text,
-            use_online_reference,
-            title,
-            artist,
-            no_caption_fallback,
-        ),
-        "no_caption_fallback": bool(no_caption_fallback),
-        "asr_transcript_sha1": asr_digest,
-    }
-
-    ref_cache = reference_cache_dir(art_path) if use_online_reference else None
-    cues_json_path = out_path.with_suffix(".cues.json")
-    if not force and out_path.exists() and cues_json_path.exists():
-        try:
-            cached_cues = json.loads(cues_json_path.read_text(encoding="utf-8"))
-            raw_cached_opts = cached_cues.get("options")
-            cached_opts: dict[str, Any] | None = None
-            if isinstance(raw_cached_opts, dict):
-                cached_opts = dict(raw_cached_opts)
-                cached_opts.pop("enhanced", None)
-                for key, defaults in _LEGACY_CACHE_CONFIG_DEFAULTS.items():
-                    cached_config = cached_opts.get(key)
-                    if isinstance(cached_config, dict):
-                        cached_opts[key] = defaults | cached_config
-                if isinstance(cached_opts.get("reference_config"), dict):
-                    cached_ref_cfg = dict(cached_opts["reference_config"])
-                    cached_ref_cfg.pop("enhanced_lrc", None)
-                    cached_opts["reference_config"] = cached_ref_cfg
-            is_valid = (cached_opts == target_options)
-            if video_path and cached_cues.get("video_path"):
-                if str(video_path) != str(cached_cues.get("video_path")):
-                    is_valid = False
-
-            cues_mtime = cues_json_path.stat().st_mtime
-            tracks_file = art_path / "tracks.json"
-            if tracks_file.exists() and tracks_file.stat().st_mtime > cues_mtime:
-                is_valid = False
-            labels_file = art_path / "labels.jsonl"
-            cached_had_labels = bool(cached_cues.get("has_labels", False))
-            current_has_labels = labels_file.is_file()
-            if cached_had_labels != current_has_labels:
-                is_valid = False
-            elif labels_file.exists() and labels_file.stat().st_mtime > cues_mtime:
-                is_valid = False
-
-            # If the user cleared reference_cache, do not silently reuse an LRC
-            # that was derived from the now-deleted provider result.
-            if (
-                is_valid
-                and use_online_reference
-                and ref_cache is not None
-                and not any(ref_cache.glob("*.json"))
-            ):
-                is_valid = False
-
-            if is_valid:
-                cached_enhanced = cached_cues.get("enhanced")
-                if cached_enhanced is None and isinstance(raw_cached_opts, dict):
-                    cached_enhanced = raw_cached_opts.get("enhanced")
-                if cached_enhanced is None and isinstance(raw_cached_opts, dict):
-                    cached_rc = raw_cached_opts.get("reference_config")
-                    if isinstance(cached_rc, dict):
-                        cached_enhanced = cached_rc.get("enhanced_lrc")
-                cached_enhanced_bool = bool(cached_enhanced) if cached_enhanced is not None else False
-                if cached_enhanced_bool != eff_enhanced:
-                    cached_pref_lang = str(cached_cues.get("preferred_lang") or "").strip()
-                    if (
-                        not cached_pref_lang
-                        and reference_cfg.vocal_lang
-                        and reference_cfg.vocal_lang.strip().lower() != "auto"
-                    ):
-                        cached_pref_lang = reference_cfg.vocal_lang.strip()
-                    return _reexport_cached_lrc(
-                        cached_cues,
-                        out_path,
-                        cues_json_path,
-                        eff_enhanced=eff_enhanced,
-                        preferred_lang=cached_pref_lang or "auto",
-                    )
-                return {
-                    "video_id": cached_cues.get("video_id", out_path.stem),
-                    "out_lrc": str(out_path),
-                    "out_cues_json": str(cues_json_path),
-                    "n_cues": len(cached_cues.get("cues", [])),
-                    "n_skipped": len(cached_cues.get("skipped", [])),
-                    "review_required": sum(1 for c in cached_cues.get("cues", []) if c.get("review_required")),
-                    "skipped": cached_cues.get("skipped", []),
-                    "video_path": cached_cues.get("video_path", ""),
-                    "n_reference_matches": cached_cues.get("n_reference_matches", 0),
-                    "n_reference_gap_fills": cached_cues.get("n_reference_gap_fills", 0),
-                    "reference_source": cached_cues.get("reference_source", ""),
-                    "reference_warnings": cached_cues.get("reference_warnings", []),
-                    "layers": cached_cues.get("layers", []),
-                    "primary_lang": cached_cues.get("primary_lang", ""),
-                    "cached": True,
-                }
-        except Exception:
-            pass
-
-    manifest, tracks, human_labels = load_artifacts(art_path)
-
-    if not tracks:
-        raise ValueError(
-            f"No tracks found in artifacts directory '{art_path}'. "
-            "Please run the Lyra OCR pipeline first or provide valid artifacts."
-        )
-
-    video_id = manifest.get("video_id") or art_path.name
-    eff_video_path = str(video_path) if video_path else (manifest.get("video_path") or "")
-    probe = manifest.get("probe") if isinstance(manifest.get("probe"), dict) else {}
+    video_path: str | Path | None,
+    use_online_reference: bool,
+    ref_cache: Path | None,
+    eff_enhanced: bool,
+    vocal_lang_opt: str,
+) -> dict[str, Any] | None:
+    """Return a cached build result (or re-export on enhanced toggle) when valid."""
+    if not (out_path.exists() and cues_json_path.exists()):
+        return None
     try:
-        duration_ms = int(float(probe.get("duration") or 0.0) * 1000)
-    except (TypeError, ValueError):
-        duration_ms = 0
-    frame_width = probe.get("width") or 1280
-    frame_height = probe.get("height") or 720
-    refresh_dict_tracks_layers(tracks, frame_width, frame_height, duration_ms)
+        cached_cues = json.loads(cues_json_path.read_text(encoding="utf-8"))
+        raw_cached_opts = cached_cues.get("options")
+        cached_opts: dict[str, Any] | None = None
+        if isinstance(raw_cached_opts, dict):
+            cached_opts = dict(raw_cached_opts)
+            cached_opts.pop("enhanced", None)
+            for key, defaults in _LEGACY_CACHE_CONFIG_DEFAULTS.items():
+                cached_config = cached_opts.get(key)
+                if isinstance(cached_config, dict):
+                    cached_opts[key] = defaults | cached_config
+            if isinstance(cached_opts.get("reference_config"), dict):
+                cached_ref_cfg = dict(cached_opts["reference_config"])
+                cached_ref_cfg.pop("enhanced_lrc", None)
+                cached_opts["reference_config"] = cached_ref_cfg
+        is_valid = (cached_opts == target_options)
+        if video_path and cached_cues.get("video_path"):
+            if str(video_path) != str(cached_cues.get("video_path")):
+                is_valid = False
 
-    tracker_raw = manifest.get("tracker")
-    tracker_name = tracker_raw.get("name", "bytetrack") if isinstance(tracker_raw, dict) else (tracker_raw or "bytetrack")
+        cues_mtime = cues_json_path.stat().st_mtime
+        tracks_file = art_path / "tracks.json"
+        if tracks_file.exists() and tracks_file.stat().st_mtime > cues_mtime:
+            is_valid = False
+        labels_file = art_path / "labels.jsonl"
+        cached_had_labels = bool(cached_cues.get("has_labels", False))
+        current_has_labels = labels_file.is_file()
+        if cached_had_labels != current_has_labels:
+            is_valid = False
+        elif labels_file.exists() and labels_file.stat().st_mtime > cues_mtime:
+            is_valid = False
 
-    meta = manifest.get("metadata") if isinstance(manifest.get("metadata"), dict) else {}
-    m_channel = str(meta.get("channel", "") or manifest.get("channel", "") or "")
-    m_title = title if title is not None else (meta.get("title") or "")
-    if artist is not None and str(artist).strip():
-        m_artist = str(artist).strip()
-    elif meta.get("artist") and str(meta.get("artist")).strip():
-        m_artist = str(meta.get("artist")).strip()
-    else:
-        # Do not blindly copy channel into artist unless parsed from "Artist - Title" in video title
-        parsed_q = parse_reference_query(m_title, channel="")
-        m_artist = parsed_q.artist if parsed_q.artist else ""
+        # If the user cleared reference_cache, do not silently reuse an LRC
+        # that was derived from the now-deleted provider result.
+        if (
+            is_valid
+            and use_online_reference
+            and ref_cache is not None
+            and not any(ref_cache.glob("*.json"))
+        ):
+            is_valid = False
 
-    metadata = LrcMetadata(
-        title=m_title or "",
-        artist=m_artist or "",
-        offset_ms=offset_ms,
-    )
+        if not is_valid:
+            return None
 
-    # 1. Preliminary OCR lines and language tags from tracks (acyclic input to audio LID and reference ranking)
-    prelim_pairs, tracks_langs = _extract_preliminary_ocr_lines_and_langs(tracks, human_labels)
+        cached_enhanced = cached_cues.get("enhanced")
+        if cached_enhanced is None and isinstance(raw_cached_opts, dict):
+            cached_enhanced = raw_cached_opts.get("enhanced")
+        if cached_enhanced is None and isinstance(raw_cached_opts, dict):
+            cached_rc = raw_cached_opts.get("reference_config")
+            if isinstance(cached_rc, dict):
+                cached_enhanced = cached_rc.get("enhanced_lrc")
+        cached_enhanced_bool = bool(cached_enhanced) if cached_enhanced is not None else False
+        if cached_enhanced_bool != eff_enhanced:
+            cached_pref_lang = str(cached_cues.get("preferred_lang") or "").strip()
+            if (
+                not cached_pref_lang
+                and vocal_lang_opt
+                and vocal_lang_opt.strip().lower() != "auto"
+            ):
+                cached_pref_lang = vocal_lang_opt.strip()
+            return _reexport_cached_lrc(
+                cached_cues,
+                out_path,
+                cues_json_path,
+                eff_enhanced=eff_enhanced,
+                preferred_lang=cached_pref_lang or "auto",
+            )
+        return {
+            "video_id": cached_cues.get("video_id", out_path.stem),
+            "out_lrc": str(out_path),
+            "out_cues_json": str(cues_json_path),
+            "n_cues": len(cached_cues.get("cues", [])),
+            "n_skipped": len(cached_cues.get("skipped", [])),
+            "review_required": sum(1 for c in cached_cues.get("cues", []) if c.get("review_required")),
+            "skipped": cached_cues.get("skipped", []),
+            "video_path": cached_cues.get("video_path", ""),
+            "n_reference_matches": cached_cues.get("n_reference_matches", 0),
+            "n_reference_gap_fills": cached_cues.get("n_reference_gap_fills", 0),
+            "reference_source": cached_cues.get("reference_source", ""),
+            "reference_warnings": cached_cues.get("reference_warnings", []),
+            "layers": cached_cues.get("layers", []),
+            "primary_lang": cached_cues.get("primary_lang", ""),
+            "cached": True,
+        }
+    except Exception:
+        return None
 
-    # 2. Decoupled VAD/ASR audio extraction, vocal profile, and sung-language resolution
+
+def _prepare_audio_and_events(
+    art_path: Path,
+    eff_video_path: str,
+    manifest: dict[str, Any],
+    tracks: list[dict[str, Any]],
+    human_labels: dict[str, dict[str, Any]],
+    prelim_pairs: list[tuple[str, str]],
+    tracks_langs: list[str],
+    *,
+    meta: dict[str, Any],
+    m_title: str,
+    m_artist: str,
+    m_channel: str,
+    frame_width: int,
+    frame_height: int,
+    duration_ms: int,
+    reference_cfg: ReferenceConfig,
+) -> tuple[Any, Any, str | None, str | None, np.ndarray | None, int, Any, str | None, list[tuple[str, str]]]:
+    """Extract VAD/ASR audio, verify lockstep multilingual events, and resolve sung vocal language."""
     vad_audio = None
     asr_audio = None
     vad_source: str | None = None
@@ -1436,7 +1372,7 @@ def build_lrc_from_artifacts(
         sample_fps = 0.0
     sample_interval_ms = int(1000 / max(0.1, sample_fps)) if sample_fps > 0 else 1000
 
-    # 2b. Position-invariant multilingual lockstep verification (rescues left/right/mid/harmony lyrics)
+    # Position-invariant multilingual lockstep verification (rescues left/right/mid/harmony lyrics)
     event_verif = verify_multilingual_lyric_events(
         tracks,
         frame_width=frame_width,
@@ -1449,8 +1385,10 @@ def build_lrc_from_artifacts(
         channel=m_channel,
         sample_interval_ms=sample_interval_ms,
     )
+    updated_pairs = list(prelim_pairs)
+    updated_langs = list(tracks_langs)
     if event_verif.verified_track_ids:
-        existing_pairs = set(prelim_pairs)
+        existing_pairs = set(updated_pairs)
         for tr in tracks:
             if not isinstance(tr, dict):
                 continue
@@ -1469,20 +1407,53 @@ def build_lrc_from_artifacts(
             )
             for txt in texts:
                 if txt and (t_lang, txt) not in existing_pairs:
-                    prelim_pairs.append((t_lang, txt))
+                    updated_pairs.append((t_lang, txt))
                     existing_pairs.add((t_lang, txt))
                     if t_lang and t_lang != "und":
-                        tracks_langs.append(t_lang)
+                        updated_langs.append(t_lang)
 
     vocal_lang = resolve_vocal_language(
-        tracks_langs,
+        updated_langs,
         explicit_lang=reference_cfg.vocal_lang,
         audio_16k=asr_audio if reference_cfg.enable_asr else None,
         vocal_profile=vocal_profile,
         metadata=meta,
         detected_audio_lang=cached_asr_lang,
     )
+    return (
+        vad_audio,
+        asr_audio,
+        vad_source,
+        asr_source,
+        vocal_profile,
+        sample_interval_ms,
+        event_verif,
+        vocal_lang,
+        updated_pairs,
+    )
 
+
+def _load_reference_candidates(
+    art_path: Path,
+    video_id: str,
+    manifest: dict[str, Any],
+    prelim_pairs: list[tuple[str, str]],
+    vocal_lang: str | None,
+    *,
+    m_title: str,
+    m_artist: str,
+    m_channel: str,
+    duration_ms: int,
+    title: str | None,
+    artist: str | None,
+    reference_text: str | None,
+    use_online_reference: bool,
+    no_caption_fallback: bool,
+    source_url: str | None,
+    ref_cache: Path | None,
+    reference_cfg: ReferenceConfig,
+) -> tuple[list[ReferenceBundle], list[str], str, list[str], ReferenceBundle | None]:
+    """Resolve manual, LRCLIB, or cached YouTube caption reference candidates and preselect primary."""
     ocr_buckets = _group_ocr_lines_by_lang(prelim_pairs)
     eligible_buckets = _eligible_ocr_buckets(ocr_buckets)
     ref_ocr_lines = _pick_fetch_ocr_lines(
@@ -1602,107 +1573,33 @@ def build_lrc_from_artifacts(
             or best_pre_cov >= reference_cfg.min_whole_song_ocr_coverage
         ):
             primary_ref_bundle = best_pre
-    select_ref_lines = [l.text for l in primary_ref_bundle.lines] if primary_ref_bundle else None
-    select_ref_source = (
-        (primary_ref_bundle.source or ("lrclib" if select_ref_lines else ""))
-        if primary_ref_bundle
-        else ""
-    )
+    return ref_candidates, reference_lines, reference_source, reference_warnings, primary_ref_bundle
 
-    # 3. Cue selection (disables SymSpell on primary sung lang; preserves ocr_confidence=None)
-    cues, skipped = select_cues(
-        tracks,
-        human_labels,
-        include_review=include_review,
-        video_id=video_id,
-        correct_method=correct_method,
-        frame_width=frame_width,
-        frame_height=frame_height,
-        sample_interval_ms=sample_interval_ms,
-        config=correction_cfg,
-        reference_lines=select_ref_lines,
-        reference_bundle=primary_ref_bundle,
-        reference_source=select_ref_source,
-        reference_config=reference_cfg,
-        vocal_lang=vocal_lang,
-        verified_lockstep_track_ids=event_verif.verified_track_ids,
-        track_lang_overrides=event_verif.lang_overrides,
-    )
 
-    for cue in cues:
-        if cue.timing_source == "ocr":
-            cue.timing = {
-                "ocr_ms": cue.start_ms,
-                "ocr_end_ms": cue.end_ms,
-                "sample_interval_ms": sample_interval_ms,
-            }
-
-    if refine:
-        try:
-            from lyra_ocr.lyric.timing import refine_timings
-            cues = refine_timings(cues, eff_video_path, manifest, str(art_path), enabled=True)
-        except Exception as e:
-            logger.warning("Refine timings failed, falling back to coarse: %s", e)
-
-    # 4. ASR transcription (only when enable_asr=True) and decoupled audio_evidence gate
-    asr_transcript = None
-    if reference_cfg.enable_asr:
-        cached_asr_path = art_path / "asr_transcript.json"
-        if asr_audio is not None:
-            try:
-                asr_transcript = transcribe_audio_words(
-                    asr_audio,
-                    cache_dir=art_path,
-                    language=vocal_lang,
-                    audio_source_label=asr_source or "",
-                )
-            except Exception as exc:
-                logger.warning("Word-level ASR failed for %s: %s", eff_video_path, exc)
-        elif cached_asr_path.is_file():
-            asr_transcript = load_asr_transcript(cached_asr_path, expected_language=vocal_lang)
-
-    cues = filter_boundary_unvoiced_and_distractor_cues(
-        cues,
-        skipped,
-        duration_ms=duration_ms,
-        title=m_title,
-        artist=m_artist,
-        channel=m_channel,
-        asr_transcript=asr_transcript,
-        vocal_profile=vocal_profile,
-        include_review=include_review,
-    )
-    cues = _evaluate_audio_evidence_and_gate(
-        cues,
-        skipped,
-        vocal_profile=vocal_profile,
-        asr_transcript=asr_transcript,
-        include_review=include_review,
-    )
-    # Language-scoped ASR text/word ops require a resolved vocal_lang; keep full
-    # asr_transcript strictly for language-agnostic vocal/boundary gating above.
-    asr_for_lang_ops = asr_transcript if vocal_lang is not None else None
-
-    # Consolidate same-language spatial layers BEFORE reference alignment when multiple
-    # spatial layers share a language (e.g. left-aligned Verse 1 + centered Verse 2 +
-    # harmonies), so whole-song reference coverage and gap filling see one unified stream.
-    did_pre_consolidate = False
-    if cues:
-        lids_by_lang: dict[str, set[Any]] = defaultdict(set)
-        for c in cues:
-            if c.layer_id is not None and c.lang and c.lang != "und":
-                lids_by_lang[c.lang].add(c.layer_id)
-        if any(len(lids) >= 2 for lids in lids_by_lang.values()):
-            cues = consolidate_language_layers(cues, asr_transcript=asr_for_lang_ops)
-            did_pre_consolidate = True
-
-    # 5. Reference alignment (top-K ranking + rollback; ASR text replacement opt-in & sung-lang gated)
+def _align_layers_with_references(
+    cues: list[LyricCue],
+    ref_candidates: list[ReferenceBundle],
+    reference_lines: list[str],
+    reference_source: str,
+    reference_warnings: list[str],
+    *,
+    vocal_lang: str | None,
+    asr_transcript: ASRTranscript | None,
+    asr_for_lang_ops: ASRTranscript | None,
+    vocal_profile: np.ndarray | None,
+    duration_ms: int,
+    sample_interval_ms: int,
+    reference_cfg: ReferenceConfig,
+) -> tuple[list[LyricCue], str, int, int, list[str], list[str]]:
+    """Run Step 5 per-layer pre-dedupe, reference selection, synced/plain alignment, and gap fill."""
     n_reference_matches = 0
     n_reference_gap_fills = 0
+    out_warnings = list(reference_warnings)
     ref_bundle_warnings: list[str] = []
+    candidates = list(ref_candidates)
 
-    if cues and not ref_candidates and reference_lines:
-        ref_candidates = [
+    if cues and not candidates and reference_lines:
+        candidates = [
             ReferenceBundle(
                 lines=[ReferenceLine(text=t) for t in reference_lines],
                 source=reference_source,
@@ -1710,150 +1607,197 @@ def build_lrc_from_artifacts(
             )
         ]
 
-    if cues and (ref_candidates or (asr_transcript is not None and reference_cfg.enable_asr_text_replacement)):
-        layer_groups: dict[Any, list[LyricCue]] = defaultdict(list)
-        for c in cues:
-            layer_groups[c.layer_id].append(c)
-        grp_cfg = DEFAULT_GROUPING_THRESHOLDS
-        eff_fade_gap = (
-            max(grp_cfg.fade_max_gap_ms, int(round(sample_interval_ms * 1.25)))
-            if sample_interval_ms > 0
-            else grp_cfg.fade_max_gap_ms
-        )
-        max_flicker_gap = max(grp_cfg.merge_overlap_gap_ms, eff_fade_gap)
-        for lid in list(layer_groups.keys()):
-            layer_groups[lid] = sorted(
-                _merge_duplicate_cues_pass(
-                    layer_groups[lid],
-                    asr_for_lang_ops,
-                    grp_cfg,
-                    sample_interval_ms=sample_interval_ms,
-                    max_gap_ms=max_flicker_gap,
-                ),
-                key=lambda c: (c.start_ms, c.end_ms),
-            )
+    if not (cues and (candidates or (asr_transcript is not None and reference_cfg.enable_asr_text_replacement))):
+        return cues, reference_source, n_reference_matches, n_reference_gap_fills, out_warnings, ref_bundle_warnings
 
-        norm_vocal = (vocal_lang or "").strip().lower()
-        ordered_layer_ids = sorted(
-            layer_groups.keys(),
-            key=lambda lid: (
-                0
-                if (norm_vocal and (vote_layer_lang([c.lang for c in layer_groups[lid] if c.lang]) or "").lower() == norm_vocal)
-                else 1,
-                -len(layer_groups[lid]),
+    layer_groups: dict[Any, list[LyricCue]] = defaultdict(list)
+    for c in cues:
+        layer_groups[c.layer_id].append(c)
+    grp_cfg = DEFAULT_GROUPING_THRESHOLDS
+    eff_fade_gap = (
+        max(grp_cfg.fade_max_gap_ms, int(round(sample_interval_ms * 1.25)))
+        if sample_interval_ms > 0
+        else grp_cfg.fade_max_gap_ms
+    )
+    max_flicker_gap = max(grp_cfg.merge_overlap_gap_ms, eff_fade_gap)
+    for lid in list(layer_groups.keys()):
+        layer_groups[lid] = sorted(
+            _merge_duplicate_cues_pass(
+                layer_groups[lid],
+                asr_for_lang_ops,
+                grp_cfg,
+                sample_interval_ms=sample_interval_ms,
+                max_gap_ms=max_flicker_gap,
             ),
-        )
-        primary_layer_cues = _select_primary_layer_cues(
-            [c for lc in layer_groups.values() for c in lc],
-            vocal_lang,
+            key=lambda c: (c.start_ms, c.end_ms),
         )
 
-        processed_cues: list[LyricCue] = []
-        for layer_id in ordered_layer_ids:
-            layer_cues = layer_groups[layer_id]
-            layer_lang = vote_layer_lang([c.lang for c in layer_cues if c.lang])
-            layer_ref_candidates: list[ReferenceBundle] = []
-            for cand in ref_candidates:
-                selected = select_reference_lines(
-                    cand,
-                    layer_lang,
-                    repair_romaji=reference_cfg.repair_romaji,
-                )
-                if selected and selected.lines:
-                    layer_ref_candidates.append(selected)
+    norm_vocal = (vocal_lang or "").strip().lower()
+    ordered_layer_ids = sorted(
+        layer_groups.keys(),
+        key=lambda lid: (
+            0
+            if (norm_vocal and (vote_layer_lang([c.lang for c in layer_groups[lid] if c.lang]) or "").lower() == norm_vocal)
+            else 1,
+            -len(layer_groups[lid]),
+        ),
+    )
+    primary_layer_cues = _select_primary_layer_cues(
+        [c for lc in layer_groups.values() for c in lc],
+        vocal_lang,
+    )
 
-            if (
-                not layer_ref_candidates
-                and asr_transcript is not None
-                and reference_cfg.enable_asr_text_replacement
-                and is_asr_compatible_layer(layer_lang, vocal_lang)
+    processed_cues: list[LyricCue] = []
+    for layer_id in ordered_layer_ids:
+        layer_cues = layer_groups[layer_id]
+        layer_lang = vote_layer_lang([c.lang for c in layer_cues if c.lang])
+        layer_ref_candidates: list[ReferenceBundle] = []
+        for cand in candidates:
+            selected = select_reference_lines(
+                cand,
+                layer_lang,
+                repair_romaji=reference_cfg.repair_romaji,
+            )
+            if selected and selected.lines:
+                layer_ref_candidates.append(selected)
+
+        if (
+            not layer_ref_candidates
+            and asr_transcript is not None
+            and reference_cfg.enable_asr_text_replacement
+            and is_asr_compatible_layer(layer_lang, vocal_lang)
+        ):
+            asr_ref = asr_to_reference_bundle(asr_transcript, target_lang=layer_lang)
+            if asr_ref and asr_ref.lines:
+                layer_ref_candidates = [asr_ref]
+
+        if layer_ref_candidates:
+            best_bundle, best_cov = select_best_ref_bundle(
+                [c.text for c in layer_cues], layer_ref_candidates
+            )
+            is_manual_bundle = best_bundle is not None and best_bundle.source == "manual"
+            if best_bundle is not None and (
+                is_manual_bundle or best_cov >= reference_cfg.min_whole_song_ocr_coverage
             ):
-                asr_ref = asr_to_reference_bundle(asr_transcript, target_lang=layer_lang)
-                if asr_ref and asr_ref.lines:
-                    layer_ref_candidates = [asr_ref]
+                layer_ref_source = best_bundle.source or reference_source
+                ref_bundle_warnings.extend(best_bundle.warnings)
+                layer_changed = False
+                if best_bundle.synced:
+                    align_res = align_reference(
+                        layer_cues,
+                        best_bundle,
+                        source=layer_ref_source,
+                        config=reference_cfg,
+                    )
+                    n_reference_matches += int(align_res.replaced_count)
+                    if not reference_source and align_res.replaced_count:
+                        reference_source = layer_ref_source
+                    layer_cues, overlap_warnings = reconcile_reference_overlaps(
+                        layer_cues,
+                        best_bundle,
+                        matched_pairs=align_res.matched_pairs,
+                        config=reference_cfg,
+                    )
+                    layer_cues, gap_res = fill_reference_gaps(
+                        layer_cues,
+                        best_bundle,
+                        config=reference_cfg,
+                        source=layer_ref_source,
+                        duration_ms=duration_ms,
+                        matched_pairs=align_res.matched_pairs,
+                        vocal_profile=vocal_profile,
+                    )
+                    n_reference_gap_fills += int(gap_res.n_filled)
+                    if not reference_source and gap_res.n_filled:
+                        reference_source = layer_ref_source
+                    out_warnings.extend(overlap_warnings)
+                    out_warnings.extend(gap_res.warnings)
+                    layer_changed = bool(align_res.replaced_count or gap_res.n_filled)
+                else:
+                    other_layer_cues = [
+                        c for other_lid, lc in layer_groups.items() if other_lid != layer_id for c in lc
+                    ]
+                    prev_len = len(layer_cues)
+                    layer_cues, align_res = align_and_fill_plain_reference(
+                        layer_cues,
+                        [best_bundle],
+                        other_layer_cues=other_layer_cues or None,
+                        asr_transcript=asr_for_lang_ops,
+                        vocal_profile=vocal_profile,
+                        vocal_lang=vocal_lang,
+                        config=reference_cfg,
+                    )
+                    filled_delta = max(0, len(layer_cues) - prev_len)
+                    n_reference_matches += int(align_res.replaced_count)
+                    n_reference_gap_fills += filled_delta
+                    if not reference_source and (align_res.replaced_count or filled_delta):
+                        reference_source = layer_ref_source
+                    layer_changed = bool(align_res.replaced_count or filled_delta)
 
-            if layer_ref_candidates:
-                best_bundle, best_cov = select_best_ref_bundle(
-                    [c.text for c in layer_cues], layer_ref_candidates
-                )
-                is_manual_bundle = best_bundle is not None and best_bundle.source == "manual"
-                if best_bundle is not None and (
-                    is_manual_bundle or best_cov >= reference_cfg.min_whole_song_ocr_coverage
-                ):
-                    layer_ref_source = best_bundle.source or reference_source
-                    ref_bundle_warnings.extend(best_bundle.warnings)
-                    if best_bundle.synced:
-                        align_res = align_reference(
-                            layer_cues,
-                            best_bundle,
-                            source=layer_ref_source,
-                            config=reference_cfg,
-                        )
-                        n_reference_matches += int(align_res.replaced_count)
-                        if not reference_source and align_res.replaced_count:
-                            reference_source = layer_ref_source
-                        layer_cues, overlap_warnings = reconcile_reference_overlaps(
-                            layer_cues,
-                            best_bundle,
-                            matched_pairs=align_res.matched_pairs,
-                            config=reference_cfg,
-                        )
-                        layer_cues, gap_res = fill_reference_gaps(
-                            layer_cues,
-                            best_bundle,
-                            config=reference_cfg,
-                            source=layer_ref_source,
-                            duration_ms=duration_ms,
-                            matched_pairs=align_res.matched_pairs,
-                            vocal_profile=vocal_profile,
-                        )
-                        n_reference_gap_fills += int(gap_res.n_filled)
-                        if not reference_source and gap_res.n_filled:
-                            reference_source = layer_ref_source
-                        reference_warnings.extend(overlap_warnings)
-                        reference_warnings.extend(gap_res.warnings)
-                    else:
-                        other_layer_cues = [
-                            c for other_lid, lc in layer_groups.items() if other_lid != layer_id for c in lc
-                        ]
-                        prev_len = len(layer_cues)
-                        layer_cues, align_res = align_and_fill_plain_reference(
-                            layer_cues,
-                            [best_bundle],
-                            other_layer_cues=other_layer_cues or None,
-                            asr_transcript=asr_for_lang_ops,
-                            vocal_profile=vocal_profile,
-                            vocal_lang=vocal_lang,
-                            config=reference_cfg,
-                        )
-                        filled_delta = max(0, len(layer_cues) - prev_len)
-                        n_reference_matches += int(align_res.replaced_count)
-                        n_reference_gap_fills += filled_delta
-                        if not reference_source and (align_res.replaced_count or filled_delta):
-                            reference_source = layer_ref_source
+                for gc in layer_cues:
+                    if gc.layer_id is None and layer_id is not None:
+                        gc.layer_id = layer_id
+                    if not gc.lang or gc.lang == "und":
+                        gc.lang = layer_lang
 
-                    for gc in layer_cues:
-                        if gc.layer_id is None and layer_id is not None:
-                            gc.layer_id = layer_id
-                        if not gc.lang or gc.lang == "und":
-                            gc.lang = layer_lang
-
+                if layer_changed:
                     layer_cues = dedupe_and_group(
                         layer_cues,
                         asr_transcript=asr_for_lang_ops,
                         primary_layer_cues=primary_layer_cues,
                         sample_interval_ms=sample_interval_ms,
                     )
-                    layer_groups[layer_id] = layer_cues
-                elif best_bundle is not None and not is_manual_bundle:
-                    if "reference_low_ocr_coverage" not in reference_warnings:
-                        reference_warnings.append("reference_low_ocr_coverage")
+                layer_groups[layer_id] = layer_cues
+            elif best_bundle is not None and not is_manual_bundle:
+                if "reference_low_ocr_coverage" not in out_warnings:
+                    out_warnings.append("reference_low_ocr_coverage")
 
-            processed_cues.extend(layer_cues)
+        processed_cues.extend(layer_cues)
 
-        cues = processed_cues
+    return (
+        processed_cues,
+        reference_source,
+        n_reference_matches,
+        n_reference_gap_fills,
+        out_warnings,
+        ref_bundle_warnings,
+    )
 
-    # 6. Consolidate layers (if not already pre-consolidated), primary-guided wrap grouping, sharing, audit
+
+def _cue_group_signature(
+    cues: list[LyricCue],
+) -> list[tuple[int, int, int, str, Any, str, float]]:
+    return sorted(
+        (id(c), c.start_ms, c.end_ms, c.text, c.layer_id, c.lang, c.y_center)
+        for c in cues
+    )
+
+
+def _refine_and_sync_cues(
+    cues: list[LyricCue],
+    tracks: list[dict[str, Any]],
+    skipped: list[dict[str, Any]],
+    *,
+    did_pre_consolidate: bool,
+    vocal_lang: str | None,
+    asr_transcript: ASRTranscript | None,
+    asr_for_lang_ops: ASRTranscript | None,
+    vocal_profile: np.ndarray | None,
+    vad_audio: Any,
+    asr_audio: Any,
+    vad_source: str | None,
+    duration_ms: int,
+    frame_width: int,
+    frame_height: int,
+    m_title: str,
+    m_artist: str,
+    m_channel: str,
+    sample_interval_ms: int,
+    include_review: bool,
+    correction_cfg: CorrectionConfig,
+    reference_cfg: ReferenceConfig,
+) -> tuple[list[LyricCue], list[str]]:
+    """Run Step 6 consolidation/grouping/sharing/audit/ASR-align/forced-align and parallel sync."""
     if not did_pre_consolidate:
         primary_layer_cues = _select_primary_layer_cues(cues, vocal_lang)
         if primary_layer_cues is not None:
@@ -1863,14 +1807,24 @@ def build_lrc_from_artifacts(
                 primary_layer_cues=primary_layer_cues,
                 sample_interval_ms=sample_interval_ms,
             )
+        pre_consol_sig = _cue_group_signature(cues)
         cues = consolidate_language_layers(cues, asr_transcript=asr_for_lang_ops)
-    primary_layer_cues = _select_primary_layer_cues(cues, vocal_lang)
-    cues = dedupe_and_group(
-        cues,
-        asr_transcript=asr_for_lang_ops,
-        primary_layer_cues=primary_layer_cues,
-        sample_interval_ms=sample_interval_ms,
-    )
+        need_post_dedupe = (
+            primary_layer_cues is None or _cue_group_signature(cues) != pre_consol_sig
+        )
+    else:
+        need_post_dedupe = True
+
+    if need_post_dedupe:
+        primary_layer_cues = _select_primary_layer_cues(cues, vocal_lang)
+        cues = dedupe_and_group(
+            cues,
+            asr_transcript=asr_for_lang_ops,
+            primary_layer_cues=primary_layer_cues,
+            sample_interval_ms=sample_interval_ms,
+        )
+
+    pre_share_len = len(cues)
     cues = share_solitary_cross_layer_cues(
         cues,
         vocal_profile=vocal_profile,
@@ -1878,17 +1832,19 @@ def build_lrc_from_artifacts(
         artist=m_artist,
         channel=m_channel,
     )
-    cues = filter_boundary_unvoiced_and_distractor_cues(
-        cues,
-        skipped,
-        duration_ms=duration_ms,
-        title=m_title,
-        artist=m_artist,
-        channel=m_channel,
-        asr_transcript=asr_transcript,
-        vocal_profile=vocal_profile,
-        include_review=include_review,
-    )
+    if len(cues) != pre_share_len:
+        cues = filter_boundary_unvoiced_and_distractor_cues(
+            cues,
+            skipped,
+            duration_ms=duration_ms,
+            title=m_title,
+            artist=m_artist,
+            channel=m_channel,
+            asr_transcript=asr_transcript,
+            vocal_profile=vocal_profile,
+            include_review=include_review,
+        )
+
     cues, audit_warnings = audit_and_recover_missing_lyrics(
         cues,
         tracks,
@@ -1901,7 +1857,6 @@ def build_lrc_from_artifacts(
         include_review=include_review,
         duration_ms=duration_ms,
     )
-    reference_warnings.extend(audit_warnings)
 
     if asr_transcript is not None and reference_cfg.enable_asr:
         asr_target_cues = [
@@ -1945,11 +1900,34 @@ def build_lrc_from_artifacts(
         except Exception as exc:
             logger.warning("Forced alignment failed: %s", exc)
 
-    if not n_reference_matches and not n_reference_gap_fills:
-        reference_source = ""
-
-    # 7. Synchronize 1-to-1 parallel cue timestamps across layers, export LRC, and save .cues.json
     cues = synchronize_parallel_layer_timestamps(cues, preferred_lang=vocal_lang)
+    return cues, audit_warnings
+
+
+def _export_lrc_and_cues(
+    out_path: Path,
+    cues_json_path: Path,
+    art_path: Path,
+    cues: list[LyricCue],
+    metadata: LrcMetadata,
+    *,
+    video_id: str,
+    eff_video_path: str,
+    duration_ms: int,
+    tracker_name: str,
+    skipped: list[dict[str, Any]],
+    target_options: dict[str, Any],
+    reference_source: str,
+    n_reference_matches: int,
+    n_reference_gap_fills: int,
+    reference_warnings: list[str],
+    ref_bundle_warnings: list[str],
+    primary_ref_bundle: ReferenceBundle | None,
+    eff_enhanced: bool,
+    vocal_lang: str | None,
+    enable_asr: bool,
+) -> dict[str, Any]:
+    """Export per-layer LRC files, record count parity warnings, and write .cues.json."""
     eff_preferred_lang = vocal_lang or "auto"
     export_res = write_lrc_layers(
         out_path,
@@ -1963,6 +1941,7 @@ def build_lrc_from_artifacts(
     layers_meta = export_res.get("layers", [])
     primary_lang = export_res.get("primary", {}).get("lang", "")
 
+    ref_warnings = list(reference_warnings)
     if len(layers_meta) >= 2:
         layer_counts = {
             str(lm.get("lang") or lm.get("layer_id")): int(lm.get("n_cues", 0))
@@ -1971,18 +1950,16 @@ def build_lrc_from_artifacts(
         }
         if len(layer_counts) >= 2 and len(set(layer_counts.values())) > 1:
             summary = ", ".join(f"{k}={v}" for k, v in layer_counts.items())
-            reference_warnings.append(f"layer_cue_count_mismatch: {summary}")
+            ref_warnings.append(f"layer_cue_count_mismatch: {summary}")
 
-    ref_warnings = list(reference_warnings)
     if ref_bundle_warnings:
         ref_warnings.extend(ref_bundle_warnings)
     elif primary_ref_bundle is not None:
         ref_warnings.extend(primary_ref_bundle.warnings)
 
     target_options["asr_transcript_sha1"] = _asr_transcript_digest(
-        art_path, enable_asr=bool(reference_cfg.enable_asr)
+        art_path, enable_asr=enable_asr
     )
-    cues_json_path = out_path.with_suffix(".cues.json")
     write_cues_json(
         cues_json_path,
         exported_cues,
@@ -2021,6 +1998,252 @@ def build_lrc_from_artifacts(
         "primary_lang": primary_lang,
         "cached": False,
     }
+
+
+def _run_asr_and_gates(
+    art_path: Path,
+    eff_video_path: str,
+    cues: list[LyricCue],
+    skipped: list[dict[str, Any]],
+    *,
+    asr_audio: Any,
+    asr_source: str | None,
+    vocal_lang: str | None,
+    vocal_profile: np.ndarray | None,
+    duration_ms: int,
+    m_title: str,
+    m_artist: str,
+    m_channel: str,
+    include_review: bool,
+    reference_cfg: ReferenceConfig,
+) -> tuple[list[LyricCue], ASRTranscript | None, ASRTranscript | None, bool]:
+    """Run Step 4 ASR transcription, boundary/audio-evidence gates, and optional pre-ref consolidation."""
+    asr_transcript = None
+    if reference_cfg.enable_asr:
+        cached_asr_path = art_path / "asr_transcript.json"
+        if asr_audio is not None:
+            try:
+                asr_transcript = transcribe_audio_words(
+                    asr_audio,
+                    cache_dir=art_path,
+                    language=vocal_lang,
+                    audio_source_label=asr_source or "",
+                )
+            except Exception as exc:
+                logger.warning("Word-level ASR failed for %s: %s", eff_video_path, exc)
+        elif cached_asr_path.is_file():
+            asr_transcript = load_asr_transcript(cached_asr_path, expected_language=vocal_lang)
+
+    cues = filter_boundary_unvoiced_and_distractor_cues(
+        cues, skipped, duration_ms=duration_ms, title=m_title, artist=m_artist, channel=m_channel,
+        asr_transcript=asr_transcript, vocal_profile=vocal_profile, include_review=include_review,
+    )
+    cues = _evaluate_audio_evidence_and_gate(
+        cues, skipped, vocal_profile=vocal_profile, asr_transcript=asr_transcript, include_review=include_review,
+    )
+    # Language-scoped ASR text/word ops require a resolved vocal_lang; keep full
+    # asr_transcript strictly for language-agnostic vocal/boundary gating above.
+    asr_for_lang_ops = asr_transcript if vocal_lang is not None else None
+
+    did_pre_consolidate = False
+    if cues:
+        lids_by_lang: dict[str, set[Any]] = defaultdict(set)
+        for c in cues:
+            if c.layer_id is not None and c.lang and c.lang != "und":
+                lids_by_lang[c.lang].add(c.layer_id)
+        if any(len(lids) >= 2 for lids in lids_by_lang.values()):
+            cues = consolidate_language_layers(cues, asr_transcript=asr_for_lang_ops)
+            did_pre_consolidate = True
+    return cues, asr_transcript, asr_for_lang_ops, did_pre_consolidate
+
+
+def build_lrc_from_artifacts(
+    artifacts_dir: str | Path,
+    out_lrc: str | Path,
+    *,
+    video_path: str | Path | None = None,
+    include_review: bool = False,
+    correct_method: str = "dictionary",
+    refine: bool = False,
+    offset_ms: int = 0,
+    title: str | None = None,
+    artist: str | None = None,
+    force: bool = False,
+    correction_config: CorrectionConfig | None = None,
+    reference_text: str | None = None,
+    use_online_reference: bool = False,
+    no_caption_fallback: bool = False,
+    reference_config: ReferenceConfig | None = None,
+    source_url: str | None = None,
+    enhanced: bool | None = None,
+) -> dict[str, Any]:
+    art_path = Path(artifacts_dir)
+    out_path = Path(out_lrc)
+    correction_cfg = correction_config or CorrectionConfig(method=correct_method)
+    reference_cfg = reference_config or ReferenceConfig()
+    eff_enhanced = bool(reference_cfg.enhanced_lrc) if enhanced is None else bool(enhanced)
+    ref_cfg_cache = asdict(reference_cfg)
+    ref_cfg_cache.pop("enhanced_lrc", None)
+
+    target_options = {
+        "cache_version": BUILD_CACHE_VERSION,
+        "include_review": bool(include_review),
+        "correct_method": str(correct_method),
+        "refine": bool(refine),
+        "offset_ms": int(offset_ms),
+        "title": title or "",
+        "artist": artist or "",
+        # Gate/repair thresholds and ASR digest are part of the analysis cache
+        # signature; `enhanced` / `enhanced_lrc` are excluded so toggling export format re-exports.
+        "correction_config": asdict(correction_cfg),
+        "reference_config": ref_cfg_cache,
+        "source_url": source_url or "",
+        "reference": _reference_signature(
+            reference_text,
+            use_online_reference,
+            title,
+            artist,
+            no_caption_fallback,
+        ),
+        "no_caption_fallback": bool(no_caption_fallback),
+        "asr_transcript_sha1": _asr_transcript_digest(
+            art_path, enable_asr=bool(reference_cfg.enable_asr)
+        ),
+    }
+
+    ref_cache = reference_cache_dir(art_path) if use_online_reference else None
+    cues_json_path = out_path.with_suffix(".cues.json")
+    if not force:
+        cached = _try_load_cached_build(
+            art_path, out_path, cues_json_path, target_options,
+            video_path=video_path, use_online_reference=use_online_reference,
+            ref_cache=ref_cache, eff_enhanced=eff_enhanced, vocal_lang_opt=reference_cfg.vocal_lang,
+        )
+        if cached is not None:
+            return cached
+
+    manifest, tracks, human_labels = load_artifacts(art_path)
+    if not tracks:
+        raise ValueError(
+            f"No tracks found in artifacts directory '{art_path}'. "
+            "Please run the Lyra OCR pipeline first or provide valid artifacts."
+        )
+
+    video_id = manifest.get("video_id") or art_path.name
+    eff_video_path = str(video_path) if video_path else (manifest.get("video_path") or "")
+    probe = manifest.get("probe") if isinstance(manifest.get("probe"), dict) else {}
+    try:
+        duration_ms = int(float(probe.get("duration") or 0.0) * 1000)
+    except (TypeError, ValueError):
+        duration_ms = 0
+    frame_width = probe.get("width") or 1280
+    frame_height = probe.get("height") or 720
+    refresh_dict_tracks_layers(tracks, frame_width, frame_height, duration_ms)
+
+    tracker_raw = manifest.get("tracker")
+    tracker_name = tracker_raw.get("name", "bytetrack") if isinstance(tracker_raw, dict) else (tracker_raw or "bytetrack")
+    meta = manifest.get("metadata") if isinstance(manifest.get("metadata"), dict) else {}
+    m_channel = str(meta.get("channel", "") or manifest.get("channel", "") or "")
+    m_title = title if title is not None else (meta.get("title") or "")
+    if artist is not None and str(artist).strip():
+        m_artist = str(artist).strip()
+    elif meta.get("artist") and str(meta.get("artist")).strip():
+        m_artist = str(meta.get("artist")).strip()
+    else:
+        # Do not blindly copy channel into artist unless parsed from "Artist - Title" in video title
+        parsed_q = parse_reference_query(m_title, channel="")
+        m_artist = parsed_q.artist if parsed_q.artist else ""
+    metadata = LrcMetadata(title=m_title or "", artist=m_artist or "", offset_ms=offset_ms)
+
+    # 1-2. Preliminary OCR lines, decoupled VAD/ASR audio extraction, lockstep verification, vocal LID
+    prelim_pairs, tracks_langs = _extract_preliminary_ocr_lines_and_langs(tracks, human_labels)
+    (
+        vad_audio, asr_audio, vad_source, asr_source, vocal_profile,
+        sample_interval_ms, event_verif, vocal_lang, prelim_pairs,
+    ) = _prepare_audio_and_events(
+        art_path, eff_video_path, manifest, tracks, human_labels, prelim_pairs, tracks_langs,
+        meta=meta, m_title=m_title, m_artist=m_artist, m_channel=m_channel,
+        frame_width=frame_width, frame_height=frame_height, duration_ms=duration_ms,
+        reference_cfg=reference_cfg,
+    )
+
+    ref_candidates, reference_lines, reference_source, reference_warnings, primary_ref_bundle = (
+        _load_reference_candidates(
+            art_path, video_id, manifest, prelim_pairs, vocal_lang,
+            m_title=m_title, m_artist=m_artist, m_channel=m_channel, duration_ms=duration_ms,
+            title=title, artist=artist, reference_text=reference_text,
+            use_online_reference=use_online_reference, no_caption_fallback=no_caption_fallback,
+            source_url=source_url, ref_cache=ref_cache, reference_cfg=reference_cfg,
+        )
+    )
+    select_ref_lines = [l.text for l in primary_ref_bundle.lines] if primary_ref_bundle else None
+    select_ref_source = (
+        (primary_ref_bundle.source or ("lrclib" if select_ref_lines else ""))
+        if primary_ref_bundle
+        else ""
+    )
+
+    # 3. Cue selection and optional visual timing refinement
+    cues, skipped = select_cues(
+        tracks, human_labels, include_review=include_review, video_id=video_id,
+        correct_method=correct_method, frame_width=frame_width, frame_height=frame_height,
+        sample_interval_ms=sample_interval_ms, config=correction_cfg,
+        reference_lines=select_ref_lines, reference_bundle=primary_ref_bundle,
+        reference_source=select_ref_source, reference_config=reference_cfg,
+        vocal_lang=vocal_lang, verified_lockstep_track_ids=event_verif.verified_track_ids,
+        track_lang_overrides=event_verif.lang_overrides,
+    )
+    for cue in cues:
+        if cue.timing_source == "ocr":
+            cue.timing = {"ocr_ms": cue.start_ms, "ocr_end_ms": cue.end_ms, "sample_interval_ms": sample_interval_ms}
+    if refine:
+        try:
+            from lyra_ocr.lyric.timing import refine_timings
+            cues = refine_timings(cues, eff_video_path, manifest, str(art_path), enabled=True)
+        except Exception as e:
+            logger.warning("Refine timings failed, falling back to coarse: %s", e)
+
+    # 4. ASR transcription, boundary/audio-evidence gates, and optional pre-reference consolidation
+    cues, asr_transcript, asr_for_lang_ops, did_pre_consolidate = _run_asr_and_gates(
+        art_path, eff_video_path, cues, skipped,
+        asr_audio=asr_audio, asr_source=asr_source, vocal_lang=vocal_lang, vocal_profile=vocal_profile,
+        duration_ms=duration_ms, m_title=m_title, m_artist=m_artist, m_channel=m_channel,
+        include_review=include_review, reference_cfg=reference_cfg,
+    )
+
+    # 5. Per-layer reference alignment
+    cues, reference_source, n_reference_matches, n_reference_gap_fills, reference_warnings, ref_bundle_warnings = (
+        _align_layers_with_references(
+            cues, ref_candidates, reference_lines, reference_source, reference_warnings,
+            vocal_lang=vocal_lang, asr_transcript=asr_transcript, asr_for_lang_ops=asr_for_lang_ops,
+            vocal_profile=vocal_profile, duration_ms=duration_ms, sample_interval_ms=sample_interval_ms,
+            reference_cfg=reference_cfg,
+        )
+    )
+    if not n_reference_matches and not n_reference_gap_fills:
+        reference_source = ""
+
+    # 6. Consolidation, grouping, sharing, audit, ASR word alignment, forced alignment, parallel sync
+    cues, audit_warnings = _refine_and_sync_cues(
+        cues, tracks, skipped, did_pre_consolidate=did_pre_consolidate, vocal_lang=vocal_lang,
+        asr_transcript=asr_transcript, asr_for_lang_ops=asr_for_lang_ops, vocal_profile=vocal_profile,
+        vad_audio=vad_audio, asr_audio=asr_audio, vad_source=vad_source, duration_ms=duration_ms,
+        frame_width=frame_width, frame_height=frame_height, m_title=m_title, m_artist=m_artist,
+        m_channel=m_channel, sample_interval_ms=sample_interval_ms, include_review=include_review,
+        correction_cfg=correction_cfg, reference_cfg=reference_cfg,
+    )
+    reference_warnings.extend(audit_warnings)
+
+    # 7. Export LRC layers and .cues.json
+    return _export_lrc_and_cues(
+        out_path, cues_json_path, art_path, cues, metadata,
+        video_id=video_id, eff_video_path=eff_video_path, duration_ms=duration_ms,
+        tracker_name=tracker_name, skipped=skipped, target_options=target_options,
+        reference_source=reference_source, n_reference_matches=n_reference_matches,
+        n_reference_gap_fills=n_reference_gap_fills, reference_warnings=reference_warnings,
+        ref_bundle_warnings=ref_bundle_warnings, primary_ref_bundle=primary_ref_bundle,
+        eff_enhanced=eff_enhanced, vocal_lang=vocal_lang, enable_asr=bool(reference_cfg.enable_asr),
+    )
 
 
 def build_lrc_from_video(

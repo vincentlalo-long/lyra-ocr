@@ -4269,3 +4269,151 @@ def test_pick_fetch_ocr_lines_ignores_stray_ja_latn_on_dominant_es_song():
 
     assert _pick_fetch_ocr_lines(buckets, None, repair_romaji=True) == es_lines
     assert _pick_fetch_ocr_lines(buckets, "es", repair_romaji=True) == es_lines
+
+
+def test_build_cache_version_and_stage_helpers_exist():
+    from lyra_ocr.lyric import build as build_mod
+
+    assert build_mod.BUILD_CACHE_VERSION >= 15
+    assert callable(build_mod._load_reference_candidates)
+    assert callable(build_mod._align_layers_with_references)
+    assert callable(build_mod._refine_and_sync_cues)
+
+
+def test_build_lrc_skips_redundant_dedupe_and_boundary_filter_when_unchanged(tmp_path: Path):
+    from lyra_ocr.lyric import build as build_mod
+    from lyra_ocr.lyric import grouping as real_grouping
+
+    artifacts_dir = tmp_path / "art_no_redundant_passes"
+    artifacts_dir.mkdir()
+    (artifacts_dir / "manifest.json").write_text(
+        json.dumps({"video_id": "nrp", "probe": {"duration": 60.0, "width": 1280, "height": 720}}),
+        encoding="utf-8",
+    )
+    ja_lines = [
+        "夜空の星を見上げて",
+        "風が頬を撫でてゆく",
+        "遠い記憶が蘇る",
+        "夢の続きを追いかけ",
+        "明日へ向かう旅路",
+        "君の声が響いてる",
+    ]
+    en_lines = [
+        "Looking up at stars tonight",
+        "Breeze is brushing past my face",
+        "Distant memories return",
+        "Chasing dreams beyond the sky",
+        "Walking down tomorrow road",
+        "Your voice echoes in my heart",
+    ]
+    tracks = []
+    for i in range(6):
+        s, e = (i + 1) * 6000, (i + 1) * 6000 + 3000
+        tracks.append({
+            "track_id": 10 + i,
+            "start_ms": s,
+            "end_ms": e,
+            "label": "lyric",
+            "decision": "accept",
+            "confidence": 0.96,
+            "bbox": [300, 500, 980, 540],
+            "features": {"dominant_text": ja_lines[i], "layer_id": 1, "lang": "ja", "mean_centroid": [0.5, 0.72]},
+            "segments": [{"segment_id": 0, "start_ms": s, "end_ms": e, "text": ja_lines[i], "confidence": 0.96}],
+        })
+        tracks.append({
+            "track_id": 20 + i,
+            "start_ms": s,
+            "end_ms": e,
+            "label": "lyric",
+            "decision": "accept",
+            "confidence": 0.96,
+            "bbox": [300, 600, 980, 640],
+            "features": {"dominant_text": en_lines[i], "layer_id": 2, "lang": "en", "mean_centroid": [0.5, 0.86]},
+            "segments": [{"segment_id": 0, "start_ms": s, "end_ms": e, "text": en_lines[i], "confidence": 0.96}],
+        })
+    (artifacts_dir / "tracks.json").write_text(json.dumps({"tracks": tracks}), encoding="utf-8")
+
+    real_boundary = build_mod.filter_boundary_unvoiced_and_distractor_cues
+    dedupe_calls = 0
+    boundary_calls = 0
+
+    def spy_dedupe(cues_in, **kwargs):
+        nonlocal dedupe_calls
+        dedupe_calls += 1
+        return real_grouping.dedupe_and_group(cues_in, **kwargs)
+
+    def spy_boundary(cues_in, skipped, **kwargs):
+        nonlocal boundary_calls
+        boundary_calls += 1
+        return real_boundary(cues_in, skipped, **kwargs)
+
+    with (
+        patch("lyra_ocr.lyric.build.dedupe_and_group", side_effect=spy_dedupe),
+        patch("lyra_ocr.lyric.build.filter_boundary_unvoiced_and_distractor_cues", side_effect=spy_boundary),
+    ):
+        res = build_lrc_from_artifacts(artifacts_dir, tmp_path / "nrp.lrc", force=True)
+
+    counts = {layer["lang"]: layer["n_cues"] for layer in res["layers"]}
+    assert counts == {"ja": 6, "en": 6}
+    assert res["n_cues"] == 12
+    assert dedupe_calls == 1
+    assert boundary_calls == 1
+
+
+def test_build_lrc_skips_inner_ref_dedupe_when_no_matches_or_fills(tmp_path: Path):
+    from lyra_ocr.lyric import grouping as real_grouping
+
+    artifacts_dir = tmp_path / "art_no_ref_change"
+    artifacts_dir.mkdir()
+    (artifacts_dir / "manifest.json").write_text(
+        json.dumps({"video_id": "nrc", "probe": {"duration": 30.0, "width": 1280, "height": 720}}),
+        encoding="utf-8",
+    )
+    tracks = {
+        "tracks": [
+            {
+                "track_id": 1,
+                "start_ms": 5000,
+                "end_ms": 8000,
+                "label": "lyric",
+                "decision": "accept",
+                "confidence": 0.96,
+                "bbox": [300, 600, 980, 640],
+                "features": {"dominant_text": "Silver raindrops on glass", "layer_id": 1, "lang": "en", "mean_centroid": [0.5, 0.85]},
+                "segments": [{"segment_id": 0, "start_ms": 5000, "end_ms": 8000, "text": "Silver raindrops on glass", "confidence": 0.96}],
+            },
+            {
+                "track_id": 2,
+                "start_ms": 12000,
+                "end_ms": 15000,
+                "label": "lyric",
+                "decision": "accept",
+                "confidence": 0.96,
+                "bbox": [300, 600, 980, 640],
+                "features": {"dominant_text": "Lanterns drift across harbor", "layer_id": 1, "lang": "en", "mean_centroid": [0.5, 0.85]},
+                "segments": [{"segment_id": 0, "start_ms": 12000, "end_ms": 15000, "text": "Lanterns drift across harbor", "confidence": 0.96}],
+            },
+        ]
+    }
+    (artifacts_dir / "tracks.json").write_text(json.dumps(tracks), encoding="utf-8")
+
+    unrelated_ref = "[00:05.00]Completely unrelated banana symphony\n[00:12.00]Quantum potato marching parade\n"
+    dedupe_calls = 0
+
+    def spy_dedupe(cues_in, **kwargs):
+        nonlocal dedupe_calls
+        dedupe_calls += 1
+        return real_grouping.dedupe_and_group(cues_in, **kwargs)
+
+    with patch("lyra_ocr.lyric.build.dedupe_and_group", side_effect=spy_dedupe):
+        res = build_lrc_from_artifacts(
+            artifacts_dir,
+            tmp_path / "nrc.lrc",
+            reference_text=unrelated_ref,
+            force=True,
+        )
+
+    assert res["n_reference_matches"] == 0
+    assert res["n_reference_gap_fills"] == 0
+    assert res["n_cues"] == 2
+    assert dedupe_calls == 1
