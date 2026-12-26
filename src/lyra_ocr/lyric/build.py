@@ -2363,7 +2363,7 @@ def build_lrc_from_artifacts(
             or vlm_report.strip_result.n_review_rescued > 0
         ):
             if use_ml_structured:
-                ml_layer_summary = refresh_dict_tracks_ml_layers(
+                ml_layers = refresh_dict_tracks_layers_ml(
                     tracks,
                     frame_width,
                     frame_height,
@@ -2371,13 +2371,24 @@ def build_lrc_from_artifacts(
                     sample_interval_ms=init_sample_interval_ms,
                     artifact_dir=art_path,
                 )
-                color_by_track = {
-                    str(t.get("track_id")): tuple(t["features"]["color_lab"])
-                    for t in tracks
-                    if isinstance(t.get("features"), dict)
-                    and isinstance(t["features"].get("color_lab"), (list, tuple))
-                    and len(t["features"]["color_lab"]) >= 3
+                prev_reclassified = ml_layer_summary.get("n_tracks_reclassified", 0)
+                ml_layer_summary = {
+                    "total_layers": len(ml_layers),
+                    "lyric_layers": sum(1 for l in ml_layers if l.kind == "lyric"),
+                    "overlay_layers": sum(1 for l in ml_layers if l.kind == "overlay"),
+                    "sparse_layers": sum(1 for l in ml_layers if l.kind == "sparse"),
+                    "lyric_langs": [l.lang for l in ml_layers if l.kind == "lyric"],
+                    "n_tracks_reclassified": prev_reclassified,
                 }
+                color_by_track = {}
+                for tr in tracks:
+                    if not isinstance(tr, dict):
+                        continue
+                    feats = tr.get("features") or {}
+                    clab = feats.get("color_lab") if isinstance(feats, dict) else None
+                    tid = tr.get("track_id")
+                    if tid is not None and isinstance(clab, (list, tuple)) and len(clab) == 3:
+                        color_by_track[tid] = (float(clab[0]), float(clab[1]), float(clab[2]))
             else:
                 refresh_dict_tracks_layers(
                     tracks,

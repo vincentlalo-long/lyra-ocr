@@ -372,6 +372,8 @@ def run_lrc(args: argparse.Namespace) -> int:
 
         artist_arg = getattr(args, "artist", None) or None
         enhanced_arg = bool(getattr(args, "enhanced", False))
+        use_ml_structured = bool(getattr(args, "ml_structured", False))
+        use_vlm_hybrid = bool(getattr(args, "vlm_assist", False))
         ocr_only = bool(getattr(args, "ocr_only", False))
         use_online_reference = not ocr_only and bool(getattr(args, "use_reference", False))
         reference_config = ReferenceConfig(
@@ -396,6 +398,8 @@ def run_lrc(args: argparse.Namespace) -> int:
                 no_caption_fallback=bool(getattr(args, "no_caption_fallback", False)),
                 reference_config=reference_config,
                 enhanced=enhanced_arg,
+                use_ml_structured=use_ml_structured,
+                use_vlm_hybrid=use_vlm_hybrid,
             )
         else:
             result = build_lrc_from_video(
@@ -422,6 +426,8 @@ def run_lrc(args: argparse.Namespace) -> int:
                 no_caption_fallback=bool(getattr(args, "no_caption_fallback", False)),
                 reference_config=reference_config,
                 enhanced=enhanced_arg,
+                use_ml_structured=use_ml_structured,
+                use_vlm_hybrid=use_vlm_hybrid,
             )
 
         n_cues = result["n_cues"]
@@ -610,6 +616,8 @@ def main(argv: list[str] | None = None) -> int:
     p_lrc.add_argument("--audio-align", action=argparse.BooleanOptionalAction, default=True, help="Enable audio alignment (default: enabled)")
     p_lrc.add_argument("--vocal-lang", metavar="CODE", default="auto", help="Sung language code, or auto (default: auto)")
     p_lrc.add_argument("--enhanced", action="store_true", default=False, help="Export enhanced LRC with word-level timestamps")
+    p_lrc.add_argument("--ml-structured", action="store_true", default=False, help="Use scale-invariant em+CIELAB HDBSCAN layers and HiGHS Min-Cost Multicut grouping")
+    p_lrc.add_argument("--vlm-assist", action="store_true", default=False, help="Enable event-triggered Gemini VLM layout profiling and OCRAssistor-guarded strip repair")
     p_lrc.add_argument("--force", action="store_true", help="Force rerun even if artifacts exist")
 
     args = parser.parse_args(argv)

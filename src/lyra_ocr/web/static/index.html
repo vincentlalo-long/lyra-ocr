@@ -259,11 +259,23 @@
       </section>
 
       <section class="drawer-section">
-        <h3 class="drawer-subheading">Reference alignment</h3>
+        <h3 class="drawer-subheading">Reference and AI engines</h3>
         <div class="switch-row">
           <label class="switch-field" for="useReferenceToggle">
-            <input type="checkbox" id="useReferenceToggle" role="switch">
+            <input type="checkbox" id="useReferenceToggle" role="switch" checked>
             <span>Auto reference (LRCLIB and captions)</span>
+          </label>
+        </div>
+        <div class="switch-row">
+          <label class="switch-field" for="useMlStructuredToggle">
+            <input type="checkbox" id="useMlStructuredToggle" role="switch" checked>
+            <span>ML structured engine (HDBSCAN and Multicut)</span>
+          </label>
+        </div>
+        <div class="switch-row">
+          <label class="switch-field" for="useVlmHybridToggle">
+            <input type="checkbox" id="useVlmHybridToggle" role="switch" checked>
+            <span>VLM hybrid assist (Gemini Flash Lite)</span>
           </label>
         </div>
         <div class="field-grid">

@@ -103,6 +103,8 @@ class LrcAPIMixin:
         use_reference = bool(payload.get("use_reference", False))
         no_caption_fallback = bool(payload.get("no_caption_fallback", False))
         enhanced = bool(payload.get("enhanced", False))
+        use_ml_structured = bool(payload.get("use_ml_structured", False))
+        use_vlm_hybrid = bool(payload.get("use_vlm_hybrid", False))
         reference_config = ReferenceConfig(
             enable_asr=enable_asr,
             enable_audio_align=enable_audio_align,
@@ -154,6 +156,8 @@ class LrcAPIMixin:
                     reference_config=reference_config,
                     source_url=source_url or None,
                     enhanced=enhanced,
+                    use_ml_structured=use_ml_structured,
+                    use_vlm_hybrid=use_vlm_hybrid,
                 )
             # Case 2: Build from video path or URL
             elif video_path:
@@ -204,6 +208,8 @@ class LrcAPIMixin:
                     reference_config=reference_config,
                     source_url=source_url or None,
                     enhanced=enhanced,
+                    use_ml_structured=use_ml_structured,
+                    use_vlm_hybrid=use_vlm_hybrid,
                 )
             else:
                 self._send_error("Either 'video_path' or 'artifact_dir' is required", 400)
@@ -248,6 +254,8 @@ class LrcAPIMixin:
                 "primary_lang": primary_lang,
                 "cached": bool(result.get("cached", False)),
                 "skipped": result.get("skipped", []),
+                "ml_structured_metrics": result.get("ml_structured_metrics"),
+                "vlm_hybrid": result.get("vlm_hybrid"),
             })
 
         except Exception as exc:
