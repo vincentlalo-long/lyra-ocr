@@ -43,7 +43,10 @@ from lyra_ocr.config import (
 )
 from lyra_ocr.lang import detect_line_lang, get_language_profile, vote_layer_lang
 from lyra_ocr.layers import refresh_dict_tracks_layers
-from lyra_ocr.ml_layers import refresh_dict_tracks_layers_ml
+from lyra_ocr.ml_layers import (
+    reclassify_dict_tracks_after_ml_layers,
+    refresh_dict_tracks_layers_ml,
+)
 from lyra_ocr.lyric.event_graph import verify_multilingual_lyric_events
 from lyra_ocr.lyric.export import write_cues_json, write_lrc_layers
 from lyra_ocr.lyric.grouping import (
@@ -2312,6 +2315,25 @@ def build_lrc_from_artifacts(
         parsed_q = parse_reference_query(m_title, channel="")
         m_artist = parsed_q.artist if parsed_q.artist else ""
     metadata = LrcMetadata(title=m_title or "", artist=m_artist or "", offset_ms=offset_ms)
+
+    if use_ml_structured:
+        reclassify_meta = dict(meta)
+        if m_title:
+            reclassify_meta["title"] = m_title
+        if m_artist:
+            reclassify_meta["artist"] = m_artist
+        if m_channel:
+            reclassify_meta["channel"] = m_channel
+        n_reclassified = reclassify_dict_tracks_after_ml_layers(
+            tracks,
+            metadata=reclassify_meta,
+            video_duration_ms=duration_ms,
+            frame_width=frame_width,
+            frame_height=frame_height,
+            sample_interval_ms=init_sample_interval_ms,
+            human_labels=human_labels,
+        )
+        ml_layer_summary["n_tracks_reclassified"] = n_reclassified
 
     # 1-2. Preliminary OCR lines, decoupled VAD/ASR audio extraction, lockstep verification, vocal LID
     prelim_pairs, tracks_langs = _extract_preliminary_ocr_lines_and_langs(tracks, human_labels)

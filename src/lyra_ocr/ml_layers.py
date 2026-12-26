@@ -25,7 +25,11 @@ import cv2
 import numpy as np
 from sklearn.cluster import HDBSCAN
 
-from lyra_ocr.classify import is_credit_or_staff_text
+from lyra_ocr.classify import (
+    classify_track,
+    is_credit_or_staff_text,
+    strip_trailing_staff_credit,
+)
 from lyra_ocr.config import DEFAULT_LAYER_DISCOVERY_THRESHOLDS, LayerDiscoveryThresholds
 from lyra_ocr.lang import detect_line_lang, predict_layer_lang, vote_layer_lang
 from lyra_ocr.layers import (
@@ -90,9 +94,10 @@ class MLLayerConfig:
     credit_wall_cluster_min_rows: int = 5
     credit_wall_cluster_min_span_em: float = 5.0
     credit_wall_cluster_min_track_frac: float = 0.45
+    sparse_giant_scale_ratio: float = 2.40
     companion_dy_em_min: float = 0.70
-    companion_dy_em_max: float = 3.80
-    companion_edge_diff_em_max: float = 2.80
+    companion_dy_em_max: float = 2.30
+    companion_edge_diff_em_max: float = 2.50
 
 
 DEFAULT_ML_LAYER_CONFIG = MLLayerConfig()
@@ -527,10 +532,18 @@ def compute_pairwise_distance_matrix(
             if temp_ov_ratio > cfg.temporal_overlap_repulsion_ratio:
                 iou = bbox_iou(a["bbox_px"], b["bbox_px"]) if (a["has_bbox"] and b["has_bbox"]) else 0.0
                 tsim = string_similarity(a["text"], b["text"]) if (a["text"] and b["text"]) else 0.0
+                # Same-baseline, same-color, same-script tracks overlapping >=50% horizontally
+                # occupy the exact same text slot (e.g. a karaoke wipe-out tail overlapping the
+                # last frame of its parent line) and must not tear the layer apart.
                 same_line_dup = (
                     dy_em <= cfg.same_baseline_dy_em
                     and d_color == 0.0
-                    and (iou >= 0.30 or (x_ov_ratio > 0.0 and tsim >= 0.70))
+                    and not diff_script
+                    and (
+                        iou >= 0.30
+                        or x_ov_ratio >= 0.50
+                        or (x_ov_ratio > 0.0 and tsim >= 0.70)
+                    )
                 )
                 if not same_line_dup:
                     d_val += cfg.must_not_link_penalty
@@ -1043,6 +1056,25 @@ def discover_layers_ml(
                     t.features["layer_kind"] = "overlay"
                     t.features["is_credit_wall"] = True
 
+    # Typographic scale-outlier isolation: a tiny sparse cluster (1-3 tracks) whose font
+    # height is >= sparse_giant_scale_ratio (2.4x) larger than the video's confirmed lyric
+    # layers is giant scene/signage/UI graphic text (e.g. phone banners, title splashes), not a subtitle.
+    confirmed_lyric_hs = [
+        m["med_h_px"]
+        for m in cluster_meta
+        if m["layer"].kind == "lyric" and m["med_h_px"] > 0.0
+    ]
+    if confirmed_lyric_hs:
+        ref_lyric_h_px = float(statistics.median(confirmed_lyric_hs))
+        for m in cluster_meta:
+            if (
+                m["layer"].kind == "sparse"
+                and m["med_h_px"] >= mcfg.sparse_giant_scale_ratio * ref_lyric_h_px
+            ):
+                m["layer"].kind = "overlay"
+                for t in m["tracks"]:
+                    t.features["layer_kind"] = "overlay"
+
     # Rescue sparse companion multi-line wrap bands using em-normalized spacing & 3-edge alignment.
     lyric_metas = [m for m in cluster_meta if m["layer"].kind == "lyric"]
     for s_meta in cluster_meta:
@@ -1127,6 +1159,128 @@ def discover_layers_ml(
     return layers
 
 
+def reclassify_dict_tracks_after_ml_layers(
+    tracks: list[dict[str, Any]],
+    *,
+    metadata: dict[str, Any] | None = None,
+    video_duration_ms: int = 0,
+    frame_width: int = 1280,
+    frame_height: int = 720,
+    sample_interval_ms: int = 0,
+    human_labels: Mapping[str, dict[str, Any]] | None = None,
+) -> int:
+    """Re-evaluate track classification in-place using freshly discovered ML layer metadata.
+
+    Ensures stale ``label`` / ``decision`` / ``qa_flags`` stored in ``tracks.json`` from an
+    earlier legacy run do not override fresh HDBSCAN ``overlay`` / ``sparse`` / ``lyric``
+    layer assignments. Tracks with explicit human labels are never altered.
+
+    Returns the number of tracks whose ``(label, decision)`` changed.
+    """
+    if not tracks:
+        return 0
+
+    h_labels = human_labels or {}
+    pairs: list[tuple[dict[str, Any], TextTrack]] = []
+    for idx, d in enumerate(tracks):
+        if not isinstance(d, dict):
+            continue
+        features = d.get("features") if isinstance(d.get("features"), dict) else {}
+        raw_bbox = d.get("bbox")
+        bbox = (
+            [int(x) for x in raw_bbox[:4]]
+            if isinstance(raw_bbox, list) and len(raw_bbox) >= 4
+            else [0, 0, 0, 0]
+        )
+        segments: list[TextSegment] = []
+        for s_idx, seg in enumerate(d.get("segments") or []):
+            if not isinstance(seg, dict):
+                continue
+            segments.append(
+                TextSegment(
+                    segment_id=int(seg.get("segment_id") if seg.get("segment_id") is not None else s_idx),
+                    start_ms=int(seg.get("start_ms") or d.get("start_ms") or 0),
+                    end_ms=int(seg.get("end_ms") or d.get("end_ms") or 0),
+                    text=str(seg.get("text") or ""),
+                    confidence=float(seg.get("confidence") or 0.0),
+                    num_occurrences=int(seg.get("num_occurrences") or 1),
+                )
+            )
+        occurrences: list[DetectionOccurrence] = []
+        for occ in d.get("occurrences") or []:
+            if not isinstance(occ, dict):
+                continue
+            occ_bbox = occ.get("bbox")
+            clean_bb = (
+                [int(x) for x in occ_bbox[:4]]
+                if isinstance(occ_bbox, list) and len(occ_bbox) >= 4
+                else bbox
+            )
+            occ_txt = str(occ.get("text_norm") or occ.get("text_raw") or "")
+            occurrences.append(
+                DetectionOccurrence(
+                    frame_id=int(occ.get("frame_id") or 0),
+                    timestamp_ms=int(occ.get("timestamp_ms") or 0),
+                    polygon=occ.get("polygon") or [],
+                    bbox=clean_bb,
+                    text_raw=str(occ.get("text_raw") or occ_txt),
+                    text_norm=occ_txt,
+                    confidence=float(occ.get("confidence") or 0.0),
+                    model_id=str(occ.get("model_id") or ""),
+                    script=str(occ.get("script") or ""),
+                )
+            )
+        tid = d.get("track_id") if d.get("track_id") is not None else idx
+        proxy_features = dict(features)
+        # Mirror select_cues' confirmed-lyric trailing CJK credit stripping so a long
+        # Latin/Romaji lyric with an accidentally joined trailing CJK credit is not rejected.
+        if proxy_features.get("layer_kind") == "lyric":
+            raw_dom = str(proxy_features.get("dominant_text") or "")
+            cleaned_dom = strip_trailing_staff_credit(raw_dom, min_latin_chars=15)
+            if cleaned_dom != raw_dom.strip():
+                proxy_features["dominant_text"] = cleaned_dom
+                for seg_obj in segments:
+                    seg_obj.text = strip_trailing_staff_credit(seg_obj.text, min_latin_chars=15)
+        proxy = TextTrack(
+            track_id=tid,
+            start_ms=int(d.get("start_ms") or 0),
+            end_ms=int(d.get("end_ms") or 0),
+            bbox=bbox,
+            occurrences=occurrences,
+            segments=segments,
+            features=proxy_features,
+        )
+        pairs.append((d, proxy))
+
+    all_proxies = [p for _, p in pairs]
+    n_changed = 0
+    for d, proxy in pairs:
+        tid_str = str(d.get("track_id", ""))
+        h = h_labels.get(tid_str)
+        if isinstance(h, dict) and (h.get("human_label") or h.get("human_decision")):
+            continue
+
+        res = classify_track(
+            proxy,
+            metadata=metadata,
+            video_duration_ms=video_duration_ms,
+            frame_width=frame_width,
+            frame_height=frame_height,
+            sample_interval_ms=sample_interval_ms,
+            all_tracks=all_proxies,
+        )
+        prev = (d.get("label"), d.get("decision"))
+        d["label"] = res.label
+        d["decision"] = res.decision
+        d["confidence"] = round(float(res.confidence), 4)
+        d["reason"] = res.reason
+        d["qa_flags"] = list(res.qa_flags)
+        if (res.label, res.decision) != prev:
+            n_changed += 1
+
+    return n_changed
+
+
 def refresh_dict_tracks_layers_ml(
     tracks: list[dict[str, Any]],
     frame_w: int = 1280,
@@ -1207,6 +1361,16 @@ def refresh_dict_tracks_layers_ml(
             )
 
         tid = d.get("track_id") if d.get("track_id") is not None else idx
+        proxy_features = dict(features)
+        # Mirror select_cues' confirmed-lyric trailing CJK credit stripping so a long
+        # Latin/Romaji lyric with an accidentally joined trailing CJK credit is not rejected.
+        if proxy_features.get("layer_kind") == "lyric":
+            raw_dom = str(proxy_features.get("dominant_text") or "")
+            cleaned_dom = strip_trailing_staff_credit(raw_dom, min_latin_chars=15)
+            if cleaned_dom != raw_dom.strip():
+                proxy_features["dominant_text"] = cleaned_dom
+                for seg_obj in segments:
+                    seg_obj.text = strip_trailing_staff_credit(seg_obj.text, min_latin_chars=15)
         proxy = TextTrack(
             track_id=tid,
             start_ms=int(d.get("start_ms") or 0),
@@ -1214,7 +1378,7 @@ def refresh_dict_tracks_layers_ml(
             bbox=bbox,
             occurrences=occurrences,
             segments=segments,
-            features=dict(features),
+            features=proxy_features,
         )
         valid_pairs.append((d, proxy))
 
@@ -1251,3 +1415,125 @@ def refresh_dict_tracks_layers_ml(
                 feat[key] = proxy.features[key]
 
     return layers
+
+
+def reclassify_dict_tracks_after_ml_layers(
+    tracks: list[dict[str, Any]],
+    *,
+    metadata: dict[str, Any] | None = None,
+    video_duration_ms: int = 0,
+    frame_width: int = 1280,
+    frame_height: int = 720,
+    sample_interval_ms: int = 0,
+    human_labels: Mapping[str, dict[str, Any]] | None = None,
+) -> int:
+    """Re-evaluate track classification in-place using freshly discovered ML layer metadata.
+
+    Ensures stale ``label`` / ``decision`` / ``qa_flags`` stored in ``tracks.json`` from an
+    earlier legacy run do not override fresh HDBSCAN ``overlay`` / ``sparse`` / ``lyric``
+    layer assignments. Tracks with explicit human labels are never altered.
+
+    Returns the number of tracks whose ``(label, decision)`` changed.
+    """
+    if not tracks:
+        return 0
+
+    h_labels = human_labels or {}
+    pairs: list[tuple[dict[str, Any], TextTrack]] = []
+    for idx, d in enumerate(tracks):
+        if not isinstance(d, dict):
+            continue
+        features = d.get("features") if isinstance(d.get("features"), dict) else {}
+        raw_bbox = d.get("bbox")
+        bbox = (
+            [int(x) for x in raw_bbox[:4]]
+            if isinstance(raw_bbox, list) and len(raw_bbox) >= 4
+            else [0, 0, 0, 0]
+        )
+        segments: list[TextSegment] = []
+        for s_idx, seg in enumerate(d.get("segments") or []):
+            if not isinstance(seg, dict):
+                continue
+            segments.append(
+                TextSegment(
+                    segment_id=int(seg.get("segment_id") if seg.get("segment_id") is not None else s_idx),
+                    start_ms=int(seg.get("start_ms") or d.get("start_ms") or 0),
+                    end_ms=int(seg.get("end_ms") or d.get("end_ms") or 0),
+                    text=str(seg.get("text") or ""),
+                    confidence=float(seg.get("confidence") or 0.0),
+                    num_occurrences=int(seg.get("num_occurrences") or 1),
+                )
+            )
+        occurrences: list[DetectionOccurrence] = []
+        for occ in d.get("occurrences") or []:
+            if not isinstance(occ, dict):
+                continue
+            occ_bbox = occ.get("bbox")
+            clean_bb = (
+                [int(x) for x in occ_bbox[:4]]
+                if isinstance(occ_bbox, list) and len(occ_bbox) >= 4
+                else bbox
+            )
+            occ_txt = str(occ.get("text_norm") or occ.get("text_raw") or "")
+            occurrences.append(
+                DetectionOccurrence(
+                    frame_id=int(occ.get("frame_id") or 0),
+                    timestamp_ms=int(occ.get("timestamp_ms") or 0),
+                    polygon=occ.get("polygon") or [],
+                    bbox=clean_bb,
+                    text_raw=str(occ.get("text_raw") or occ_txt),
+                    text_norm=occ_txt,
+                    confidence=float(occ.get("confidence") or 0.0),
+                    model_id=str(occ.get("model_id") or ""),
+                    script=str(occ.get("script") or ""),
+                )
+            )
+        tid = d.get("track_id") if d.get("track_id") is not None else idx
+        proxy_features = dict(features)
+        # Mirror select_cues' confirmed-lyric trailing CJK credit stripping so a long
+        # Latin/Romaji lyric with an accidentally joined trailing CJK credit is not rejected.
+        if proxy_features.get("layer_kind") == "lyric":
+            raw_dom = str(proxy_features.get("dominant_text") or "")
+            cleaned_dom = strip_trailing_staff_credit(raw_dom, min_latin_chars=15)
+            if cleaned_dom != raw_dom.strip():
+                proxy_features["dominant_text"] = cleaned_dom
+                for seg_obj in segments:
+                    seg_obj.text = strip_trailing_staff_credit(seg_obj.text, min_latin_chars=15)
+        proxy = TextTrack(
+            track_id=tid,
+            start_ms=int(d.get("start_ms") or 0),
+            end_ms=int(d.get("end_ms") or 0),
+            bbox=bbox,
+            occurrences=occurrences,
+            segments=segments,
+            features=proxy_features,
+        )
+        pairs.append((d, proxy))
+
+    all_proxies = [p for _, p in pairs]
+    n_changed = 0
+    for d, proxy in pairs:
+        tid_str = str(d.get("track_id", ""))
+        h = h_labels.get(tid_str)
+        if isinstance(h, dict) and (h.get("human_label") or h.get("human_decision")):
+            continue
+
+        res = classify_track(
+            proxy,
+            metadata=metadata,
+            video_duration_ms=video_duration_ms,
+            frame_width=frame_width,
+            frame_height=frame_height,
+            sample_interval_ms=sample_interval_ms,
+            all_tracks=all_proxies,
+        )
+        prev = (d.get("label"), d.get("decision"))
+        d["label"] = res.label
+        d["decision"] = res.decision
+        d["confidence"] = round(float(res.confidence), 4)
+        d["reason"] = res.reason
+        d["qa_flags"] = list(res.qa_flags)
+        if (res.label, res.decision) != prev:
+            n_changed += 1
+
+    return n_changed

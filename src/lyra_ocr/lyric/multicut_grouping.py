@@ -185,25 +185,94 @@ def _softmax4(z0: float, z1: float, z2: float, z3: float) -> tuple[float, float,
     return (e0 / s, e1 / s, e2 / s, e3 / s)
 
 
-def _count_primary_overlapping(
+def _primary_overlapping_for_pair(
+    a: LyricCue,
+    b: LyricCue,
     t_start: int,
     t_end: int,
-    layer_id: Any,
+    primary_layer_cues: Sequence[LyricCue] | None,
+    primary_lids: set[Any],
+) -> list[LyricCue]:
+    """Return same-voice primary-layer cues overlapping ``[t_start, t_end]`` for a secondary pair."""
+    if not primary_layer_cues:
+        return []
+    if a.layer_id is not None and a.layer_id in primary_lids:
+        return []
+    pair_is_paren = _is_parenthesized_harmony(a.text) and _is_parenthesized_harmony(b.text)
+    span_dur = max(1, t_end - t_start)
+    overlapping: list[LyricCue] = []
+    for pc in primary_layer_cues:
+        # Never count a backing parenthesized harmony cue in the primary layer against
+        # a non-parenthesized lead wrap pair (or vice versa).
+        if _is_parenthesized_harmony(pc.text) != pair_is_paren:
+            continue
+        ov = min(pc.end_ms, t_end) - max(pc.start_ms, t_start)
+        if ov > 0 and (ov >= 0.4 * max(1, pc.end_ms - pc.start_ms) or ov >= 0.4 * span_dur):
+            overlapping.append(pc)
+    overlapping.sort(key=lambda c: (c.start_ms, c.end_ms))
+    return overlapping
+
+
+def _cues_are_dual_vocal_pair(p1: LyricCue, p2: LyricCue) -> bool:
+    """Return True if two cues are simultaneous distinct voices (harmony or disjoint X)."""
+    if _is_parenthesized_harmony(p1.text) != _is_parenthesized_harmony(p2.text):
+        return True
+    ov = min(p1.end_ms, p2.end_ms) - max(p1.start_ms, p2.start_ms)
+    if ov <= 0:
+        return False
+    min_d = max(1, min(p1.end_ms - p1.start_ms, p2.end_ms - p2.start_ms))
+    if (ov / min_d) < 0.40:
+        return False
+    if len(p1.bbox) >= 4 and len(p2.bbox) >= 4:
+        x_ov = min(p1.bbox[2], p2.bbox[2]) - max(p1.bbox[0], p2.bbox[0])
+        if x_ov <= 0 and abs(p1.x_center - p2.x_center) >= 0.30:
+            return True
+    return abs(p1.x_center - p2.x_center) >= 0.35
+
+
+def _count_primary_overlapping(
+    a: LyricCue,
+    b: LyricCue,
+    t_start: int,
+    t_end: int,
     primary_layer_cues: Sequence[LyricCue] | None,
     primary_lids: set[Any],
 ) -> int | None:
-    """Count overlapping primary-layer cues for a simultaneous secondary-layer pair."""
+    """Count same-voice sequential primary-layer cues overlapping a simultaneous secondary pair."""
     if not primary_layer_cues:
         return None
-    if layer_id is not None and layer_id in primary_lids:
+    if a.layer_id is not None and a.layer_id in primary_lids:
         return None
-    span_dur = max(1, t_end - t_start)
-    count = 0
-    for pc in primary_layer_cues:
-        ov = min(pc.end_ms, t_end) - max(pc.start_ms, t_start)
-        if ov > 0 and (ov >= 0.4 * max(1, pc.end_ms - pc.start_ms) or ov >= 0.4 * span_dur):
-            count += 1
-    return count
+    overlapping = _primary_overlapping_for_pair(a, b, t_start, t_end, primary_layer_cues, primary_lids)
+    # If the 2 overlapping primary cues are themselves a simultaneous dual-vocal pair
+    # rather than 2 sequential lines, do not force a split on a wrapped single voice.
+    if len(overlapping) == 2 and _cues_are_dual_vocal_pair(overlapping[0], overlapping[1]):
+        return 1
+    return len(overlapping)
+
+
+def _suffix_prefix_overlap(a: str, b: str, min_overlap: int = 5) -> int:
+    """Return longest exact overlap length where suffix of ``a`` equals prefix of ``b``."""
+    max_k = min(len(a), len(b))
+    for k in range(max_k, min_overlap - 1, -1):
+        if a.endswith(b[:k]):
+            return k
+    return 0
+
+
+def _shared_affix_ratio(a: str, b: str) -> tuple[int, float]:
+    """Return (max shared prefix/suffix length, ratio to shorter string)."""
+    if not a or not b:
+        return 0, 0.0
+    lim = min(len(a), len(b))
+    pref = 0
+    while pref < lim and a[pref] == b[pref]:
+        pref += 1
+    suff = 0
+    while suff < lim and a[-1 - suff] == b[-1 - suff]:
+        suff += 1
+    best = max(pref, suff)
+    return best, best / lim
 
 
 def compute_pairwise_edge_probs(
@@ -300,28 +369,57 @@ def compute_pairwise_edge_probs(
     is_affix = _is_compact_affix(a_compact, b_compact)
     is_sub_fade = is_single_frame and _is_single_frame_substring_fade(shorter_c, longer_c)
     is_blend_fade = is_single_frame and _is_crossfade_blend(a_compact, b_compact)
-    # Language-agnostic 2+ char single-frame wipe-in/wipe-out affix remnant on same baseline
+    horiz_contained = (
+        both_bbox and _bbox_horizontally_contained(shorter_cue.bbox, longer_cue.bbox)
+    )
+    # Language-agnostic sliding-karaoke sweep-in: 1-frame left window whose tail overlaps the
+    # head of the immediately following sustained line on the exact same baseline.
+    sp_ov = _suffix_prefix_overlap(a_compact, b_compact, min_overlap=5) if (a_compact and b_compact) else 0
+    is_sweep_overlap = (
+        dy_em <= mcfg.same_y_band_em
+        and pos_gap_ms <= max(eff_fade_gap, 1500)
+        and is_single_frame
+        and len(shorter_c) >= 6
+        and sp_ov >= max(5, int(math.ceil(0.40 * len(shorter_c))))
+    )
+    # Language-agnostic sliding-karaoke wipe-out remnant: a shorter cue horizontally contained
+    # inside a longer cue on the same baseline sharing >=70% exact prefix/suffix (>=8 chars).
+    best_affix_len, best_affix_ratio = _shared_affix_ratio(a_compact, b_compact)
+    is_contained_wipe_remnant = (
+        dy_em <= mcfg.same_y_band_em
+        and pos_gap_ms <= max(eff_fade_gap, 1500)
+        and horiz_contained
+        and len(shorter_c) >= 8
+        and len(shorter_c) <= 0.85 * len(longer_c)
+        and best_affix_len >= 8
+        and best_affix_ratio >= 0.70
+    )
+    # Language-agnostic single-frame wipe-in/wipe-out affix remnant.
+    # Tight 2+ chars on the exact same baseline, or 4+ chars across slightly shifted consolidated rows.
+    min_affix_len = 2 if dy_em <= mcfg.same_y_band_em else 4
     is_short_fade_affix = (
         is_single_frame
-        and dy_em <= mcfg.same_y_band_em
+        and dy_em <= 1.50
         and pos_gap_ms <= max(eff_fade_gap, 1500)
-        and len(shorter_c) >= 2
+        and len(shorter_c) >= min_affix_len
         and len(longer_c) >= max(4, 2 * len(shorter_c))
         and (longer_c.endswith(shorter_c) or longer_c.startswith(shorter_c))
         and (
             (not both_bbox)
             or x_ov_ratio > 0.0
-            or _bbox_horizontally_contained(shorter_cue.bbox, longer_cue.bbox)
+            or horiz_contained
         )
     )
-    is_substring = bool(is_affix or is_sub_fade or is_short_fade_affix)
-    horiz_contained = (
-        both_bbox and _bbox_horizontally_contained(shorter_cue.bbox, longer_cue.bbox)
+    is_substring = bool(
+        is_affix or is_sub_fade or is_short_fade_affix or is_sweep_overlap or is_contained_wipe_remnant
     )
     same_track = bool(set(a.source_track_ids) & set(b.source_track_ids))
 
-    distinct_high_conf = _is_distinct_high_conf_line_change(
-        a, b, min_dur=min_dur, sample_interval_ms=sample_interval_ms
+    distinct_high_conf = (
+        not is_contained_wipe_remnant
+        and _is_distinct_high_conf_line_change(
+            a, b, min_dur=min_dur, sample_interval_ms=sample_interval_ms
+        )
     )
 
     # Dual-vocal structural signal (parenthesized harmony, horizontally disjoint sustained voices, or distinct color)
@@ -334,7 +432,13 @@ def compute_pairwise_edge_probs(
             or ((not both_bbox) and abs(a.x_center - b.x_center) >= 0.30)
         )
     )
-    color_dual = color_de >= mcfg.dual_color_de_min
+    # Color-coded dual-vocal distinction applies ONLY to simultaneous sustained voices
+    # (never to a 1-frame non-overlapping fade-in/fade-out fragment over a changing background).
+    color_dual = (
+        min_dur >= 1000
+        and time_contain >= 0.35
+        and color_de >= mcfg.dual_color_de_min
+    )
     is_dual_signal = bool(paren_mismatch or horiz_disjoint_sustained or color_dual)
 
     # Same-Y horizontal split fragment signal (DBNet splitting one wide line into left+right boxes)
@@ -424,13 +528,24 @@ def compute_pairwise_edge_probs(
         and span_dur_ms <= cfg.short_wrap_max_dur_ms
         and short_len_ok
     )
+    # Punctuation-signaled continuation wrap can also bridge a brief <=600ms visual stagger
+    # (e.g., top line ending with comma ','/'、' followed immediately by lowercase continuation).
+    short_gap_punct_wrap = (
+        top_ends_cont_punct
+        and not top_ends_terminal
+        and (bot_starts_lower or is_unspaced)
+        and pos_gap_ms <= 600
+        and start_delta <= cfg.continuation_wrap_start_delta_ms
+        and span_dur_ms <= cfg.continuation_wrap_max_dur_ms
+        and cont_len_ok
+    )
     wrap_geom_ok = (
         same_script
         and not is_dual_signal
         and mcfg.wrap_dy_em_min <= dy_em <= mcfg.wrap_dy_em_max
         and height_ratio >= 0.65
         and (x_ov_ratio >= 0.15 or dx_edge_em <= 2.2)
-        and time_iou >= 0.50
+        and (time_iou >= 0.50 or short_gap_punct_wrap)
         and text_sim < 0.75
         and not is_substring
         and bool(top_t and bot_t)
@@ -438,13 +553,14 @@ def compute_pairwise_edge_probs(
 
     primary_ov_count = (
         _count_primary_overlapping(
+            a,
+            b,
             min(a.start_ms, b.start_ms),
             max(a.end_ms, b.end_ms),
-            a.layer_id,
             primary_layer_cues,
             primary_lids or set(),
         )
-        if (wrap_geom_ok and start_delta <= 500 and end_delta <= 500)
+        if (wrap_geom_ok and time_iou >= 0.50 and start_delta <= 500 and end_delta <= 500)
         else None
     )
     primary_guided_merge = primary_ov_count == 1
@@ -457,7 +573,7 @@ def compute_pairwise_edge_probs(
     z_dual = -6.00
 
     # 1. Same-line duplicate / fade / horizontal split logits
-    same_y_close = dy_em <= 1.25 or biou >= cfg.dedupe_min_bbox_iou
+    same_y_close = dy_em <= 1.25 or biou >= cfg.dedupe_min_bbox_iou or is_short_fade_affix
     if same_y_close and same_script and not is_dual_signal:
         if is_horiz_split:
             z_same += 9.00
@@ -472,9 +588,11 @@ def compute_pairwise_edge_probs(
             elif text_sim >= cfg.fade_min_similarity and is_fade_dur and dy_em <= mcfg.same_y_band_em:
                 z_same += 2.60
 
-            # Substring / affix / crossfade blend fade-transition evidence
-            if dy_em <= mcfg.same_y_band_em:
-                if is_sub_fade or is_short_fade_affix or (is_affix and (is_fade_dur or horiz_contained)):
+            # Substring / affix / crossfade / sliding-karaoke fade-transition evidence
+            if is_short_fade_affix or is_sweep_overlap or is_contained_wipe_remnant:
+                z_same += 7.40
+            elif dy_em <= mcfg.same_y_band_em:
+                if is_sub_fade or (is_affix and (is_fade_dur or horiz_contained)):
                     z_same += 7.20
                 elif is_blend_fade:
                     z_same += 6.20
@@ -498,13 +616,15 @@ def compute_pairwise_edge_probs(
                 z_same -= 2.50 * min(gap_norm, 3.0)
 
             # Anti-false-positive guards
-            if distinct_high_conf:
+            # High-confidence distinct consecutive line guard applies only to same-baseline
+            # sequential lines (never to vertically stacked simultaneous wrap pairs).
+            if distinct_high_conf and not wrap_geom_ok:
                 z_same -= 9.50
                 z_distinct += 4.00
             if asr_new_onset and not is_single_frame:
                 z_same -= 8.00
                 z_distinct += 3.00
-            if dy_em > mcfg.same_y_band_em and text_sim < cfg.dedupe_text_similarity:
+            if dy_em > mcfg.same_y_band_em and text_sim < cfg.dedupe_text_similarity and not is_short_fade_affix:
                 z_same -= 4.50
     else:
         z_same -= 6.00
@@ -517,7 +637,7 @@ def compute_pairwise_edge_probs(
             z_wrap -= 5.00
             z_distinct += 5.50
         else:
-            if structural_continuation:
+            if structural_continuation or short_gap_punct_wrap:
                 z_wrap += 8.40
             elif short_wrap_fit:
                 z_wrap += 7.80
@@ -547,6 +667,21 @@ def compute_pairwise_edge_probs(
     p_same, p_wrap, p_dual, p_distinct = _softmax4(z_same, z_wrap, z_dual, z_distinct)
     p_join = min(1.0 - 1e-5, max(1e-5, p_same + p_wrap))
     w_e = max(-mcfg.weight_clip, min(mcfg.weight_clip, math.log(p_join / (1.0 - p_join))))
+
+    # Sparse correlation-clustering invariant: when at least one cue is a single-frame
+    # fade fragment and the pair is non-adjacent beyond the local adjacency window
+    # (e.g. a lead-in fade and tail-out fade bracketing a 4s full line), emit a neutral
+    # absent edge (0.0) so distant single-frame fades do not block merging with the
+    # intervening full line, while sustained distinct lines retain full repulsion.
+    eff_adj_gap = max(mcfg.max_component_gap_ms, eff_fade_gap)
+    if (
+        is_single_frame
+        and pos_gap_ms > eff_adj_gap
+        and not is_dual_signal
+        and same_script
+        and w_e < 0.0
+    ):
+        w_e = 0.0
 
     return PairwiseEdgeProbs(
         p_same=p_same,
@@ -947,6 +1082,62 @@ def _decode_multicut_cluster(
     if len(band_reps) == 1:
         return band_reps[0]
 
+    # Prune redundant fade/duplicate sub-bands whose text is a compact substring or near-duplicate
+    # of a longer/stronger sub-band in the same cluster (prevents concatenating fade remnants
+    # onto a full line across slightly shifted consolidated rows).
+    def _compact(s: str) -> str:
+        return re.sub(r"\s+", "", (s or "").lower())
+
+    pruned_reps: list[LyricCue] = []
+    dropped_reps: list[LyricCue] = []
+    for idx_r, rep in enumerate(band_reps):
+        rc = _compact(rep.text)
+        absorbed_by_other = False
+        for idx_o, other in enumerate(band_reps):
+            if idx_o == idx_r:
+                continue
+            oc = _compact(other.text)
+            if not rc or not oc:
+                continue
+            if (len(rc) < len(oc) and rc in oc) or (
+                string_similarity(rep.text, other.text) >= 0.80
+                and (len(oc), other.confidence, idx_o) > (len(rc), rep.confidence, idx_r)
+            ):
+                absorbed_by_other = True
+                break
+        if absorbed_by_other:
+            dropped_reps.append(rep)
+        else:
+            pruned_reps.append(rep)
+
+    if pruned_reps and dropped_reps:
+        # Absorb timing/track provenance from dropped duplicate/fade sub-bands into primary rep
+        anchor = pruned_reps[0]
+        all_absorbed = [anchor] + dropped_reps
+        tids = sorted({tid for c in all_absorbed for tid in c.source_track_ids}, key=_track_sort_key)
+        sids = sorted({sid for c in all_absorbed for sid in c.source_segment_ids}, key=_track_sort_key)
+        qa = list(dict.fromkeys(flag for c in all_absorbed for flag in c.qa_flags))
+        rr = list(dict.fromkeys(r for c in all_absorbed for r in c.review_reasons))
+        merged_words: list[dict[str, Any]] = list(anchor.words)
+        for dc in dropped_reps:
+            if dc.words:
+                merged_words = _merge_cue_words(merged_words, dc.words)
+        pruned_reps[0] = replace(
+            anchor,
+            start_ms=min(int(c.start_ms) for c in all_absorbed),
+            end_ms=max(int(c.end_ms) for c in all_absorbed),
+            source_track_ids=tids,
+            source_segment_ids=sids,
+            qa_flags=qa,
+            review_reasons=rr,
+            review_required=any(c.review_required for c in all_absorbed),
+            words=merged_words,
+        )
+        band_reps = pruned_reps
+
+    if len(band_reps) == 1:
+        return band_reps[0]
+
     # 3. Concatenate vertically stacked wrap sub-bands top-to-bottom.
     band_reps.sort(key=lambda c: (c.y_center, c.start_ms))
     combined = band_reps[0]
@@ -1044,15 +1235,10 @@ def _apply_primary_or_stagger_for_simultaneous(
             and abs(grp[0].start_ms - grp[1].start_ms) <= 500
             and abs(grp[0].end_ms - grp[1].end_ms) <= 500
         ):
-            span_dur = max(1, t_end - t_start)
-            overlapping = [
-                pc
-                for pc in primary_layer_cues
-                if (ov := min(pc.end_ms, t_end) - max(pc.start_ms, t_start)) > 0
-                and (ov >= 0.4 * max(1, pc.end_ms - pc.start_ms) or ov >= 0.4 * span_dur)
-            ]
-            overlapping.sort(key=lambda c: (c.start_ms, c.end_ms))
-            if len(overlapping) == 2:
+            overlapping = _primary_overlapping_for_pair(
+                grp[0], grp[1], t_start, t_end, primary_layer_cues, primary_lids
+            )
+            if len(overlapping) == 2 and not _cues_are_dual_vocal_pair(overlapping[0], overlapping[1]):
                 for cue, pc in zip(grp, overlapping):
                     cue.start_ms = pc.start_ms
                     cue.end_ms = pc.end_ms

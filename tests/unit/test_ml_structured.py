@@ -38,6 +38,8 @@ from lyra_ocr.ml_layers import (
     discover_layers_ml,
     extract_crop_lab_descriptor,
     lab_color_distance,
+    reclassify_dict_tracks_after_ml_layers,
+    refresh_dict_tracks_layers_ml,
 )
 from lyra_ocr.track import DetectionOccurrence, TextSegment, TextTrack
 
@@ -505,3 +507,168 @@ def test_whisper_posterior_ctc_backend_and_mms_availability() -> None:
     assert isinstance(mms.is_available(), bool)
     if not mms.is_available():
         assert "torchaudio" in mms.unavailable_reason().lower()
+
+
+# ---------------------------------------------------------------------------
+# 4. Parity Regression Fixes (Positive + Negative Anti-False-Positive Tests)
+# ---------------------------------------------------------------------------
+
+def test_ml_reclassify_honors_overlay_and_preserves_human_labels() -> None:
+    """Stale tracks.json labels are re-evaluated after ML layering; human labels stay intact."""
+    fw, fh = 1280, 720
+    # 5 real lyric lines at y=58..92 (h=34)
+    lyric_lines = [
+        "Walking slowly through the open night",
+        "Waiting softly for the morning light",
+        "Chasing echoes far across the sky",
+        "Never letting all the memories die",
+        "kudo de shihai tsudzukerunaraba 特効監修 谷口久美子",  # confirmed lyric w/ trailing CJK credit
+    ]
+    tracks: list[dict] = []
+    for i, txt in enumerate(lyric_lines):
+        s, e = 25000 + i * 5000, 25000 + i * 5000 + 3800
+        bb = [300, 58, 980, 92]
+        tracks.append({
+            "track_id": i + 1,
+            "start_ms": s,
+            "end_ms": e,
+            "bbox": bb,
+            "label": "lyric",
+            "decision": "accept",
+            "qa_flags": ["lyric_layer_member"],
+            "segments": [{"segment_id": 0, "start_ms": s, "end_ms": e, "text": txt, "confidence": 0.96, "num_occurrences": 4}],
+            "occurrences": [{"frame_id": i, "timestamp_ms": s, "bbox": bb, "text_raw": txt, "text_norm": txt, "confidence": 0.96}],
+            "features": {"dominant_text": txt, "mean_centroid": [0.5, 75.0 / fh], "avg_confidence": 0.96},
+        })
+
+    # Stale lyric-tagged intro card sitting 4.0 em below the lyric band (must stay sparse & be rejected)
+    card_bb = [480, 195, 740, 229]
+    tracks.append({
+        "track_id": 99,
+        "start_ms": 12000,
+        "end_ms": 13500,
+        "bbox": card_bb,
+        "label": "lyric",
+        "decision": "accept",
+        "qa_flags": ["lyric_layer_member"],
+        "segments": [{"segment_id": 0, "start_ms": 12000, "end_ms": 13500, "text": "Studio Card", "confidence": 0.99, "num_occurrences": 2}],
+        "occurrences": [{"frame_id": 99, "timestamp_ms": 12000, "bbox": card_bb, "text_raw": "Studio Card", "text_norm": "Studio Card", "confidence": 0.99}],
+        "features": {"dominant_text": "Studio Card", "mean_centroid": [610.0 / fw, 212.0 / fh], "avg_confidence": 0.99},
+    })
+
+    # Giant phone-screen banner (3.2x lyric height) with stale lyric tag -> must become overlay & rejected
+    giant_bb = [200, 300, 520, 410]
+    tracks.append({
+        "track_id": 100,
+        "start_ms": 120000,
+        "end_ms": 121500,
+        "bbox": giant_bb,
+        "label": "lyric",
+        "decision": "accept",
+        "qa_flags": ["single_cue_track"],
+        "segments": [{"segment_id": 0, "start_ms": 120000, "end_ms": 121500, "text": "INCOMING", "confidence": 0.99, "num_occurrences": 2}],
+        "occurrences": [{"frame_id": 100, "timestamp_ms": 120000, "bbox": giant_bb, "text_raw": "INCOMING", "text_norm": "INCOMING", "confidence": 0.99}],
+        "features": {"dominant_text": "INCOMING", "mean_centroid": [360.0 / fw, 355.0 / fh], "avg_confidence": 0.99},
+    })
+
+    # Human-accepted track must NEVER be demoted
+    tracks.append({
+        "track_id": 101,
+        "start_ms": 122000,
+        "end_ms": 123500,
+        "bbox": giant_bb,
+        "label": "lyric",
+        "decision": "accept",
+        "qa_flags": [],
+        "segments": [{"segment_id": 0, "start_ms": 122000, "end_ms": 123500, "text": "KEPT", "confidence": 0.99, "num_occurrences": 2}],
+        "occurrences": [{"frame_id": 101, "timestamp_ms": 122000, "bbox": giant_bb, "text_raw": "KEPT", "text_norm": "KEPT", "confidence": 0.99}],
+        "features": {"dominant_text": "KEPT", "mean_centroid": [360.0 / fw, 355.0 / fh], "avg_confidence": 0.99},
+    })
+
+    refresh_dict_tracks_layers_ml(tracks, fw, fh, 240000, sample_interval_ms=1000)
+    n_changed = reclassify_dict_tracks_after_ml_layers(
+        tracks,
+        metadata={"title": "Test Song"},
+        video_duration_ms=240000,
+        frame_width=fw,
+        frame_height=fh,
+        sample_interval_ms=1000,
+        human_labels={"101": {"human_label": "lyric", "human_decision": "accept"}},
+    )
+    by_id = {t["track_id"]: t for t in tracks}
+    assert n_changed >= 2
+    assert by_id[99]["features"]["layer_kind"] == "sparse"
+    assert by_id[99]["decision"] == "reject"
+    assert by_id[100]["features"]["layer_kind"] == "overlay"
+    assert by_id[100]["decision"] == "reject"
+    # Anti-false-positive: confirmed lyric with trailing CJK suffix stays accepted; human label untouched
+    assert by_id[5]["label"] == "lyric" and by_id[5]["decision"] == "accept"
+    assert by_id[101]["label"] == "lyric" and by_id[101]["decision"] == "accept"
+
+
+def test_ml_layers_same_baseline_wipe_tail_stays_in_layer_and_moderate_scale_kept() -> None:
+    """Overlapping 1-frame wipe tail on exact same baseline stays in parent layer; 1.5x sparse text is not giant overlay."""
+    fw, fh = 1280, 720
+    tracks = [
+        _make_track(1, "First full romaji line here", 10000, 14000, [300, 620, 860, 650], fw, fh),
+        _make_track(2, "Second full romaji line here", 15000, 19000, [300, 620, 860, 650], fw, fh),
+        _make_track(3, "Third full romaji line world", 20000, 24000, [300, 620, 860, 650], fw, fh),
+        _make_track(4, "Fourth full romaji line done", 25000, 29000, [300, 620, 860, 650], fw, fh),
+        # 1-frame wipe-out tail overlapping the final frame of track 3 on exact same baseline
+        _make_track(5, "world", 24000, 24000, [740, 620, 860, 650], fw, fh),
+        # Moderate 1.5x emphasized chorus cue (must NOT be flagged as giant >=2.4x overlay)
+        _make_track(6, "Emphasized hook", 35000, 38000, [400, 400, 880, 445], fw, fh),
+    ]
+    discover_layers_ml(tracks, frame_w=fw, frame_h=fh, video_duration_ms=45000, sample_interval_ms=1000)
+    by_id = {t.track_id: t for t in tracks}
+    assert by_id[5].features["layer_id"] == by_id[3].features["layer_id"]
+    assert by_id[6].features["layer_kind"] == "sparse"
+
+
+def test_multicut_voice_aware_primary_fade_chain_and_sweep_overlap() -> None:
+    """Voice-aware primary guidance merges wrapped lead beside dual-vocal primary; fade chains & sweeps merge cleanly."""
+    # 1. Comma-continuation wrap with high confidence (0.96) alongside a dual-vocal primary layer
+    c_lead_top = LyricCue(
+        start_ms=68000, end_ms=76000, text="Hòa vào cơn mưa chiều,", raw_text="Hòa vào cơn mưa chiều,",
+        source_track_ids=[37], confidence=0.96, bbox=[0, 954, 570, 1022], x_center=0.148, y_center=0.916, layer_id=84, lang="vi",
+    )
+    c_lead_bot = LyricCue(
+        start_ms=68000, end_ms=76000, text="một giai điệu chẳng thể nhớ tên", raw_text="một giai điệu chẳng thể nhớ tên",
+        source_track_ids=[35], confidence=0.96, bbox=[0, 1010, 744, 1079], x_center=0.194, y_center=0.967, layer_id=84, lang="vi",
+    )
+    c_harm = LyricCue(
+        start_ms=67000, end_ms=76000, text="(Chúng ta lặng lẽ ngân lên)", raw_text="(Chúng ta lặng lẽ ngân lên)",
+        source_track_ids=[32], confidence=0.95, bbox=[1147, 1011, 1919, 1079], x_center=0.799, y_center=0.969, layer_id=84, lang="vi",
+    )
+    primary_ja = [
+        LyricCue(start_ms=67000, end_ms=76000, text="(僕達はかくれてつぶやくメロディ）", source_track_ids=[31], confidence=0.95, bbox=[1200, 860, 1900, 920], x_center=0.822, y_center=0.833, layer_id=69, lang="ja"),
+        LyricCue(start_ms=68000, end_ms=76000, text="夕立ちにまぎれて 思い出せないメロディ", source_track_ids=[34], confidence=0.95, bbox=[20, 790, 840, 850], x_center=0.223, y_center=0.761, layer_id=69, lang="ja"),
+    ]
+    out_vi = multicut_dedupe_and_group([c_harm, c_lead_top, c_lead_bot], primary_layer_cues=primary_ja, sample_interval_ms=1000)
+    assert len(out_vi) == 2
+    assert any("Hòa vào cơn mưa chiều, một giai điệu chẳng thể nhớ tên" == c.text for c in out_vi)
+    assert any(c.text == "(Chúng ta lặng lẽ ngân lên)" for c in out_vi)
+
+    # 2. 3-node fade chain (lead-in 1-frame -> 4s full line -> tail-out 1-frame) + non-overlapping color difference
+    c_pre = LyricCue(start_ms=233000, end_ms=233300, text="There", raw_text="There", source_track_ids=[272], confidence=0.92, bbox=[257, 54, 313, 77], x_center=0.33, y_center=0.136, layer_id=2, lang="en")
+    c_mid = LyricCue(start_ms=234000, end_ms=238000, text="There is no god. Wonderful new world.", raw_text="There is no god. Wonderful new world.", source_track_ids=[275], confidence=0.98, bbox=[290, 25, 560, 47], x_center=0.50, y_center=0.077, layer_id=2, lang="en")
+    c_post = LyricCue(start_ms=239000, end_ms=239300, text="world.", raw_text="world.", source_track_ids=[282], confidence=0.91, bbox=[555, 54, 596, 78], x_center=0.67, y_center=0.138, layer_id=2, lang="en")
+    diff_colors = {
+        272: ColorDescriptor(62.0, -4.0, -2.0, 0.5),
+        275: ColorDescriptor(36.0, 18.0, 34.0, 0.5),
+        282: ColorDescriptor(65.0, -3.0, -5.0, 0.5),
+    }
+    out_chain = multicut_dedupe_and_group([c_pre, c_mid, c_post], sample_interval_ms=1000, color_by_track=diff_colors)
+    assert len(out_chain) == 1
+    assert out_chain[0].text == "There is no god. Wonderful new world."
+    assert sorted(out_chain[0].source_track_ids) == [272, 275, 282]
+
+    # 3. Sliding-karaoke 1-frame sweep-in overlap merges cleanly; sustained distinct lines stay separate
+    c_sw1 = LyricCue(start_ms=119000, end_ms=119300, text="kagiri no nai seka", source_track_ids=[140], confidence=0.95, bbox=[266, 430, 439, 458], x_center=0.41, y_center=0.925, layer_id=89, lang="ja-Latn")
+    c_sw2 = LyricCue(start_ms=120000, end_ms=123000, text="rino nai sekaisen de azamuki", source_track_ids=[144], confidence=0.99, bbox=[413, 430, 586, 458], x_center=0.58, y_center=0.925, layer_id=89, lang="ja-Latn")
+    c_dist1 = LyricCue(start_ms=130000, end_ms=133000, text="I Am Falling", source_track_ids=[201], confidence=0.97, bbox=[350, 430, 550, 458], x_center=0.50, y_center=0.925, layer_id=89, lang="ja-Latn")
+    c_dist2 = LyricCue(start_ms=133500, end_ms=136500, text="I Am Fading", source_track_ids=[202], confidence=0.97, bbox=[350, 430, 550, 458], x_center=0.50, y_center=0.925, layer_id=89, lang="ja-Latn")
+    out_sw = multicut_dedupe_and_group([c_sw1, c_sw2, c_dist1, c_dist2], sample_interval_ms=1000)
+    assert len(out_sw) == 3
+    assert [c.text for c in out_sw] == ["rino nai sekaisen de azamuki", "I Am Falling", "I Am Fading"]
+
