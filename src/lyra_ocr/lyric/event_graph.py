@@ -21,7 +21,12 @@ from lyra_ocr.classify import (
 )
 from lyra_ocr.config import DEFAULT_LAYER_DISCOVERY_THRESHOLDS
 from lyra_ocr.lang import detect_line_lang, romaji_score
-from lyra_ocr.layers import _count_distinct_texts, _credit_wall_co_aligned, _script_family
+from lyra_ocr.layers import (
+    _count_distinct_texts,
+    _script_family,
+    detect_credit_wall_indices,
+    is_in_recurring_lyric_band,
+)
 from lyra_ocr.track import string_similarity
 
 _CJK_SCRIPT_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff]")
@@ -102,37 +107,6 @@ def _effective_track_lang(text: str, layer_lang: str, line_lang: str) -> tuple[s
     return (layer_lang if layer_lang not in _UNKNOWN_LANGS else line_lang), False
 
 
-def _node_in_recurring_band(
-    idx: int,
-    nodes: list[dict[str, Any]],
-) -> bool:
-    """Return True when node ``idx`` sits in a recurring non-simultaneous subtitle band."""
-    cfg = DEFAULT_LAYER_DISCOVERY_THRESHOLDS
-    a = nodes[idx]
-    texts: list[str] = []
-    for j, b in enumerate(nodes):
-        if b["script_family"] != a["script_family"]:
-            continue
-        if abs(b["cy"] - a["cy"]) > cfg.cluster_cy_tolerance:
-            continue
-        aligned = (
-            (0.38 <= a["cx"] <= 0.62 and 0.38 <= b["cx"] <= 0.62 and abs(b["cx"] - a["cx"]) <= 0.08)
-            or (a["cx"] < 0.45 and b["cx"] < 0.45 and abs(b["x1"] - a["x1"]) <= 0.03)
-            or (a["cx"] > 0.55 and b["cx"] > 0.55 and abs(b["x2"] - a["x2"]) <= 0.03)
-        )
-        if not aligned:
-            continue
-        if j != idx:
-            ov = min(a["end_ms"], b["end_ms"]) - max(a["start_ms"], b["start_ms"])
-            if ov > 0:
-                continue
-        if b["text"] and not is_credit_or_staff_text(b["text"]):
-            texts.append(b["text"])
-    if len(texts) < cfg.credit_wall_recurring_band_min_distinct:
-        return False
-    return _count_distinct_texts(texts, sim_threshold=cfg.text_similarity_threshold) >= cfg.credit_wall_recurring_band_min_distinct
-
-
 def _is_short_ui_token(text: str) -> bool:
     """Return True for 1-word Latin or <=3-char CJK UI labels (e.g. 'Amadeus', '着信中')."""
     s = (text or "").strip()
@@ -141,63 +115,6 @@ def _is_short_ui_token(text: str) -> bool:
     if _CJK_SCRIPT_RE.search(s):
         return len(re.sub(r"\s+", "", s)) <= 3
     return len(re.findall(r"[A-Za-z0-9']+", s)) <= 1
-
-
-def _detect_dict_credit_wall_ids(
-    nodes: list[dict[str, Any]],
-) -> set[str]:
-    """Detect simultaneous multi-row credit/cast wall track IDs on dict tracks."""
-    cfg = DEFAULT_LAYER_DISCOVERY_THRESHOLDS
-    if len(nodes) < cfg.credit_wall_min_simultaneous:
-        return set()
-
-    flagged: set[str] = set()
-    for i, a in enumerate(nodes):
-        fam_a = a["script_family"]
-        if fam_a == "other":
-            continue
-        if _node_in_recurring_band(i, nodes):
-            continue
-        a_start, a_end = a["start_ms"], a["end_ms"]
-        a_dur = max(1, a_end - a_start)
-        co_cys = [a["cy"]]
-        for j, b in enumerate(nodes):
-            if i == j or b["script_family"] != fam_a:
-                continue
-            if not _credit_wall_co_aligned(a, b, cfg):
-                continue
-            b_start, b_end = b["start_ms"], b["end_ms"]
-            ov = min(a_end, b_end) - max(a_start, b_start)
-            if ov <= 0:
-                continue
-            union = a_dur + max(1, b_end - b_start) - ov
-            if union > 0 and (ov / union) >= cfg.credit_wall_min_overlap_ratio:
-                co_cys.append(b["cy"])
-
-        if len(co_cys) < cfg.credit_wall_min_simultaneous:
-            continue
-        co_cys.sort()
-        chains: list[list[float]] = [[co_cys[0]]]
-        for cy_val in co_cys[1:]:
-            if (cy_val - chains[-1][-1]) <= cfg.credit_wall_max_adj_y_gap:
-                chains[-1].append(cy_val)
-            else:
-                chains.append([cy_val])
-        target_chain = next((ch for ch in chains if a["cy"] in ch), chains[0])
-        if len(target_chain) < cfg.credit_wall_min_simultaneous:
-            continue
-        distinct_rows = 1
-        last_cy = target_chain[0]
-        for cy_val in target_chain[1:]:
-            if (cy_val - last_cy) >= cfg.credit_wall_min_y_sep:
-                distinct_rows += 1
-                last_cy = cy_val
-        if (
-            distinct_rows >= cfg.credit_wall_min_simultaneous
-            and (target_chain[-1] - target_chain[0]) >= cfg.credit_wall_min_y_span
-        ):
-            flagged.add(a["tid"])
-    return flagged
 
 
 def _matches_metadata_entity(text: str, entity: str) -> bool:
@@ -360,7 +277,11 @@ def verify_multilingual_lyric_events(
             "script_family": _script_family(text),
         })
 
-    credit_wall_ids = _detect_dict_credit_wall_ids(all_nodes)
+    layer_cfg = DEFAULT_LAYER_DISCOVERY_THRESHOLDS
+    credit_wall_ids = {
+        all_nodes[i]["tid"]
+        for i in detect_credit_wall_indices(all_nodes, layer_cfg)
+    }
     static_overlay_ids = _detect_static_overlay_ids(all_nodes)
 
     # Identify explicit credit/staff label nodes and exclude same-row value counterparts
@@ -401,7 +322,7 @@ def verify_multilingual_lyric_events(
     recurring_band_ids = {
         all_nodes[i]["tid"]
         for i in range(len(all_nodes))
-        if _node_in_recurring_band(i, all_nodes)
+        if is_in_recurring_lyric_band(i, all_nodes, layer_cfg)
     }
     candidates: list[dict[str, Any]] = []
     for node in all_nodes:

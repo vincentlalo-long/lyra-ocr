@@ -44,6 +44,7 @@ from lyra_ocr.lyric.ref_models import (
     reference_cache_dir,
     reference_cache_key,
     save_cached_reference_bundle,
+    select_best_ref_bundle,
 )
 from lyra_ocr.lyric.ref_providers import (
     DEFAULT_TIMEOUT,
@@ -85,5 +86,6 @@ __all__ = [
     "repair_romaji_cue_text",
     "romanize_bundle",
     "save_cached_reference_bundle",
+    "select_best_ref_bundle",
     "select_reference_lines",
 ]

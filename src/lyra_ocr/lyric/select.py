@@ -5,7 +5,11 @@ import re
 from pathlib import Path
 from typing import Any, Mapping
 
-from lyra_ocr.classify import BLOCKED_RESCUE_QA_FLAGS, _STAFF_CREDIT_RE, is_credit_or_staff_text
+from lyra_ocr.classify import (
+    BLOCKED_RESCUE_QA_FLAGS,
+    is_credit_or_staff_text,
+    strip_trailing_staff_credit,
+)
 from lyra_ocr.config import DEFAULT_GROUPING_THRESHOLDS
 from lyra_ocr.labels import load_labels_jsonl
 from lyra_ocr.lang import detect_line_lang, get_language_profile
@@ -354,16 +358,15 @@ def select_cues(
                 # If a confirmed non-credit lyric layer accidentally concatenated a trailing
                 # CJK credit onto a long Latin/Romaji lyric (from older tracker output), strip
                 # the credit suffix instead of dropping the entire lyric line.
-                m_cred = _STAFF_CREDIT_RE.search(seg_text_raw)
-                prefix_before_credit = seg_text_raw[: m_cred.start()].strip() if m_cred else ""
+                stripped = strip_trailing_staff_credit(seg_text_raw, min_latin_chars=15)
                 if (
                     features.get("layer_kind") == "lyric"
                     and layer_id not in credit_layer_ids
-                    and len(re.findall(r"[A-Za-z]", prefix_before_credit)) >= 15
+                    and stripped != seg_text_raw.strip()
                 ):
                     seg = dict(seg)
-                    seg["text"] = prefix_before_credit
-                    seg_text_raw = prefix_before_credit
+                    seg["text"] = stripped
+                    seg_text_raw = stripped
                 else:
                     skipped_records.append({
                         "track_id": track.get("track_id"),

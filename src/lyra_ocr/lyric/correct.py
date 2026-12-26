@@ -6,34 +6,16 @@ import re
 import unicodedata
 from typing import Any, Mapping
 
-from lyra_ocr.classify import BLOCKED_RESCUE_QA_FLAGS, _STAFF_CREDIT_RE, is_credit_or_staff_text
+from lyra_ocr.classify import (
+    BLOCKED_RESCUE_QA_FLAGS,
+    is_credit_or_staff_text,
+    strip_trailing_staff_credit,
+)
 from lyra_ocr.config import DEFAULT_SLIDING_KARAOKE_THRESHOLDS, SlidingKaraokeThresholds
 from lyra_ocr.lang import get_language_profile
 from lyra_ocr.lyric.models import CorrectionConfig, CorrectionInfo
 from lyra_ocr.lyric.text_repair import RepairConfig, repair_romaji_confusables, repair_text, text_quality
-from lyra_ocr.track import string_similarity
-
-
-def _levenshtein(s1: str, s2: str) -> int:
-    if s1 == s2:
-        return 0
-    if len(s1) < len(s2):
-        s1, s2 = s2, s1
-    if not s2:
-        return len(s1)
-
-    prev_row = list(range(len(s2) + 1))
-    for i, c1 in enumerate(s1):
-        curr_row = [i + 1] + [0] * len(s2)
-        for j, c2 in enumerate(s2):
-            cost = 0 if c1 == c2 else 1
-            curr_row[j + 1] = min(
-                curr_row[j] + 1,
-                prev_row[j + 1] + 1,
-                prev_row[j] + cost,
-            )
-        prev_row = curr_row
-    return prev_row[-1]
+from lyra_ocr.track import _levenshtein, string_similarity
 
 
 def _normalize_string(s: str) -> str:
@@ -284,17 +266,7 @@ def _fold_alnum_with_map(text: str) -> tuple[str, list[int]]:
 
 def _strip_trailing_staff_credit(text: str) -> str:
     """Strip an accidentally concatenated trailing CJK credit suffix from a long Latin line."""
-    s = _normalize_string(text)
-    if not s:
-        return ""
-    m = _STAFF_CREDIT_RE.search(s)
-    if (
-        m
-        and _is_cjk(s[m.start() : m.end()])
-        and len(re.findall(r"[A-Za-z]", s[: m.start()])) >= 12
-    ):
-        return s[: m.start()].strip()
-    return s
+    return strip_trailing_staff_credit(_normalize_string(text), min_latin_chars=12)
 
 
 def _stray_non_ascii_count(text: str) -> int:

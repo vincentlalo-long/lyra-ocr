@@ -7,6 +7,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 from typing import Any, Sequence
 
+from lyra_ocr.classify import is_credit_or_staff_text
 from lyra_ocr.config import DEFAULT_LAYER_DISCOVERY_THRESHOLDS, LayerDiscoveryThresholds
 from lyra_ocr.lang import detect_line_lang, predict_layer_lang, vote_layer_lang
 from lyra_ocr.track import DetectionOccurrence, TextSegment, TextTrack, string_similarity
@@ -66,15 +67,15 @@ def _script_family(text: str) -> str:
     return best_name if best_count > 0 else "other"
 
 
-def _is_in_recurring_lyric_band(
+def is_in_recurring_lyric_band(
     idx: int,
-    track_info: Sequence[dict[str, Any]],
+    items: Sequence[dict[str, Any]],
     cfg: LayerDiscoveryThresholds,
 ) -> bool:
-    """Return True when track ``idx`` sits in a recurring non-simultaneous subtitle band."""
-    a = track_info[idx]
+    """Return True when item ``idx`` sits in a recurring non-simultaneous subtitle band."""
+    a = items[idx]
     texts: list[str] = []
-    for j, b in enumerate(track_info):
+    for j, b in enumerate(items):
         if b["script_family"] != a["script_family"]:
             continue
         if abs(b["cy"] - a["cy"]) > cfg.cluster_cy_tolerance:
@@ -87,11 +88,10 @@ def _is_in_recurring_lyric_band(
         if not aligned:
             continue
         if j != idx:
-            ta, tb = a["track"], b["track"]
-            ov = min(int(ta.end_ms), int(tb.end_ms)) - max(int(ta.start_ms), int(tb.start_ms))
+            ov = min(int(a["end_ms"]), int(b["end_ms"])) - max(int(a["start_ms"]), int(b["start_ms"]))
             if ov > 0:
                 continue
-        if b["text"]:
+        if b["text"] and not is_credit_or_staff_text(b["text"]):
             texts.append(b["text"])
     if len(texts) < cfg.credit_wall_recurring_band_min_distinct:
         return False
@@ -107,40 +107,38 @@ def _credit_wall_co_aligned(a: dict[str, Any], b: dict[str, Any], cfg: LayerDisc
     return horiz_overlap and abs(a["cx"] - b["cx"]) <= cfg.credit_wall_max_overlap_cx_diff
 
 
-def _detect_credit_wall_indices(
-    track_info: Sequence[dict[str, Any]],
+def detect_credit_wall_indices(
+    items: Sequence[dict[str, Any]],
     cfg: LayerDiscoveryThresholds,
 ) -> set[int]:
-    """Identify tracks appearing inside a simultaneous multi-row credit/cast wall.
+    """Identify items appearing inside a simultaneous multi-row credit/cast wall.
 
     A credit wall renders >= ``credit_wall_min_simultaneous`` contiguous distinct vertical
     rows (max adjacent row gap <= ``credit_wall_max_adj_y_gap``) of the same script family
     simultaneously in the same aligned column spanning at least ``credit_wall_min_y_span``.
-    Tracks sitting inside an established recurring lyric band are protected from contagion.
+    Items sitting inside an established recurring lyric band are protected from contagion.
     """
-    n = len(track_info)
+    n = len(items)
     if n < cfg.credit_wall_min_simultaneous:
         return set()
 
     flagged: set[int] = set()
-    for i, a in enumerate(track_info):
-        ta = a["track"]
-        a_start, a_end = int(ta.start_ms), int(ta.end_ms)
+    for i, a in enumerate(items):
+        a_start, a_end = int(a["start_ms"]), int(a["end_ms"])
         a_dur = max(1, a_end - a_start)
         fam_a = a["script_family"]
         if fam_a == "other":
             continue
-        if _is_in_recurring_lyric_band(i, track_info, cfg):
+        if is_in_recurring_lyric_band(i, items, cfg):
             continue
 
         co_cys: list[float] = [a["cy"]]
-        for j, b in enumerate(track_info):
+        for j, b in enumerate(items):
             if i == j or b["script_family"] != fam_a:
                 continue
             if not _credit_wall_co_aligned(a, b, cfg):
                 continue
-            tb = b["track"]
-            b_start, b_end = int(tb.start_ms), int(tb.end_ms)
+            b_start, b_end = int(b["start_ms"]), int(b["end_ms"])
             ov = min(a_end, b_end) - max(a_start, b_start)
             if ov <= 0:
                 continue
@@ -236,6 +234,8 @@ def discover_layers(
         tr.features["line_lang"] = line_lang
         track_info.append({
             "track": tr,
+            "start_ms": int(tr.start_ms),
+            "end_ms": int(tr.end_ms),
             "x1": x1,
             "cx": cx,
             "x2": x2,
@@ -250,7 +250,7 @@ def discover_layers(
 
     # Detect simultaneous multi-row credit/cast walls before clustering so cast rows
     # never contaminate same-Y lyric streams from earlier in the video.
-    credit_wall_indices = _detect_credit_wall_indices(track_info, cfg)
+    credit_wall_indices = detect_credit_wall_indices(track_info, cfg)
     for idx in credit_wall_indices:
         track_info[idx]["is_credit_wall"] = True
 

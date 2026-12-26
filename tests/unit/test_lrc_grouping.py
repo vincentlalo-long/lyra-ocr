@@ -1,19 +1,23 @@
 import pytest
 from lyra_ocr.lyric.models import LyricCue
-from lyra_ocr.lyric.grouping import dedupe_and_group, merge_duplicate_layers, consolidate_language_layers, _bbox_iou
+from lyra_ocr.lyric.grouping import dedupe_and_group, merge_duplicate_layers, consolidate_language_layers
+from lyra_ocr.track import bbox_iou
 
 
 def test_bbox_iou():
     box1 = [0, 0, 100, 100]
     box2 = [0, 0, 100, 100]
-    assert _bbox_iou(box1, box2) == 1.0
+    assert bbox_iou(box1, box2) == 1.0
 
     box3 = [200, 200, 300, 300]
-    assert _bbox_iou(box1, box3) == 0.0
+    assert bbox_iou(box1, box3) == 0.0
 
     box4 = [50, 0, 150, 100]
-    iou = _bbox_iou(box1, box4)
+    iou = bbox_iou(box1, box4)
     assert 0.3 < iou < 0.4
+
+    assert bbox_iou([], box1) == 0.0
+    assert bbox_iou([0, 0, 10], box1) == 0.0
 
 
 def test_dedupe_duplicate_tracks_within_window():
@@ -2509,5 +2513,195 @@ def test_dedupe_absorbs_karaoke_short_tail_and_cjk_remnant():
     )
     res_zh = dedupe_and_group([c_zh, c_zh_rem], sample_interval_ms=1000)
     assert [c.text for c in res_zh] == ["比起創傷帶來的痛苦那些重要場景在那之中的"]
+
+
+def test_merge_duplicate_cues_pass_max_gap_preserves_dual_vocal_voice_band():
+    from lyra_ocr.config import DEFAULT_GROUPING_THRESHOLDS
+    from lyra_ocr.lyric.grouping import _merge_duplicate_cues_pass
+
+    harmony_1 = LyricCue(
+        start_ms=1000,
+        end_ms=1500,
+        text="Quiet harmony phrase",
+        lang="en",
+        layer_id=1,
+        confidence=0.95,
+        y_center=0.20,
+        bbox=[100, 130, 500, 160],
+        source_track_ids=[1],
+    )
+    lead = LyricCue(
+        start_ms=1200,
+        end_ms=2600,
+        text="Completely different lead vocal line",
+        lang="en",
+        layer_id=1,
+        confidence=0.98,
+        y_center=0.80,
+        bbox=[100, 560, 700, 595],
+        source_track_ids=[2],
+    )
+    harmony_2 = LyricCue(
+        start_ms=1600,
+        end_ms=2500,
+        text="Quiet harmony phrase",
+        lang="en",
+        layer_id=1,
+        confidence=0.96,
+        y_center=0.20,
+        bbox=[100, 130, 500, 160],
+        source_track_ids=[3],
+    )
+
+    merged = _merge_duplicate_cues_pass(
+        [harmony_1, lead, harmony_2],
+        None,
+        DEFAULT_GROUPING_THRESHOLDS,
+        max_gap_ms=1000,
+    )
+    assert len(merged) == 2
+    harmony_out = [c for c in merged if c.y_center < 0.5]
+    assert len(harmony_out) == 1
+    assert harmony_out[0].start_ms == 1000
+    assert harmony_out[0].end_ms == 2500
+    assert harmony_out[0].source_track_ids == [1, 3]
+
+    # Gap > merge_overlap_gap_ms (500 > 200) still merges across concurrent lead at y=0.80.
+    harmony_gap = LyricCue(
+        start_ms=2000,
+        end_ms=3000,
+        text="Quiet harmony phrase",
+        lang="en",
+        layer_id=1,
+        confidence=0.96,
+        y_center=0.20,
+        bbox=[100, 130, 500, 160],
+        source_track_ids=[4],
+    )
+    merged_gap = _merge_duplicate_cues_pass(
+        [
+            LyricCue(
+                start_ms=1000,
+                end_ms=1500,
+                text="Quiet harmony phrase",
+                lang="en",
+                layer_id=1,
+                confidence=0.95,
+                y_center=0.20,
+                bbox=[100, 130, 500, 160],
+                source_track_ids=[1],
+            ),
+            LyricCue(
+                start_ms=1200,
+                end_ms=2800,
+                text="Completely different lead vocal line",
+                lang="en",
+                layer_id=1,
+                confidence=0.98,
+                y_center=0.80,
+                bbox=[100, 560, 700, 595],
+                source_track_ids=[2],
+            ),
+            harmony_gap,
+        ],
+        None,
+        DEFAULT_GROUPING_THRESHOLDS,
+        max_gap_ms=1000,
+    )
+    assert len(merged_gap) == 2
+
+    # Tight max_gap_ms=50 prevents merging across gap_ms=100.
+    unmerged = _merge_duplicate_cues_pass(
+        [
+            LyricCue(
+                start_ms=1000,
+                end_ms=1500,
+                text="Quiet harmony phrase",
+                lang="en",
+                layer_id=1,
+                confidence=0.95,
+                y_center=0.20,
+                bbox=[100, 130, 500, 160],
+                source_track_ids=[1],
+            ),
+            LyricCue(
+                start_ms=1600,
+                end_ms=2500,
+                text="Quiet harmony phrase",
+                lang="en",
+                layer_id=1,
+                confidence=0.96,
+                y_center=0.20,
+                bbox=[100, 130, 500, 160],
+                source_track_ids=[3],
+            ),
+        ],
+        None,
+        DEFAULT_GROUPING_THRESHOLDS,
+        max_gap_ms=50,
+    )
+    assert len(unmerged) == 2
+
+
+def test_join_horizontal_same_y_fragments_skips_credit_and_oversized_boxes():
+    from lyra_ocr.config import DEFAULT_GROUPING_THRESHOLDS
+    from lyra_ocr.lyric.grouping import _join_horizontal_same_y_fragments
+
+    # 1. Credit fragment must not be concatenated with adjacent same-Y cue.
+    credit_left = LyricCue(
+        start_ms=1000,
+        end_ms=3000,
+        text="監督: 山田太郎",
+        lang="ja",
+        layer_id=1,
+        confidence=0.98,
+        y_center=0.50,
+        bbox=[100, 340, 300, 380],
+        source_track_ids=[1],
+    )
+    lyric_right = LyricCue(
+        start_ms=1000,
+        end_ms=3000,
+        text="光の世界へ",
+        lang="ja",
+        layer_id=1,
+        confidence=0.98,
+        y_center=0.50,
+        bbox=[310, 340, 500, 380],
+        source_track_ids=[2],
+    )
+    res_credit = _join_horizontal_same_y_fragments(
+        [credit_left, lyric_right], DEFAULT_GROUPING_THRESHOLDS
+    )
+    assert len(res_credit) == 2
+
+    # 2. Oversized boxes (h=140 at y_center=0.50 -> inferred frame_h=720, 140 > 0.15*720=108).
+    big_left = LyricCue(
+        start_ms=1000,
+        end_ms=3000,
+        text="Hello",
+        lang="en",
+        layer_id=1,
+        confidence=0.98,
+        y_center=0.50,
+        bbox=[100, 290, 300, 430],
+        source_track_ids=[3],
+    )
+    big_right = LyricCue(
+        start_ms=1000,
+        end_ms=3000,
+        text="World",
+        lang="en",
+        layer_id=1,
+        confidence=0.98,
+        y_center=0.50,
+        bbox=[315, 290, 515, 430],
+        source_track_ids=[4],
+    )
+    res_big = _join_horizontal_same_y_fragments(
+        [big_left, big_right], DEFAULT_GROUPING_THRESHOLDS
+    )
+    assert len(res_big) == 2
+
 
 

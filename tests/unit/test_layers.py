@@ -472,5 +472,27 @@ def test_discover_layers_prevents_credit_wall_contagion_and_logo_height_mixing()
     assert 1304 not in lyric_tids
 
 
+def test_recurring_lyric_band_ignores_credit_texts():
+    from lyra_ocr.config import DEFAULT_LAYER_DISCOVERY_THRESHOLDS
+    from lyra_ocr.layers import is_in_recurring_lyric_band
+
+    credit_texts = ["監督: A", "作曲: B", "編曲: C", "色彩設計: D", "撮影監督: E"]
+    items = [
+        {
+            "cy": 0.85,
+            "cx": 0.50,
+            "x1": 0.35,
+            "x2": 0.65,
+            "start_ms": i * 5000,
+            "end_ms": i * 5000 + 3000,
+            "script_family": "cjk",
+            "text": txt,
+        }
+        for i, txt in enumerate(credit_texts)
+    ]
+    assert not is_in_recurring_lyric_band(0, items, DEFAULT_LAYER_DISCOVERY_THRESHOLDS)
+
+
+
 
 

@@ -8,6 +8,7 @@ from abc import ABC, abstractmethod
 from typing import Any
 
 from lyra_ocr.track import (
+    SAME_TEXT_SIMILARITY,
     DetectionOccurrence,
     TextSegment,
     TextTrack,
@@ -21,9 +22,6 @@ from lyra_ocr.track import (
 #: new text object rather than OCR jitter of the previous one. Measured on lyric
 #: fixtures: consecutive lines score 0.27-0.43, single-character OCR jitter 0.96+.
 TURNOVER_SPLIT_SIMILARITY = 0.60
-
-#: Text similarity at or above which a detection continues the current segment.
-SAME_TEXT_SIMILARITY = 0.85
 
 
 class BaseTracker(ABC):

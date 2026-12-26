@@ -542,6 +542,25 @@ def compute_ocr_reference_coverage(
     return min(1.0, max(0.0, prev[m] / len(clean_ocr)))
 
 
+def select_best_ref_bundle(
+    ocr_texts: list[str],
+    candidates: list[ReferenceBundle],
+) -> tuple[ReferenceBundle | None, float]:
+    """Rank reference candidates by OCR subsequence coverage, synced flag, and line count."""
+    best_bundle: ReferenceBundle | None = None
+    best_rank: tuple[float, int, int] = (-1.0, -1, -1)
+    best_cov = 0.0
+    for cand in candidates:
+        if not cand or not cand.lines:
+            continue
+        cov = compute_ocr_reference_coverage(ocr_texts, [line.text for line in cand.lines])
+        rank = (cov, 1 if cand.synced else 0, len(cand.lines))
+        if rank > best_rank:
+            best_rank = rank
+            best_cov = cov
+            best_bundle = cand
+    return best_bundle, best_cov
+
 
 def load_reference_file(path_str: str) -> list[str]:
     """Read a local ``.lrc``/``.txt`` reference file. Missing file -> []."""

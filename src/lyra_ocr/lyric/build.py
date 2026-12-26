@@ -46,8 +46,7 @@ from lyra_ocr.layers import refresh_dict_tracks_layers
 from lyra_ocr.lyric.event_graph import verify_multilingual_lyric_events
 from lyra_ocr.lyric.export import write_cues_json, write_lrc, write_lrc_layers
 from lyra_ocr.lyric.grouping import (
-    _merge_cue_into_target,
-    _should_merge_duplicate_cue,
+    _merge_duplicate_cues_pass,
     consolidate_language_layers,
     dedupe_and_group,
     merge_duplicate_layers,
@@ -74,6 +73,7 @@ from lyra_ocr.lyric.reference import (
     reference_cache_dir,
     reference_cache_key,
     save_cached_reference_bundle,
+    select_best_ref_bundle,
     select_reference_lines,
 )
 
@@ -1173,7 +1173,7 @@ def _select_best_ref_bundle_for_buckets(
     if not candidates:
         return None, 0.0
     if not ocr_buckets:
-        return _select_best_ref_bundle([], candidates)
+        return select_best_ref_bundle([], candidates)
 
     best_bundle: ReferenceBundle | None = None
     best_rank: tuple[float, int, int] = (-1.0, -1, -1)
@@ -1206,76 +1206,6 @@ def _select_best_ref_bundle_for_buckets(
         if rank > best_rank:
             best_rank = rank
             best_cov = cand_cov
-            best_bundle = cand
-    return best_bundle, best_cov
-
-
-def _sort_and_flicker_dedupe_layer(
-    layer_cues: list[LyricCue],
-    *,
-    asr_transcript: Any = None,
-    sample_interval_ms: int = 0,
-) -> list[LyricCue]:
-    """Sort a single layer chronologically and merge overlapping/fade flicker duplicates."""
-    ordered = sorted(layer_cues, key=lambda c: (c.start_ms, c.end_ms))
-    if len(ordered) <= 1:
-        return ordered
-    cfg = DEFAULT_GROUPING_THRESHOLDS
-    eff_fade_gap = (
-        max(cfg.fade_max_gap_ms, int(round(sample_interval_ms * 1.25)))
-        if sample_interval_ms > 0
-        else cfg.fade_max_gap_ms
-    )
-    deduped: list[LyricCue] = []
-    for cue in ordered:
-        max_dissimilar_start = -1
-        intervening_by_id: dict[int, bool] = {}
-        for existing in reversed(deduped):
-            intervening_by_id[id(existing)] = max_dissimilar_start > existing.start_ms
-            if (
-                existing.start_ms < cue.start_ms
-                and string_similarity(existing.text, cue.text) < cfg.dedupe_text_similarity
-                and existing.start_ms > max_dissimilar_start
-            ):
-                max_dissimilar_start = existing.start_ms
-
-        matched: LyricCue | None = None
-        for existing in deduped:
-            max_flicker_gap = max(cfg.merge_overlap_gap_ms, eff_fade_gap)
-            if (cue.start_ms - existing.end_ms) > max_flicker_gap:
-                continue
-            if _should_merge_duplicate_cue(
-                existing,
-                cue,
-                asr_transcript,
-                cfg,
-                has_intervening_same_layer_cue=intervening_by_id[id(existing)],
-                sample_interval_ms=sample_interval_ms,
-            ):
-                matched = existing
-                break
-        if matched is not None:
-            _merge_cue_into_target(matched, cue, cfg)
-        else:
-            deduped.append(cue)
-    return sorted(deduped, key=lambda c: (c.start_ms, c.end_ms))
-
-
-def _select_best_ref_bundle(
-    ocr_texts: list[str],
-    candidates: list[ReferenceBundle],
-) -> tuple[ReferenceBundle | None, float]:
-    best_bundle: ReferenceBundle | None = None
-    best_rank: tuple[float, int, int] = (-1.0, -1, -1)
-    best_cov = 0.0
-    for cand in candidates:
-        if not cand or not cand.lines:
-            continue
-        cov = compute_ocr_reference_coverage(ocr_texts, [line.text for line in cand.lines])
-        rank = (cov, 1 if cand.synced else 0, len(cand.lines))
-        if rank > best_rank:
-            best_rank = rank
-            best_cov = cov
             best_bundle = cand
     return best_bundle, best_cov
 
@@ -1783,11 +1713,23 @@ def build_lrc_from_artifacts(
         layer_groups: dict[Any, list[LyricCue]] = defaultdict(list)
         for c in cues:
             layer_groups[c.layer_id].append(c)
+        grp_cfg = DEFAULT_GROUPING_THRESHOLDS
+        eff_fade_gap = (
+            max(grp_cfg.fade_max_gap_ms, int(round(sample_interval_ms * 1.25)))
+            if sample_interval_ms > 0
+            else grp_cfg.fade_max_gap_ms
+        )
+        max_flicker_gap = max(grp_cfg.merge_overlap_gap_ms, eff_fade_gap)
         for lid in list(layer_groups.keys()):
-            layer_groups[lid] = _sort_and_flicker_dedupe_layer(
-                layer_groups[lid],
-                asr_transcript=asr_for_lang_ops,
-                sample_interval_ms=sample_interval_ms,
+            layer_groups[lid] = sorted(
+                _merge_duplicate_cues_pass(
+                    layer_groups[lid],
+                    asr_for_lang_ops,
+                    grp_cfg,
+                    sample_interval_ms=sample_interval_ms,
+                    max_gap_ms=max_flicker_gap,
+                ),
+                key=lambda c: (c.start_ms, c.end_ms),
             )
 
         norm_vocal = (vocal_lang or "").strip().lower()
@@ -1830,7 +1772,7 @@ def build_lrc_from_artifacts(
                     layer_ref_candidates = [asr_ref]
 
             if layer_ref_candidates:
-                best_bundle, best_cov = _select_best_ref_bundle(
+                best_bundle, best_cov = select_best_ref_bundle(
                     [c.text for c in layer_cues], layer_ref_candidates
                 )
                 is_manual_bundle = best_bundle is not None and best_bundle.source == "manual"

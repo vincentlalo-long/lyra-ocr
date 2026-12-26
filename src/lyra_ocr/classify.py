@@ -111,6 +111,21 @@ _SIGNOFF_WORD_RE = re.compile(r"^watching[!！.]*$", re.IGNORECASE)
 _CJK_KANA_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff]")
 
 
+def strip_trailing_staff_credit(text: str, *, min_latin_chars: int = 12) -> str:
+    """Strip an accidentally concatenated trailing CJK credit suffix from a long Latin line."""
+    s = (text or "").strip()
+    if not s:
+        return ""
+    m = _STAFF_CREDIT_RE.search(s)
+    if (
+        m
+        and _CJK_KANA_RE.search(s[m.start() : m.end()])
+        and len(re.findall(r"[A-Za-z]", s[: m.start()])) >= min_latin_chars
+    ):
+        return s[: m.start()].strip()
+    return s
+
+
 def _effective_word_count(text: str) -> int:
     """Count word units so unspaced CJK/Kana lines (>=4 chars) aren't treated as 1 word."""
     stripped = (text or "").strip()

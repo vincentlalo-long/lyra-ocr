@@ -7,6 +7,7 @@ from collections import defaultdict
 from dataclasses import replace
 from typing import Any
 
+from lyra_ocr.classify import is_credit_or_staff_text
 from lyra_ocr.config import DEFAULT_GROUPING_THRESHOLDS, GroupingThresholds
 from lyra_ocr.lang import get_language_profile
 from lyra_ocr.lyric.layer_consolidation import (
@@ -28,6 +29,7 @@ from lyra_ocr.track import (
     _canonical_alnum,
     _is_ocr_confusable_delta,
     _levenshtein,
+    bbox_iou,
     string_similarity,
 )
 
@@ -39,24 +41,6 @@ __all__ = [
     "share_solitary_cross_layer_cues",
     "synchronize_parallel_layer_timestamps",
 ]
-
-
-def _bbox_iou(box_a: list[int], box_b: list[int]) -> float:
-    if not box_a or not box_b or len(box_a) < 4 or len(box_b) < 4:
-        return 0.0
-    x1 = max(box_a[0], box_b[0])
-    y1 = max(box_a[1], box_b[1])
-    x2 = min(box_a[2], box_b[2])
-    y2 = min(box_a[3], box_b[3])
-
-    inter = max(0, x2 - x1) * max(0, y2 - y1)
-    if inter <= 0:
-        return 0.0
-
-    area_a = max(0, box_a[2] - box_a[0]) * max(0, box_a[3] - box_a[1])
-    area_b = max(0, box_b[2] - box_b[0]) * max(0, box_b[3] - box_b[1])
-    union = area_a + area_b - inter
-    return inter / union if union > 0 else 0.0
 
 
 def _merge_cue_words(
@@ -125,6 +109,8 @@ def _join_horizontal_same_y_fragments(band: list[LyricCue], cfg: GroupingThresho
     out: list[LyricCue] = []
 
     def _can_join_cues(left: LyricCue, right: LyricCue) -> tuple[bool, float, float]:
+        if is_credit_or_staff_text(left.text) or is_credit_or_staff_text(right.text):
+            return False, 0.0, 1.0
         # Require substantial temporal overlap (or identical 1-frame timestamp)
         l_dur = max(1, left.end_ms - left.start_ms)
         r_dur = max(1, right.end_ms - right.start_ms)
@@ -136,6 +122,10 @@ def _join_horizontal_same_y_fragments(band: list[LyricCue], cfg: GroupingThresho
         rx1, ry1, rx2, ry2 = right.bbox
         lh, rh = max(1, ly2 - ly1), max(1, ry2 - ry1)
         lw, rw = max(1, lx2 - lx1), max(1, rx2 - rx1)
+        if 0.05 < left.y_center < 0.95:
+            frame_h = (ly1 + ly2) / (2.0 * left.y_center)
+            if frame_h > 0 and max(lh, rh) > 0.15 * frame_h:
+                return False, 0.0, 1.0
         y_ov = min(ly2, ry2) - max(ly1, ry1)
         if y_ov < 0.50 * min(lh, rh) or (min(lh, rh) / max(lh, rh)) < 0.65:
             return False, 0.0, 1.0
@@ -940,7 +930,7 @@ def _should_merge_duplicate_cue(
         return False
 
     y_diff = abs(existing.y_center - cue.y_center)
-    iou = _bbox_iou(existing.bbox, cue.bbox)
+    iou = bbox_iou(existing.bbox, cue.bbox)
     if y_diff > cfg.dedupe_max_y_diff and iou < cfg.dedupe_min_bbox_iou:
         return False
 
@@ -1170,6 +1160,7 @@ def _merge_duplicate_cues_pass(
     cfg: GroupingThresholds,
     *,
     sample_interval_ms: int = 0,
+    max_gap_ms: int | None = None,
 ) -> list[LyricCue]:
     sorted_cues = sorted(cues, key=_cue_sort_key)
     merged: list[LyricCue] = []
@@ -1210,6 +1201,8 @@ def _merge_duplicate_cues_pass(
         matched_target: LyricCue | None = None
         for existing in merged:
             if id(existing) not in intervening_by_id:
+                continue
+            if max_gap_ms is not None and (cue.start_ms - existing.end_ms) > max_gap_ms:
                 continue
             if _should_merge_duplicate_cue(
                 existing,

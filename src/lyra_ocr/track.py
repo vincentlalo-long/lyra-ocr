@@ -16,9 +16,14 @@ from typing import Any, Optional
 
 from lyra_ocr.config import DEFAULT_GROUPING_THRESHOLDS
 
+#: Text similarity at or above which a detection continues the current segment.
+SAME_TEXT_SIMILARITY = 0.85
+
 
 def bbox_iou(boxA: list[int] | list[float], boxB: list[int] | list[float]) -> float:
     """Calculate Intersection over Union (IoU) of two [xmin, ymin, xmax, ymax] boxes."""
+    if not boxA or not boxB or len(boxA) < 4 or len(boxB) < 4:
+        return 0.0
     xA = max(boxA[0], boxB[0])
     yA = max(boxA[1], boxB[1])
     xB = min(boxA[2], boxB[2])
@@ -586,7 +591,7 @@ def _merge_occurrences(dst: TextTrack, src: TextTrack) -> None:
             continue
 
         latest = dst.segments[-1]
-        if string_similarity(occ.text_norm, latest.text) >= 0.85:
+        if string_similarity(occ.text_norm, latest.text) >= SAME_TEXT_SIMILARITY:
             latest.end_ms = occ.timestamp_ms
             latest.num_occurrences += 1
             latest.confidence = (
