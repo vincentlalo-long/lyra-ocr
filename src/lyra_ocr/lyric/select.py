@@ -508,6 +508,17 @@ def select_cues(
                 final_text = seg_human_text
                 raw_text = seg.get("text") or features.get("dominant_text") or seg_human_text
                 corr_info = CorrectionInfo(method="human", changed=True, confidence=1.0)
+            elif (
+                (seg.get("vlm_repaired") or (features.get("vlm_repaired") and len(segments) <= 1))
+                and (seg.get("text") or features.get("dominant_text"))
+            ):
+                final_text = str(seg.get("text") or features.get("dominant_text") or "").strip()
+                raw_text = str(features.get("ctc_dominant_text") or final_text)
+                corr_info = CorrectionInfo(
+                    method="vlm_strip",
+                    changed=(final_text != raw_text),
+                    confidence=float(features.get("vlm_confidence") or seg.get("confidence") or 0.9),
+                )
             else:
                 final_text, raw_text, corr_info = correct_text(
                     track,
@@ -599,6 +610,14 @@ def select_cues(
                 cue_flags.append("reference_rescue")
             if seg_lockstep_verified and "multilingual_lockstep_verified" not in cue_flags:
                 cue_flags.append("multilingual_lockstep_verified")
+            for vlm_flag in (
+                "vlm_hallucination_guarded",
+                "vlm_strip_repaired",
+                "vlm_strip_verified",
+                "vlm_lyric_layer_support",
+            ):
+                if vlm_flag in qa_flags and vlm_flag not in cue_flags:
+                    cue_flags.append(vlm_flag)
 
             seg_start_ms = int(seg.get("start_ms", track.get("start_ms", 0)))
             seg_end_ms = int(seg.get("end_ms", seg_start_ms))

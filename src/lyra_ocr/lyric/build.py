@@ -2142,6 +2142,12 @@ def build_lrc_from_artifacts(
     reference_config: ReferenceConfig | None = None,
     source_url: str | None = None,
     enhanced: bool | None = None,
+    use_vlm_hybrid: bool = False,
+    vlm_client: Any = None,
+    vlm_config: Any = None,
+    vlm_cache_dir: str | Path | None = None,
+    vlm_dry_run: bool = False,
+    vlm_preview_dir: str | Path | None = None,
 ) -> dict[str, Any]:
     art_path = Path(artifacts_dir)
     out_path = Path(out_lrc)
@@ -2181,6 +2187,8 @@ def build_lrc_from_artifacts(
             art_path, enable_asr=bool(reference_cfg.enable_asr)
         ),
     }
+    if use_vlm_hybrid:
+        target_options["use_vlm_hybrid"] = True
 
     ref_cache = reference_cache_dir(art_path) if use_online_reference else None
     cues_json_path = out_path.with_suffix(".cues.json")
@@ -2222,6 +2230,33 @@ def build_lrc_from_artifacts(
         duration_ms,
         sample_interval_ms=init_sample_interval_ms,
     )
+
+    vlm_report = None
+    if use_vlm_hybrid:
+        from lyra_ocr.vlm.pipeline import run_vlm_hybrid_stage
+
+        vlm_report = run_vlm_hybrid_stage(
+            art_path,
+            tracks,
+            frame_width=frame_width,
+            frame_height=frame_height,
+            client=vlm_client,
+            config=vlm_config,
+            cache_dir=vlm_cache_dir,
+            dry_run=vlm_dry_run,
+            preview_dir=vlm_preview_dir,
+        )
+        if (
+            vlm_report.strip_result.n_vlm_repairs_accepted > 0
+            or vlm_report.strip_result.n_review_rescued > 0
+        ):
+            refresh_dict_tracks_layers(
+                tracks,
+                frame_width,
+                frame_height,
+                duration_ms,
+                sample_interval_ms=init_sample_interval_ms,
+            )
 
     tracker_raw = manifest.get("tracker")
     tracker_name = tracker_raw.get("name", "bytetrack") if isinstance(tracker_raw, dict) else (tracker_raw or "bytetrack")
@@ -2319,7 +2354,7 @@ def build_lrc_from_artifacts(
     reference_warnings.extend(audit_warnings)
 
     # 7. Export LRC layers and .cues.json
-    return _export_lrc_and_cues(
+    export_summary = _export_lrc_and_cues(
         out_path, cues_json_path, art_path, cues, metadata,
         video_id=video_id, eff_video_path=eff_video_path, duration_ms=duration_ms,
         tracker_name=tracker_name, skipped=skipped, target_options=target_options,
@@ -2328,6 +2363,9 @@ def build_lrc_from_artifacts(
         ref_bundle_warnings=ref_bundle_warnings, primary_ref_bundle=primary_ref_bundle,
         eff_enhanced=eff_enhanced, vocal_lang=vocal_lang, enable_asr=bool(reference_cfg.enable_asr),
     )
+    if vlm_report is not None:
+        export_summary["vlm_hybrid"] = vlm_report.to_dict()
+    return export_summary
 
 
 def build_lrc_from_video(
