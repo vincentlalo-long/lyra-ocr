@@ -18,6 +18,7 @@ from lyra_ocr.lang import (
     romaji_score,
     vote_layer_lang,
 )
+from lyra_ocr.lang_lm import TARGET_LATIN_LANGS, compute_script_stats, normalize_latin_for_lm
 from lyra_ocr.lyric.models import LyricCue, _word_timing_fits_span
 from lyra_ocr.track import string_similarity
 
@@ -228,6 +229,25 @@ def _detect_parallel_bilingual_langs(
         return ("es", "en")
     if sec_es >= min_es and sec_es >= ratio * dom_es:
         return ("en", "es")
+
+    dom_pred = predict_layer_lang([c.text for c in dom_cues])
+    sec_pred = predict_layer_lang([c.text for c in sec_cues])
+    if (
+        dom_pred.lang in ("", "und", "und-Latn")
+        or sec_pred.lang in ("", "und", "und-Latn")
+        or dom_pred.lang == sec_pred.lang
+    ):
+        return None
+
+    def _is_dominant(target_cues: list[LyricCue], other_cues: list[LyricCue], pred: Any) -> bool:
+        if pred.lang in TARGET_LATIN_LANGS:
+            own_share = _layer_token_share(target_cues, pred.lang)
+            other_share = _layer_token_share(other_cues, pred.lang)
+            return own_share >= min_es and own_share >= ratio * other_share
+        return float(pred.probs.get(pred.lang, 0.0)) >= 0.70
+
+    if _is_dominant(dom_cues, sec_cues, dom_pred) and _is_dominant(sec_cues, dom_cues, sec_pred):
+        return (dom_pred.lang, sec_pred.lang)
     return None
 
 
@@ -441,7 +461,7 @@ def share_solitary_cross_layer_cues(
     artist: str = "",
     channel: str = "",
 ) -> list[LyricCue]:
-    """Clone shared English cues into missing gaps of other major layers, preserving lang='en'."""
+    """Clone shared confident-language hooks into missing gaps of other major layers, preserving detected lang."""
     if not cues:
         return []
 
@@ -478,63 +498,82 @@ def share_solitary_cross_layer_cues(
                 or is_credit_or_staff_text(cue.text)
             ):
                 continue
-            line_pred = predict_line_lang(cue.text)
-            if line_pred.lang != "en":
+            cue_lang_pred = predict_line_lang(cue.text)
+            cue_share_lang = cue_lang_pred.lang
+            if cue_share_lang in ("", "und", "und-Latn"):
+                cue_share_lang = detect_line_lang(cue.text)
+            if cue_share_lang in ("", "und", "und-Latn"):
                 continue
 
-            # Count major layers showing English at this timestamp.
+            # Count major layers showing this hook's language at this timestamp.
             # Two valid sharing modes:
-            # 1) Solitary English hook: NO other major layer has a non-English cue
-            #    overlapping here. Allowed from an 'en' layer, or from a non-'en' spatial
-            #    layer (e.g. a centered English hook falling into the ja-Latn row) when
-            #    intrinsic English probability, word count, and vocal activity confirm it.
-            # 2) Parallel shared English line: >= 2 major layers already render the SAME
-            #    English lyric (e.g., EN + bottom shared JA/JA-Latn line in a 4-layer AMV),
-            #    even if a translation layer (e.g., ES) translates it into Spanish.
+            # 1) Solitary hook: NO other major layer has a different-language cue
+            #    overlapping here. Native-language solitary hooks share only for 'en'
+            #    (so untranslated native lines are not cloned across OCR misses);
+            #    foreign-language hooks inside another layer's spatial band (e.g. an
+            #    English hook in ja-Latn or a Spanish hook in ja) require intrinsic
+            #    confidence, length floor, and vocal activity.
+            # 2) Parallel shared hook: >= 2 major layers already render the SAME lyric
+            #    (e.g., EN + JA-Latn or JA + JA-Latn), even if a translation layer
+            #    renders another language at that timestamp.
             present_layers = {src_lid}
-            matching_en_layers = {src_lid}
-            has_non_en_overlap = False
+            matching_shared_layers = {src_lid}
+            has_other_lang_overlap = False
             for lid in major_lids:
                 if lid == src_lid:
                     continue
                 for oc in by_layer[lid]:
                     if _padded_overlap(oc, cue, pad):
-                        oc_is_en_text = detect_line_lang(oc.text) == "en"
-                        if oc_is_en_text and (
-                            oc.lang == "en" or string_similarity(oc.text, cue.text) >= 0.80
+                        oc_matches_lang = detect_line_lang(oc.text) == cue_share_lang
+                        if oc_matches_lang and (
+                            oc.lang == cue_share_lang or string_similarity(oc.text, cue.text) >= 0.80
                         ):
                             present_layers.add(lid)
                             if string_similarity(oc.text, cue.text) >= 0.80:
-                                matching_en_layers.add(lid)
+                                matching_shared_layers.add(lid)
                         else:
-                            has_non_en_overlap = True
+                            has_other_lang_overlap = True
                             if _substantive_overlap(oc, cue):
                                 present_layers.add(lid)
-            is_parallel_shared_en = len(matching_en_layers) >= 2
-            if not is_parallel_shared_en:
-                if has_non_en_overlap:
+            is_parallel_shared = len(matching_shared_layers) >= 2
+            if not is_parallel_shared:
+                if has_other_lang_overlap:
                     continue
-                if cue.lang != "en":
-                    en_prob = float(line_pred.probs.get("en", 0.0))
-                    n_en_words = len(re.findall(r"[A-Za-z']+", cue.text))
-                    if (
-                        en_prob < cfg.share_non_en_layer_min_en_prob
-                        or n_en_words < cfg.share_non_en_layer_min_words
-                    ):
-                        continue
+                if cue.lang == cue_share_lang and cue_share_lang != "en":
+                    continue
+                if cue.lang != cue_share_lang:
+                    if cue_share_lang in ("ja", "zh", "ko"):
+                        st = compute_script_stats(cue.text)
+                        script_chars = (
+                            (st.kana + st.cjk)
+                            if cue_share_lang == "ja"
+                            else st.cjk
+                            if cue_share_lang == "zh"
+                            else st.hangul
+                        )
+                        if cue_lang_pred.source != "script" or script_chars < 4:
+                            continue
+                    else:
+                        lang_prob = float(cue_lang_pred.probs.get(cue_share_lang, 0.0))
+                        n_words = len(normalize_latin_for_lm(cue.text).split())
+                        if (
+                            lang_prob < cfg.share_non_en_layer_min_en_prob
+                            or n_words < cfg.share_non_en_layer_min_words
+                        ):
+                            continue
                     if (
                         vocal_profile is not None
                         and vocal_active_ratio(vocal_profile, cue.start_ms, cue.end_ms)
                         < cfg.share_min_vocal_ratio
                     ):
                         continue
-            n_present_layers = len(matching_en_layers) if is_parallel_shared_en else len(present_layers)
+            n_present_layers = len(matching_shared_layers) if is_parallel_shared else len(present_layers)
 
             for dst_lid in major_lids:
                 if dst_lid in present_layers:
                     continue
                 dst_cues = by_layer[dst_lid]
-                overlap_fn = _substantive_overlap if is_parallel_shared_en else (lambda a, b: _padded_overlap(a, b, pad))
+                overlap_fn = _substantive_overlap if is_parallel_shared else (lambda a, b: _padded_overlap(a, b, pad))
                 if any(overlap_fn(dc, cue) for dc in dst_cues):
                     continue
                 if any(ac.layer_id == dst_lid and _padded_overlap(ac, cue, pad) for ac in added):
@@ -578,7 +617,7 @@ def share_solitary_cross_layer_cues(
                         review_reasons=list(cue.review_reasons),
                         words=[dict(w) for w in cue.words],
                         layer_id=dst_lid,
-                        lang="en",
+                        lang=cue_share_lang,
                     )
                 )
 

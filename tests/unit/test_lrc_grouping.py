@@ -2821,3 +2821,151 @@ def test_bbox_horizontally_contained_scales_padding_with_height():
     hd_parent = [100, 900, 500, 930]
     assert _bbox_horizontally_contained([86, 900, 486, 930], hd_parent)  # 14px outside
     assert not _bbox_horizontally_contained([84, 900, 484, 930], hd_parent)  # 16px outside
+
+
+def test_detect_parallel_bilingual_langs_supports_vietnamese_and_english():
+    from lyra_ocr.lyric.layer_consolidation import _detect_parallel_bilingual_langs
+
+    vi_lines = [
+        "Ánh nắng sớm nhẹ nhàng rơi trên phố",
+        "Tôi bước đi giữa những giấc mơ dài",
+        "Gió mùa thu thổi qua hàng cây xanh",
+        "Kỷ niệm xưa vẫn còn mãi trong tim",
+        "Đêm nay sao trời sáng rực trên cao",
+        "Em mỉm cười dưới cơn mưa chiều nay",
+        "Con đường về nhà nghe thật bình yên",
+        "Chờ đợi ngày mai nắng ấm quay về",
+        "Tiếng hát vang vọng khắp góc phố nhỏ",
+        "Chúng ta sẽ mãi bên nhau suốt đời",
+    ]
+    en_lines = [
+        "Morning sunlight gently falls on the street",
+        "I walk right through these endless dreams",
+        "The autumn wind blows past the green trees",
+        "Old memories remain deep inside my heart",
+        "Tonight the stars shine brightly above us",
+        "You smile beneath the afternoon rain today",
+        "The road back home feels so calm and quiet",
+        "Waiting for tomorrow when warm light returns",
+        "A gentle song echoes down the little lane",
+        "We will stay together for all of our lives",
+    ]
+    dom_cues = [
+        LyricCue(
+            start_ms=i * 3000 + 1000,
+            end_ms=i * 3000 + 3500,
+            text=txt,
+            layer_id=1,
+            lang="vi",
+            y_center=0.85,
+        )
+        for i, txt in enumerate(vi_lines)
+    ]
+    sec_cues = [
+        LyricCue(
+            start_ms=i * 3000 + 1000,
+            end_ms=i * 3000 + 3500,
+            text=txt,
+            layer_id=2,
+            lang="en",
+            y_center=0.92,
+        )
+        for i, txt in enumerate(en_lines)
+    ]
+
+    assert _detect_parallel_bilingual_langs(dom_cues, sec_cues, 0.85, 0.92, 0.9) == ("vi", "en")
+
+
+def test_share_solitary_cross_layer_cues_shares_non_english_hook_preserving_lang():
+    import numpy as np
+    from lyra_ocr.lang import predict_line_lang
+    from lyra_ocr.lyric.layer_consolidation import share_solitary_cross_layer_cues
+
+    hook_es = "Hasta mañana mi amor"
+    es_pred = predict_line_lang(hook_es)
+    assert es_pred.probs.get("es", 0.0) >= 0.85
+    assert len(hook_es.split()) >= 2
+
+    timestamps = [
+        (2000, 5000),
+        (6000, 9000),
+        (10000, 13000),
+        (13500, 15000),
+        (20000, 23000),
+        (24000, 27000),
+        (28000, 31000),
+        (32000, 35000),
+    ]
+    voiced = np.ones(1000, dtype=np.float32)
+
+    # Case A: Solitary foreign-language Spanish hook originating inside layer 0 (ja)
+    # during a clear gap (15000..20000ms) in layer 1 (vi).
+    cues_a: list[LyricCue] = []
+    for idx, (s, e) in enumerate(timestamps):
+        cues_a.append(LyricCue(start_ms=s, end_ms=e, text=f"日本語ライン{idx}", layer_id=0, lang="ja"))
+        cues_a.append(LyricCue(start_ms=s, end_ms=e, text=f"Dòng lời tiếng Việt {idx}", layer_id=1, lang="vi"))
+    cues_a.append(LyricCue(start_ms=16600, end_ms=18400, text=hook_es, layer_id=0, lang="ja"))
+
+    res_a = share_solitary_cross_layer_cues(cues_a, vocal_profile=voiced)
+    es_cloned = [c for c in res_a if c.layer_id == 1 and c.text == hook_es]
+    assert len(es_cloned) == 1
+    assert es_cloned[0].lang == "es"
+    assert "cross_layer_inherited" in es_cloned[0].qa_flags
+
+    # Case B: Parallel-shared non-English hook rendered by both layer 0 (ja) and
+    # layer 2 (ja-Latn) during a clear gap in layer 1 (vi).
+    hook_ja = "君の名前を呼んでいる"
+    cues_b: list[LyricCue] = []
+    for idx, (s, e) in enumerate(timestamps):
+        cues_b.append(LyricCue(start_ms=s, end_ms=e, text=f"日本語ライン{idx}", layer_id=0, lang="ja"))
+        cues_b.append(LyricCue(start_ms=s, end_ms=e, text=f"Dòng lời tiếng Việt {idx}", layer_id=1, lang="vi"))
+        cues_b.append(LyricCue(start_ms=s, end_ms=e, text=f"nihongo rain {idx}", layer_id=2, lang="ja-Latn"))
+    cues_b.append(LyricCue(start_ms=16600, end_ms=18400, text=hook_ja, layer_id=0, lang="ja"))
+    cues_b.append(LyricCue(start_ms=16600, end_ms=18400, text=hook_ja, layer_id=2, lang="ja-Latn"))
+
+    res_b = share_solitary_cross_layer_cues(cues_b, vocal_profile=voiced)
+    ja_cloned = [c for c in res_b if c.layer_id == 1 and c.text == hook_ja]
+    assert len(ja_cloned) == 1
+    assert ja_cloned[0].lang == "ja"
+    assert "cross_layer_inherited" in ja_cloned[0].qa_flags
+
+
+def test_share_solitary_cross_layer_cues_does_not_clone_normal_non_solitary_translation():
+    import numpy as np
+    from lyra_ocr.lyric.layer_consolidation import share_solitary_cross_layer_cues
+
+    timestamps = [
+        (2000, 5000),
+        (6000, 9000),
+        (10000, 13000),
+        (13500, 15000),
+        (20000, 23000),
+        (24000, 27000),
+        (28000, 31000),
+        (32000, 35000),
+    ]
+    voiced = np.ones(1000, dtype=np.float32)
+
+    # (i) Overlapping different-language translations at the same timestamp.
+    cues_overlap: list[LyricCue] = []
+    for idx, (s, e) in enumerate(timestamps):
+        cues_overlap.append(LyricCue(start_ms=s, end_ms=e, text=f"日本語ライン{idx}", layer_id=0, lang="ja"))
+        cues_overlap.append(LyricCue(start_ms=s, end_ms=e, text=f"Dòng lời tiếng Việt {idx}", layer_id=1, lang="vi"))
+    cues_overlap.append(LyricCue(start_ms=16600, end_ms=18400, text="君の名前を呼んでいる", layer_id=0, lang="ja"))
+    cues_overlap.append(LyricCue(start_ms=16600, end_ms=18400, text="Tôi đang gọi tên bạn", layer_id=1, lang="vi"))
+
+    res_overlap = share_solitary_cross_layer_cues(cues_overlap, vocal_profile=voiced)
+    assert not any(c.layer_id == 1 and c.text == "君の名前を呼んでいる" for c in res_overlap)
+    assert not any(c.layer_id == 0 and c.text == "Tôi đang gọi tên bạn" for c in res_overlap)
+    assert not any("cross_layer_inherited" in c.qa_flags for c in res_overlap)
+
+    # (ii) Normal single-layer ja cue during a gap in vi (not parallel-shared).
+    cues_native_gap: list[LyricCue] = []
+    for idx, (s, e) in enumerate(timestamps):
+        cues_native_gap.append(LyricCue(start_ms=s, end_ms=e, text=f"日本語ライン{idx}", layer_id=0, lang="ja"))
+        cues_native_gap.append(LyricCue(start_ms=s, end_ms=e, text=f"Dòng lời tiếng Việt {idx}", layer_id=1, lang="vi"))
+    cues_native_gap.append(LyricCue(start_ms=16600, end_ms=18400, text="君の名前を呼んでいる", layer_id=0, lang="ja"))
+
+    res_native_gap = share_solitary_cross_layer_cues(cues_native_gap, vocal_profile=voiced)
+    assert not any(c.layer_id == 1 and c.text == "君の名前を呼んでいる" for c in res_native_gap)
+    assert not any("cross_layer_inherited" in c.qa_flags for c in res_native_gap)
