@@ -24,6 +24,7 @@ _RETRYABLE_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
 
 # Reference Gemini 2.5 Flash pricing (USD per 1M tokens) for budget telemetry estimates.
 _MODEL_PRICING_PER_M: dict[str, tuple[float, float]] = {
+    "gemini-3.5-flash-lite": (0.10, 0.40),
     "gemini-2.5-flash": (0.30, 2.50),
     "gemini-2.5-flash-lite": (0.10, 0.40),
     "gemini-2.0-flash": (0.10, 0.40),
@@ -65,7 +66,7 @@ def resolve_gemini_api_key(
 def estimate_gemini_cost_usd(
     prompt_tokens: int,
     output_tokens: int,
-    model: str = "gemini-2.5-flash",
+    model: str = "gemini-3.5-flash-lite",
 ) -> float:
     """Estimate USD API cost from token counts using reference Gemini model pricing."""
     norm = (model or "").strip().lower()
@@ -144,7 +145,7 @@ class VLMTelemetry:
     image_bytes_sent: int = 0
     latency_ms: float = 0.0
     dry_run: bool = False
-    model: str = "gemini-2.5-flash"
+    model: str = "gemini-3.5-flash-lite"
 
     def to_dict(self) -> dict[str, Any]:
         return {

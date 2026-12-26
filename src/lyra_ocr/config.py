@@ -399,7 +399,7 @@ class TrackScoringWeights:
 class VLMHybridConfig:
     """Configuration for the event-triggered Stage 2A/2B VLM hybrid pipeline."""
 
-    model: str = "gemini-2.5-flash"
+    model: str = "gemini-3.5-flash-lite"
     api_base_url: str = "https://generativelanguage.googleapis.com/v1beta"
     timeout_s: float = 45.0
     max_retries: int = 3
