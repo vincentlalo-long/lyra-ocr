@@ -201,6 +201,27 @@ def _layer_priority_key(
     return (tier, -n_cues, lang_pref, lang)
 
 
+def _prepare_export_cues(cues: list[LyricCue]) -> list[LyricCue]:
+    """Filter empty lines and duplicate (centisecond, text) entries so .lrc and .cues.json counts match."""
+    sorted_cues = sorted(cues, key=lambda c: (c.start_ms, c.y_center))
+    out: list[LyricCue] = []
+    seen: set[tuple[int, str]] = set()
+    prev_start_ms = 0
+    for cue in sorted_cues:
+        cleaned_text = cue.text.replace("\r", " ").replace("\n", " ").strip()
+        if not cleaned_text:
+            continue
+        current_start_ms = max(cue.start_ms, prev_start_ms)
+        prev_start_ms = current_start_ms
+        cs = max(0, int(round(current_start_ms / 10.0)))
+        key = (cs, cleaned_text)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(cue)
+    return out
+
+
 def write_lrc_layers(
     out_path: str | Path,
     cues: list[LyricCue],
@@ -246,6 +267,7 @@ def write_lrc_layers(
         by_layer[c.layer_id].append(c)
 
     # Filter out trivial/ghost layers when major lyric layers exist
+    dropped_ghost_cues: list[LyricCue] = []
     max_cues_in_layer = max(len(c) for c in by_layer.values()) if by_layer else 0
     if max_cues_in_layer >= 8:
         significant_layers = {
@@ -254,12 +276,15 @@ def write_lrc_layers(
             if len(lcues) >= 4 or len(lcues) >= 0.15 * max_cues_in_layer
         }
         if significant_layers:
+            for lid, lcues in by_layer.items():
+                if lid not in significant_layers:
+                    dropped_ghost_cues.extend(lcues)
             by_layer = significant_layers
 
     # If only 1 layer, write single name.lrc without .<lang>.lrc
     if len(by_layer) <= 1:
         single_layer_id = next(iter(by_layer)) if by_layer else 0
-        single_cues = list(by_layer[single_layer_id]) if by_layer else []
+        single_cues = _prepare_export_cues(list(by_layer[single_layer_id])) if by_layer else []
         single_lang = vote_layer_lang([c.lang for c in single_cues if c.lang]) or "und"
         write_lrc(out, single_cues, metadata, enhanced=enhanced)
         return {
@@ -273,6 +298,7 @@ def write_lrc_layers(
                 }
             ],
             "cues": single_cues,
+            "dropped_cues": dropped_ghost_cues,
         }
 
     # Consolidate by language so each language produces exactly 1 .<lang>.lrc file (no -2, -3 suffixes)
@@ -283,11 +309,14 @@ def write_lrc_layers(
         llang = vote_layer_lang([c.lang for c in lcues if c.lang]) or "und"
         if llang not in lang_to_layer_id:
             lang_to_layer_id[llang] = lid
+        target_lid = lang_to_layer_id[llang]
+        for c in lcues:
+            c.layer_id = target_lid
         by_lang_cues[llang].extend(lcues)
 
     layer_items: list[dict[str, Any]] = []
-    for llang, lcues in by_lang_cues.items():
-        lcues.sort(key=lambda c: (c.start_ms, c.end_ms))
+    for llang, raw_lcues in by_lang_cues.items():
+        lcues = _prepare_export_cues(raw_lcues)
         layer_file = out.parent / f"{out.stem}.{llang}.lrc"
         write_lrc(layer_file, lcues, metadata, enhanced=enhanced)
         layer_items.append({
@@ -331,6 +360,7 @@ def write_lrc_layers(
             for it in layer_items
         ],
         "cues": exported_cues,
+        "dropped_cues": dropped_ghost_cues,
     }
 
 

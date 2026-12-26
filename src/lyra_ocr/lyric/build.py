@@ -44,12 +44,11 @@ from lyra_ocr.config import (
 from lyra_ocr.lang import detect_line_lang, get_language_profile, vote_layer_lang
 from lyra_ocr.layers import refresh_dict_tracks_layers
 from lyra_ocr.lyric.event_graph import verify_multilingual_lyric_events
-from lyra_ocr.lyric.export import write_cues_json, write_lrc, write_lrc_layers
+from lyra_ocr.lyric.export import write_cues_json, write_lrc_layers
 from lyra_ocr.lyric.grouping import (
     _merge_duplicate_cues_pass,
     consolidate_language_layers,
     dedupe_and_group,
-    merge_duplicate_layers,
     share_solitary_cross_layer_cues,
     synchronize_parallel_layer_timestamps,
 )
@@ -63,10 +62,8 @@ from lyra_ocr.lyric.reference import (
     align_reference,
     compute_ocr_reference_coverage,
     fetch_reference_candidates,
-    fetch_reference_lines,
     fill_reference_gaps,
     load_cached_reference_bundle,
-    parse_lyrics_text,
     parse_reference_query,
     parse_reference_text,
     reconcile_reference_overlaps,
@@ -86,11 +83,10 @@ from lyra_ocr.lyric.select import (
     select_cues,
 )
 from lyra_ocr.lyric.text_repair import oov_ratio, text_quality
-from lyra_ocr.track import string_similarity
 
 logger = logging.getLogger(__name__)
 CAPTION_CACHE_TTL_SECONDS = 3600.0
-BUILD_CACHE_VERSION = 15
+BUILD_CACHE_VERSION = 17
 
 # Defaults for keys added to the config signature without a cache version change.
 _LEGACY_CACHE_CONFIG_DEFAULTS = {
@@ -1755,6 +1751,11 @@ def _align_layers_with_references(
                         sample_interval_ms=sample_interval_ms,
                     )
                 layer_groups[layer_id] = layer_cues
+                if layer_changed and ordered_layer_ids and layer_id == ordered_layer_ids[0]:
+                    primary_layer_cues = _select_primary_layer_cues(
+                        [c for lc in layer_groups.values() for c in lc],
+                        vocal_lang,
+                    )
             elif best_bundle is not None and not is_manual_bundle:
                 if "reference_low_ocr_coverage" not in out_warnings:
                     out_warnings.append("reference_low_ocr_coverage")
@@ -1818,7 +1819,11 @@ def _refine_and_sync_cues(
                 sample_interval_ms=sample_interval_ms,
             )
         pre_consol_sig = _cue_group_signature(cues)
-        cues = consolidate_language_layers(cues, asr_transcript=asr_for_lang_ops)
+        cues = consolidate_language_layers(
+            cues,
+            asr_transcript=asr_for_lang_ops,
+            resolve_multiline=False,
+        )
         need_post_dedupe = (
             primary_layer_cues is None or _cue_group_signature(cues) != pre_consol_sig
         )
@@ -1867,6 +1872,27 @@ def _refine_and_sync_cues(
         duration_ms=duration_ms,
     )
 
+    # Refresh audio_evidence on cues added after Step 4 (e.g. reference gap-fills or audit rescues)
+    if vocal_profile is not None or asr_transcript is not None:
+        cls_cfg = DEFAULT_CLASSIFICATION_THRESHOLDS
+        for cue in cues:
+            if cue.audio_evidence != "missing":
+                continue
+            vr = (
+                vocal_active_ratio(vocal_profile, cue.start_ms, cue.end_ms)
+                if vocal_profile is not None
+                else None
+            )
+            asr_sc = (
+                asr_vocal_gate_score(cue, asr_transcript)
+                if asr_transcript is not None
+                else 0.0
+            )
+            if (vr is not None and vr >= cls_cfg.boundary_gate_vocal_ratio_min) or asr_sc > 0.0:
+                cue.audio_evidence = "voiced"
+            elif vr is not None:
+                cue.audio_evidence = "unvoiced"
+
     if asr_transcript is not None and reference_cfg.enable_asr:
         asr_target_cues = [
             c for c in cues if is_asr_compatible_layer(c.lang, vocal_lang)
@@ -1909,7 +1935,25 @@ def _refine_and_sync_cues(
         except Exception as exc:
             logger.warning("Forced alignment failed: %s", exc)
 
-    cues = synchronize_parallel_layer_timestamps(cues, preferred_lang=vocal_lang)
+    cues = synchronize_parallel_layer_timestamps(
+        cues,
+        preferred_lang=vocal_lang,
+        allow_word_realign=True,
+    )
+    if asr_transcript is not None and reference_cfg.enable_asr:
+        realign_targets = [
+            c
+            for c in cues
+            if is_asr_compatible_layer(c.lang, vocal_lang)
+            and not c.words
+            and "asr_word_aligned" not in c.qa_flags
+            and c.timing_source == "cross_layer"
+        ]
+        if realign_targets:
+            try:
+                align_cues_words_with_asr(realign_targets, asr_transcript)
+            except Exception as exc:
+                logger.warning("Post-sync ASR word re-alignment failed: %s", exc)
     return cues, audit_warnings
 
 
@@ -1947,6 +1991,15 @@ def _export_lrc_and_cues(
         consolidate=False,
     )
     exported_cues = export_res.get("cues", cues)
+    for dropped in export_res.get("dropped_cues", []):
+        skipped.append({
+            "track_id": dropped.source_track_ids[0] if dropped.source_track_ids else None,
+            "segment_id": dropped.source_segment_ids[0] if dropped.source_segment_ids else None,
+            "reason": "ghost_layer_dropped",
+            "label": "non_lyric",
+            "decision": "reject",
+            "text": dropped.text,
+        })
     layers_meta = export_res.get("layers", [])
     primary_lang = export_res.get("primary", {}).get("lang", "")
 
@@ -2061,7 +2114,11 @@ def _run_asr_and_gates(
             if c.layer_id is not None and c.lang and c.lang != "und":
                 lids_by_lang[c.lang].add(c.layer_id)
         if any(len(lids) >= 2 for lids in lids_by_lang.values()):
-            cues = consolidate_language_layers(cues, asr_transcript=asr_for_lang_ops)
+            cues = consolidate_language_layers(
+                cues,
+                asr_transcript=asr_for_lang_ops,
+                resolve_multiline=False,
+            )
             did_pre_consolidate = True
     return cues, asr_transcript, asr_for_lang_ops, did_pre_consolidate
 
@@ -2088,8 +2145,13 @@ def build_lrc_from_artifacts(
 ) -> dict[str, Any]:
     art_path = Path(artifacts_dir)
     out_path = Path(out_lrc)
-    correction_cfg = correction_config or CorrectionConfig(method=correct_method)
-    reference_cfg = reference_config or ReferenceConfig()
+    correction_cfg = correction_config or CorrectionConfig(
+        method=correct_method,
+        repair_romaji=reference_config.repair_romaji if reference_config is not None else CorrectionConfig.repair_romaji,
+    )
+    reference_cfg = reference_config or ReferenceConfig(
+        repair_romaji=correction_config.repair_romaji if correction_config is not None else ReferenceConfig.repair_romaji,
+    )
     eff_enhanced = bool(reference_cfg.enhanced_lrc) if enhanced is None else bool(enhanced)
     ref_cfg_cache = asdict(reference_cfg)
     ref_cfg_cache.pop("enhanced_lrc", None)
@@ -2097,7 +2159,7 @@ def build_lrc_from_artifacts(
     target_options = {
         "cache_version": BUILD_CACHE_VERSION,
         "include_review": bool(include_review),
-        "correct_method": str(correct_method),
+        "correct_method": str(correction_cfg.method),
         "refine": bool(refine),
         "offset_ms": int(offset_ms),
         "title": title or "",
@@ -2147,7 +2209,19 @@ def build_lrc_from_artifacts(
         duration_ms = 0
     frame_width = probe.get("width") or 1280
     frame_height = probe.get("height") or 720
-    refresh_dict_tracks_layers(tracks, frame_width, frame_height, duration_ms)
+    manifest_cfg = manifest.get("config") if isinstance(manifest.get("config"), dict) else {}
+    try:
+        manifest_fps = float(manifest_cfg.get("sample_fps") or 0.0)
+    except (TypeError, ValueError):
+        manifest_fps = 0.0
+    init_sample_interval_ms = int(round(1000.0 / manifest_fps)) if manifest_fps > 0 else 0
+    refresh_dict_tracks_layers(
+        tracks,
+        frame_width,
+        frame_height,
+        duration_ms,
+        sample_interval_ms=init_sample_interval_ms,
+    )
 
     tracker_raw = manifest.get("tracker")
     tracker_name = tracker_raw.get("name", "bytetrack") if isinstance(tracker_raw, dict) else (tracker_raw or "bytetrack")

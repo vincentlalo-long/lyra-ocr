@@ -372,11 +372,35 @@ class SlidingKaraokeThresholds:
     min_step_gap_ms: int = 1200
 
 
+@dataclass(frozen=True)
+class TrackScoringWeights:
+    """Calibrated log-odds weights for Tier-2 probabilistic track classification."""
+
+    bias: float = -2.60
+    in_lyric_layer: float = 3.20
+    has_natural_text: float = 2.00
+    temporal_lyric_fit: float = 0.90
+    multi_occurrence: float = 0.40
+    distinct_changes_signal: float = 3.00
+    fluctuation_in_reading_zone: float = 0.80
+    in_reading_zone: float = 1.60
+    is_corner: float = -0.60
+    only_intro_outro: float = -5.20
+    outside_confirmed_lyric_band: float = -2.60
+    single_frame_phrase: float = 1.40
+    single_frame_noise: float = -2.20
+    vocal_evidence: float = 0.60
+    ocr_confidence_centered: float = 0.25
+    tau_accept: float = 0.72
+    tau_reject: float = 0.28
+
+
 DEFAULT_TIMING_THRESHOLDS = TimingThresholds()
 DEFAULT_SLIDING_KARAOKE_THRESHOLDS = SlidingKaraokeThresholds()
 DEFAULT_LAYER_DISCOVERY_THRESHOLDS = LayerDiscoveryThresholds()
 DEFAULT_GROUPING_THRESHOLDS = GroupingThresholds()
 DEFAULT_CLASSIFICATION_THRESHOLDS = ClassificationThresholds()
+DEFAULT_TRACK_SCORING_WEIGHTS = TrackScoringWeights()
 DEFAULT_OCR_PREPROCESS_THRESHOLDS = OcrPreprocessThresholds()
 DEFAULT_VOCAL_ISOLATION_THRESHOLDS = VocalIsolationThresholds()
 DEFAULT_ASR_ALIGNMENT_THRESHOLDS = ASRAlignmentThresholds()
@@ -388,8 +412,10 @@ __all__ = [
     "DEFAULT_SLIDING_KARAOKE_THRESHOLDS",
     "ASRAlignmentThresholds",
     "ClassificationThresholds",
+    "TrackScoringWeights",
     "DEFAULT_ASR_ALIGNMENT_THRESHOLDS",
     "DEFAULT_CLASSIFICATION_THRESHOLDS",
+    "DEFAULT_TRACK_SCORING_WEIGHTS",
     "DEFAULT_GROUPING_THRESHOLDS",
     "DEFAULT_LAYER_DISCOVERY_THRESHOLDS",
     "DEFAULT_OCR_PREPROCESS_THRESHOLDS",

@@ -1,21 +1,29 @@
-"""Rule-based track classifier for Phase 1.
+"""Hybrid track classifier (hard invariants + calibrated log-odds feature scorer).
 
 Classifies TextTrack instances into the final binary schema:
 - lyric: core song lyrics (decision: accept)
 - non_lyric: every distractor subtype (decision: reject or review)
 
-The ``reason`` and ``qa_flags`` fields preserve the diagnostic subtype
-(watermark, title card, supplementary text, scene text, ambiguous) without
-making it part of the ground-truth label space.
+Tier 1 enforces minimal deterministic domain invariants (metadata cards, explicit
+staff credits, social handles/CTAs, persistent watermarks, static overlay layers).
+Tier 2 scores remaining candidate tracks with a calibrated linear log-odds model
+over continuous spatial/temporal/text/audio features, emitting ``lyric_prob`` and
+routing by two thresholds (``tau_reject``, ``tau_accept``).
 """
 
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass, field
-from typing import Any, Optional
+from typing import Any, Mapping, Optional, Sequence
 
-from lyra_ocr.config import DEFAULT_CLASSIFICATION_THRESHOLDS, ClassificationThresholds
+from lyra_ocr.config import (
+    DEFAULT_CLASSIFICATION_THRESHOLDS,
+    DEFAULT_TRACK_SCORING_WEIGHTS,
+    ClassificationThresholds,
+    TrackScoringWeights,
+)
 from lyra_ocr.track import (
     TextTrack,
     compute_track_features,
@@ -54,6 +62,7 @@ BLOCKED_RESCUE_QA_FLAGS: frozenset[str] = frozenset({
     "split_title_card_fragment",
     "boundary_unvoiced_or_credit",
     "long_lifetime_invariant",
+    "supplementary_keyword",
 })
 
 HARD_REJECT_QA_FLAGS: frozenset[str] = BLOCKED_RESCUE_QA_FLAGS | frozenset({
@@ -85,7 +94,7 @@ _INTRO_CREDIT_PREFIX_RE = re.compile(
 
 # Shared production/staff/fansub credit pattern (safe to apply across full timeline).
 _STAFF_CREDIT_RE = re.compile(
-    r"(?:(?:^|\b)(?:director|produced|producer|music|staff|cast|lyrics?|vocals?|vocal|song|artist|"
+    r"(?:(?:^|\b)(?:director|produced(?:\s+by)?|producer|music|staff|cast|lyrics?|vocals?|vocal|song|artist|"
     r"subtitle\s+languages?|subtitle\s+editing|video\s+edition|programs?|encode|timing|typeset|"
     r"translation|translator|english|chinese|japanese|romaji|"
     r"âm\s*nh[ạa]c|l[ờò]i|th[ểe]\s*hi[ệe]n|ca\s*s[ĩi]|tr[ìi]nh\s*b[àa]y)\s*:)|"
@@ -328,6 +337,111 @@ def matches_supplementary_keyword(
     return None
 
 
+_SCORING_FEATURE_NAMES: tuple[str, ...] = (
+    "in_lyric_layer",
+    "has_natural_text",
+    "temporal_lyric_fit",
+    "multi_occurrence",
+    "distinct_changes_signal",
+    "fluctuation_in_reading_zone",
+    "in_reading_zone",
+    "is_corner",
+    "only_intro_outro",
+    "outside_confirmed_lyric_band",
+    "single_frame_phrase",
+    "single_frame_noise",
+    "vocal_evidence",
+    "ocr_confidence_centered",
+)
+
+
+def _sigmoid(z: float) -> float:
+    if z >= 0.0:
+        ez = math.exp(-min(z, 60.0))
+        return 1.0 / (1.0 + ez)
+    ez = math.exp(max(z, -60.0))
+    return ez / (1.0 + ez)
+
+
+def score_track_lyric_likelihood(
+    feature_vec: Mapping[str, float],
+    weights: TrackScoringWeights = DEFAULT_TRACK_SCORING_WEIGHTS,
+) -> tuple[float, float, dict[str, float]]:
+    """Compute calibrated ``(p_lyric, logit, contributions)`` from continuous track features."""
+    logit = float(weights.bias)
+    contributions: dict[str, float] = {}
+    for name in _SCORING_FEATURE_NAMES:
+        val = float(feature_vec.get(name, 0.0))
+        w = float(getattr(weights, name))
+        contrib = w * val
+        logit += contrib
+        if abs(contrib) >= 1e-6:
+            contributions[name] = round(contrib, 4)
+    return _sigmoid(logit), logit, contributions
+
+
+def fit_track_scoring_weights(
+    samples: Sequence[tuple[Mapping[str, float], int]],
+    *,
+    l2_reg: float = 0.25,
+    lr: float = 0.25,
+    max_iter: int = 300,
+    tau_accept: float = DEFAULT_TRACK_SCORING_WEIGHTS.tau_accept,
+    tau_reject: float = DEFAULT_TRACK_SCORING_WEIGHTS.tau_reject,
+) -> TrackScoringWeights:
+    """Fit L2-regularized logistic regression weights from labeled ``(feature_vec, y)`` pairs.
+
+    ``y`` is ``1`` for lyric and ``0`` for non_lyric. Uses pure Python/math gradient
+    descent with zero external ML dependencies so human-labeled datasets can calibrate
+    Tier-2 track scoring directly.
+    """
+    if not samples:
+        return DEFAULT_TRACK_SCORING_WEIGHTS
+
+    n = float(len(samples))
+    bias = 0.0
+    w_vec = [0.0] * len(_SCORING_FEATURE_NAMES)
+    xs = [[float(feat.get(name, 0.0)) for name in _SCORING_FEATURE_NAMES] for feat, _ in samples]
+    ys = [1.0 if y else 0.0 for _, y in samples]
+
+    for _ in range(max_iter):
+        grad_b = 0.0
+        grad_w = [0.0] * len(_SCORING_FEATURE_NAMES)
+        for row, y in zip(xs, ys):
+            z = bias + sum(wj * xj for wj, xj in zip(w_vec, row))
+            err = _sigmoid(z) - y
+            grad_b += err
+            for j, xj in enumerate(row):
+                grad_w[j] += err * xj
+        bias -= lr * (grad_b / n)
+        for j in range(len(w_vec)):
+            w_vec[j] -= lr * ((grad_w[j] / n) + l2_reg * w_vec[j] / n)
+
+    kwargs: dict[str, float] = {"bias": round(bias, 4), "tau_accept": tau_accept, "tau_reject": tau_reject}
+    for name, val in zip(_SCORING_FEATURE_NAMES, w_vec):
+        kwargs[name] = round(val, 4)
+    return TrackScoringWeights(**kwargs)
+
+
+def _temporal_lyric_fit_score(
+    duration_ms: int,
+    *,
+    is_single_frame_obs: bool,
+    cfg: ClassificationThresholds,
+) -> float:
+    """Smooth [0, 1] compatibility score for typical lyric display duration."""
+    if is_single_frame_obs or duration_ms <= 0:
+        return 0.0
+    if cfg.lyric_min_dur_ms <= duration_ms <= cfg.lyric_max_dur_ms:
+        return 1.0
+    if duration_ms < cfg.lyric_min_dur_ms:
+        return max(0.0, float(duration_ms) / float(max(1, cfg.lyric_min_dur_ms)))
+    if duration_ms <= cfg.lyric_max_dur_ms * 2:
+        over = duration_ms - cfg.lyric_max_dur_ms
+        return max(0.0, 1.0 - float(over) / float(max(1, cfg.lyric_max_dur_ms)))
+    return 0.0
+
+
 def classify_track(
     track: TextTrack,
     metadata: Optional[dict[str, Any]] = None,
@@ -339,6 +453,7 @@ def classify_track(
     all_tracks: Optional[list[TextTrack]] = None,
     *,
     thresholds: Optional[ClassificationThresholds] = None,
+    scoring_weights: Optional[TrackScoringWeights] = None,
 ) -> ClassificationResult:
     """Classify a single TextTrack into lyric vs non-lyric using rule heuristics."""
     cfg = thresholds or DEFAULT_CLASSIFICATION_THRESHOLDS
@@ -415,8 +530,9 @@ def classify_track(
         or (start_time_ratio >= cfg.outro_start_ratio_min and looks_like_card)
     ) and (video_duration_ms > 0 or lifetime_ratio > 0)
 
-    qa_flags: list[str] = []
-    has_timeline = video_duration_ms > 0 or feat.get("start_time_ratio") is not None
+    has_timeline = video_duration_ms > 0 or (
+        feat.get("start_time_ratio") is not None and float(feat["start_time_ratio"]) > 0.0
+    )
     in_intro_signoff = has_timeline and start_time_ratio <= cfg.intro_signoff_window_ratio
     in_outro_signoff = (
         has_timeline
@@ -496,7 +612,7 @@ def classify_track(
             confidence=0.96,
             reason=f"Contains supplementary/social/credit keyword '{matched_kw}'",
             decision="reject",
-            qa_flags=qa_flags,
+            qa_flags=["supplementary_keyword"],
         )
         track.classification = res
         return res
@@ -708,10 +824,13 @@ def classify_track(
                     )
                     track.classification = res
                     return res
-                reject_intro_title = (
-                    start_time_ratio <= cfg.title_intro_start_ratio_with_layers
-                    or n_prior_lyric_layer_tracks == 0
-                )
+                if in_lyric_layer:
+                    reject_intro_title = (
+                        start_time_ratio <= cfg.title_intro_start_ratio_with_layers
+                        or n_prior_lyric_layer_tracks == 0
+                    )
+                else:
+                    reject_intro_title = start_time_ratio <= cfg.title_intro_start_ratio_fallback
             else:
                 reject_intro_title = start_time_ratio <= cfg.title_intro_start_ratio_fallback
 
@@ -779,37 +898,6 @@ def classify_track(
         track.classification = res
         return res
 
-    # Rule L1: Confirmed Lyric Layer Member
-    is_single_frame_obs = len(track.occurrences) == 1 and track.end_ms <= track.start_ms
-    layer_lang = str(feat.get("lang") or "").strip().lower()
-    line_lang = str(feat.get("line_lang") or "").strip().lower()
-    _cjk_langs = {"ja", "zh", "ko"}
-    is_single_frame_cross_script = (
-        is_single_frame_obs
-        and layer_lang
-        and line_lang
-        and layer_lang != "und"
-        and line_lang != "und"
-        and ((layer_lang in _cjk_langs) != (line_lang in _cjk_langs))
-    )
-    if (
-        in_lyric_layer
-        and has_text
-        and len(dominant_text.strip()) >= cfg.lyric_min_chars
-        and not only_intro_outro
-        and duration_ms >= cfg.lyric_layer_min_dur_ms
-        and not is_single_frame_cross_script
-    ):
-        res = ClassificationResult(
-            label="lyric",
-            confidence=0.95,
-            reason=f"Member of dynamic lyric layer (id={feat.get('layer_id')})",
-            decision="accept",
-            qa_flags=["lyric_layer_member"],
-        )
-        track.classification = res
-        return res
-
     # Static text strictly in intro (< 5% of duration and <= 15 seconds)
     if (
         not in_lyric_layer
@@ -830,175 +918,161 @@ def classify_track(
         track.classification = res
         return res
 
-    # Rule 5: Lyric Stream (Recurring Distinct Text Changes in Stable Region)
-    if (
-        distinct_changes >= cfg.lyric_stream_min_distinct_changes
-        and spatial_variance <= cfg.lyric_stream_max_spatial_variance
-        and layer_kind != "overlay"
-    ):
-        if only_intro_outro:
-            # Intro/credit carousels also change text; never auto-accept them.
-            res = ClassificationResult(
-                label="non_lyric",
-                confidence=0.55,
-                reason="Recurring text change confined to intro/outro (possible credit carousel)",
-                decision="review",
-                qa_flags=["only_intro_outro"],
-            )
-        else:
-            res = ClassificationResult(
-                label="lyric",
-                confidence=0.98,
-                reason=f"Recurring distinct text changes ({distinct_changes} changes) in stable region (lyric stream)",
-                decision="accept",
-                qa_flags=[],
-            )
-        track.classification = res
-        return res
+    # Tier 2: Calibrated Log-Odds Feature Scorer
+    # Replaces sequential ad-hoc rules (L1 / 5 / 5a / 5b / 6 / 6b / 7) with one
+    # transparent linear log-odds probability P(lyric | features) and two thresholds.
+    is_single_frame_obs = len(track.occurrences) == 1 and track.end_ms <= track.start_ms
+    layer_lang = str(feat.get("lang") or "").strip().lower()
+    line_lang = str(feat.get("line_lang") or "").strip().lower()
+    _cjk_langs = {"ja", "zh", "ko"}
+    is_single_frame_cross_script = (
+        is_single_frame_obs
+        and layer_lang
+        and line_lang
+        and layer_lang != "und"
+        and line_lang != "und"
+        and ((layer_lang in _cjk_langs) != (line_lang in _cjk_langs))
+    )
+    has_natural_text = has_text and len(dominant_text.strip()) >= cfg.lyric_min_chars
+    in_lyric_layer_valid = (
+        in_lyric_layer
+        and has_natural_text
+        and not only_intro_outro
+        and duration_ms >= cfg.lyric_layer_min_dur_ms
+        and not is_single_frame_cross_script
+    )
 
-    # Rule 5a: Lower-third lyric line with OCR character fluctuation.
-    # A real lyric line sampled at low fps can alternate between OCR variants, so
-    # n_text_changes is often > 1 without being a new text object. The reading
-    # zone (rather than the corner/side prior) is what separates it from overlay
-    # noise; readability is judged later by the OCR/text-quality gates.
-    if (
-        cfg.lyric_min_dur_ms <= duration_ms <= cfg.lyric_max_dur_ms
+    confirmed_lyric_cys = [
+        float((t.features or {}).get("mean_centroid", [0.5, 0.5])[1])
+        for t in (all_tracks or ())
+        if (t.features or {}).get("layer_kind") == "lyric"
+        and isinstance((t.features or {}).get("mean_centroid"), (list, tuple))
+        and len((t.features or {}).get("mean_centroid")) >= 2
+    ]
+    has_confirmed_lyric_layer = bool(confirmed_lyric_cys) or any(
+        (t.features or {}).get("layer_kind") == "lyric" for t in (all_tracks or ())
+    )
+
+    is_single_obs_static = is_single_frame_obs and n_text_changes == 0
+    is_single_frame_phrase = (
+        is_single_obs_static
+        and word_count >= cfg.single_frame_min_words
         and in_reading_zone
         and not is_corner
-        and word_count >= cfg.fluctuation_lyric_min_words
-        and n_text_changes >= 1
+        and aspect_ratio >= cfg.single_frame_min_aspect_ratio
+        and has_text
         and not only_intro_outro
-    ):
-        res = ClassificationResult(
-            label="lyric",
-            confidence=0.90,
-            reason="Transient lower-third line with OCR character fluctuation",
-            decision="accept",
-            qa_flags=["ocr_fluctuation_lyric_line"],
-        )
-        track.classification = res
-        return res
-
-    # Rule 5b: Static text with OCR character fluctuation in a corner/side region.
-    # Without metadata title evidence this is not confidently non-lyric,
-    # so route it to review instead of guessing. The reading zone is excluded so
-    # lower-third lyric lines are not mistaken for corner overlays.
-    if (
-        distinct_changes == 0
-        and n_text_changes >= 1
-        and not in_reading_zone
+    )
+    is_single_frame_noise = is_single_obs_static and not is_single_frame_phrase and not in_lyric_layer_valid
+    outside_confirmed_band = (
+        not in_lyric_layer
         and (
-            mean_cx < cfg.corner_side_cx_min
-            or mean_cx > cfg.corner_side_cx_max
-            or is_corner
-            or mean_cy > cfg.reading_zone_cy_max
+            (is_single_frame_phrase and has_confirmed_lyric_layer)
+            or (
+                bool(confirmed_lyric_cys)
+                and min(abs(mean_cy - ly) for ly in confirmed_lyric_cys) > 0.15
+            )
         )
-    ):
-        res = ClassificationResult(
-            label="non_lyric",
-            confidence=0.60,
-            reason="Static corner/side text with OCR character fluctuation; needs review",
-            decision="review",
-            qa_flags=["ocr_fluctuation_static"],
+    )
+    distinct_signal = (
+        min(1.0, float(distinct_changes) / float(max(1, cfg.lyric_stream_min_distinct_changes)))
+        if (
+            distinct_changes >= cfg.lyric_stream_min_distinct_changes
+            and spatial_variance <= cfg.lyric_stream_max_spatial_variance
+            and has_text
+            and not is_corner
         )
-        track.classification = res
-        return res
-
-    # Rule 6: Transient Single Lyric Line in Active Reading Zone
-    # Single-frame observations (len(occurrences) == 1 and zero raw span) must fall
-    # through to Rule 6b so sample_interval_ms inflation never accepts 1-frame noise.
-    if n_text_changes <= 1 and not is_single_frame_obs:
+        else 0.0
+    )
+    fluct_in_reading = (
+        1.0
         if (
             cfg.lyric_min_dur_ms <= duration_ms <= cfg.lyric_max_dur_ms
             and in_reading_zone
+            and not is_corner
             and has_text
-            and len(dominant_text.strip()) >= cfg.lyric_min_chars
+            and word_count >= cfg.fluctuation_lyric_min_words
+            and n_text_changes >= 1
             and not only_intro_outro
-        ):
-            confirmed_lyric_cys = [
-                float((t.features or {}).get("mean_centroid", [0.5, 0.5])[1])
-                for t in (all_tracks or ())
-                if (t.features or {}).get("layer_kind") == "lyric"
-                and isinstance((t.features or {}).get("mean_centroid"), (list, tuple))
-                and len((t.features or {}).get("mean_centroid")) >= 2
-            ]
-            if (
-                confirmed_lyric_cys
-                and not in_lyric_layer
-                and min(abs(mean_cy - ly) for ly in confirmed_lyric_cys) > 0.15
-            ):
-                res = ClassificationResult(
-                    label="non_lyric",
-                    confidence=0.62,
-                    reason="Sparse track outside all confirmed lyric Y-bands; needs review",
-                    decision="review",
-                    qa_flags=["sparse_outside_lyric_band"],
-                )
-                track.classification = res
-                return res
-            res = ClassificationResult(
-                label="lyric",
-                confidence=0.92,
-                reason="Transient text line within typical lyric reading zone and duration",
-                decision="accept",
-                qa_flags=["single_cue_track"],
-            )
-            track.classification = res
-            return res
-
-    # Rule 6b: Isolated single-observation text.
-    # A real subtitle/lyric line persists across several sampled frames; a
-    # one-frame detection is background noise or transient scene text, unless
-    # it is a full multi-word phrase within the lyric reading zone (and not
-    # outside confirmed lyric layers when the video already has lyric layers).
-    if len(track.occurrences) <= 1 and n_text_changes == 0 and not is_corner:
-        has_confirmed_lyric_layer = any(
-            (t.features or {}).get("layer_kind") == "lyric"
-            for t in (all_tracks or ())
         )
-        if (
-            word_count >= cfg.single_frame_min_words
-            and in_reading_zone
-            and aspect_ratio >= cfg.single_frame_min_aspect_ratio
-            and has_text
-            and not only_intro_outro
-        ):
-            if has_confirmed_lyric_layer and not in_lyric_layer:
-                res = ClassificationResult(
-                    label="non_lyric",
-                    confidence=0.65,
-                    reason="Single-frame sparse text outside confirmed lyric layers",
-                    decision="review",
-                    qa_flags=["single_frame_outside_lyric_layer"],
-                )
-                track.classification = res
-                return res
-            res = ClassificationResult(
-                label="lyric",
-                confidence=0.85,
-                reason="Single-frame sampled phrase within lyric reading zone",
-                decision="accept",
-                qa_flags=["single_frame_lyric_cue"],
-            )
-            track.classification = res
-            return res
-        res = ClassificationResult(
-            label="non_lyric",
-            confidence=0.80,
-            reason="Isolated single-frame text with no temporal persistence",
-            decision="reject",
-            qa_flags=["single_frame_isolated"],
-        )
-        track.classification = res
-        return res
+        else 0.0
+    )
+    avg_ocr_conf = float(feat.get("avg_confidence") or 0.0)
+    score_features = {
+        "in_lyric_layer": 1.0 if in_lyric_layer_valid else 0.0,
+        "has_natural_text": 1.0 if has_natural_text else 0.0,
+        "temporal_lyric_fit": _temporal_lyric_fit_score(
+            duration_ms,
+            is_single_frame_obs=is_single_frame_obs,
+            cfg=cfg,
+        ),
+        "multi_occurrence": 1.0 if len(track.occurrences) >= 2 else 0.0,
+        "distinct_changes_signal": distinct_signal,
+        "fluctuation_in_reading_zone": fluct_in_reading,
+        "in_reading_zone": 1.0 if (in_reading_zone and not is_corner) else 0.0,
+        "is_corner": 1.0 if is_corner else 0.0,
+        "only_intro_outro": 1.0 if only_intro_outro else 0.0,
+        "outside_confirmed_lyric_band": 1.0 if outside_confirmed_band else 0.0,
+        "single_frame_phrase": 1.0 if is_single_frame_phrase else 0.0,
+        "single_frame_noise": 1.0 if is_single_frame_noise else 0.0,
+        "vocal_evidence": (
+            max(-1.0, min(1.0, (track_vocal_ratio - 0.5) * 2.0))
+            if track_vocal_ratio is not None
+            else 0.0
+        ),
+        "ocr_confidence_centered": (
+            max(-1.0, min(1.0, (avg_ocr_conf - 0.5) * 2.0)) if avg_ocr_conf > 0.0 else 0.0
+        ),
+    }
 
-    # Rule 7: Ambiguous Fallback
+    weights = scoring_weights or DEFAULT_TRACK_SCORING_WEIGHTS
+    p_lyric, _logit, contribs = score_track_lyric_likelihood(score_features, weights)
+    feat["lyric_prob"] = round(p_lyric, 4)
+
+    diag_flags: list[str] = []
+    if p_lyric >= weights.tau_accept:
+        label = "lyric"
+        decision = "accept"
+        conf = p_lyric
+        if in_lyric_layer_valid:
+            diag_flags.append("lyric_layer_member")
+        elif is_single_frame_phrase:
+            diag_flags.append("single_frame_lyric_cue")
+        elif fluct_in_reading > 0.0:
+            diag_flags.append("ocr_fluctuation_lyric_line")
+        elif distinct_signal == 0.0 and n_text_changes <= 1:
+            diag_flags.append("single_cue_track")
+    elif p_lyric <= weights.tau_reject:
+        label = "non_lyric"
+        decision = "reject"
+        conf = 1.0 - p_lyric
+        if is_single_frame_noise:
+            diag_flags.append("single_frame_isolated")
+        elif only_intro_outro:
+            diag_flags.append("only_intro_outro")
+    else:
+        label = "non_lyric"
+        decision = "review"
+        conf = max(p_lyric, 1.0 - p_lyric)
+        if only_intro_outro:
+            diag_flags.append("only_intro_outro")
+        elif is_single_frame_phrase and has_confirmed_lyric_layer and not in_lyric_layer:
+            diag_flags.append("single_frame_outside_lyric_layer")
+        elif outside_confirmed_band:
+            diag_flags.append("sparse_outside_lyric_band")
+        elif distinct_changes == 0 and n_text_changes >= 1 and not in_reading_zone:
+            diag_flags.append("ocr_fluctuation_static")
+        else:
+            diag_flags.append("needs_human_audit")
+
+    top_factors = sorted(contribs.items(), key=lambda kv: abs(kv[1]), reverse=True)[:3]
+    factor_str = ", ".join(f"{k}={v:+.2f}" for k, v in top_factors)
     res = ClassificationResult(
-        label="non_lyric",
-        confidence=0.50,
-        reason="Ambiguous trajectory / insufficient observations for deterministic rule match",
-        decision="review",
-        qa_flags=["needs_human_audit"],
+        label=label,
+        confidence=round(conf, 4),
+        reason=f"Calibrated lyric score p={p_lyric:.3f} ({factor_str})",
+        decision=decision,
+        qa_flags=diag_flags,
     )
     track.classification = res
     return res
@@ -1026,6 +1100,7 @@ def classify_all_tracks(
             frame_w=frame_width,
             frame_h=frame_height,
             video_duration_ms=video_duration_ms,
+            sample_interval_ms=sample_interval_ms,
         )
 
     results = []

@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+import heapq
 import re
-from collections import defaultdict
-from dataclasses import dataclass
+from collections import Counter, defaultdict
+from dataclasses import dataclass, field
 from typing import Any, Sequence
 
 from lyra_ocr.classify import is_credit_or_staff_text
 from lyra_ocr.config import DEFAULT_LAYER_DISCOVERY_THRESHOLDS, LayerDiscoveryThresholds
 from lyra_ocr.lang import detect_line_lang, predict_layer_lang, vote_layer_lang
+from lyra_ocr.lang_lm import compute_script_stats
 from lyra_ocr.track import DetectionOccurrence, TextSegment, TextTrack, string_similarity
 
 
@@ -47,24 +49,229 @@ def _count_distinct_texts(
 
 
 def _script_family(text: str) -> str:
-    """Coarse script bucket for simultaneous credit-wall detection."""
+    """Coarse script bucket derived from the unified Unicode script statistics."""
     if not text:
         return "other"
-    cjk = sum(
-        1
-        for ch in text
-        if ("\u3040" <= ch <= "\u30ff")
-        or ("\u3400" <= ch <= "\u4dbf")
-        or ("\u4e00" <= ch <= "\u9fff")
-    )
-    hangul = sum(1 for ch in text if "\uac00" <= ch <= "\ud7af")
-    latin = sum(1 for ch in text if ("A" <= ch <= "Z") or ("a" <= ch <= "z") or ("\u00c0" <= ch <= "\u024f") or ("\u1e00" <= ch <= "\u1eff"))
-    cyrillic = sum(1 for ch in text if "\u0400" <= ch <= "\u04ff")
+    st = compute_script_stats(text)
     best_count, best_name = max(
-        ((cjk, "cjk"), (hangul, "hangul"), (latin, "latin"), (cyrillic, "cyrillic")),
+        ((st.kana + st.cjk, "cjk"), (st.hangul, "hangul"), (st.latin, "latin"), (st.cyrillic, "cyrillic")),
         key=lambda kv: kv[0],
     )
     return best_name if best_count > 0 else "other"
+
+
+@dataclass
+class _ClusterState:
+    """Sufficient statistics for deterministic average-linkage spatial clustering."""
+
+    cid: int
+    items: list[dict[str, Any]]
+    is_credit_wall: bool
+    sum_cy: float
+    sum_cx: float
+    n_bbox: int
+    sum_x1: float
+    sum_x2: float
+    n_h: int
+    sum_h: float
+    script_counts: Counter[str] = field(default_factory=Counter)
+    version: int = 0
+
+    @classmethod
+    def from_item(cls, cid: int, item: dict[str, Any]) -> _ClusterState:
+        counts: Counter[str] = Counter()
+        sf = item["script_family"]
+        if sf and sf != "other":
+            counts[sf] = 1
+        has_bbox = bool(item["has_bbox"])
+        has_h = item["h_norm"] > 0.0
+        return cls(
+            cid=cid,
+            items=[item],
+            is_credit_wall=bool(item["is_credit_wall"]),
+            sum_cy=float(item["cy"]),
+            sum_cx=float(item["cx"]),
+            n_bbox=1 if has_bbox else 0,
+            sum_x1=float(item["x1"]) if has_bbox else 0.0,
+            sum_x2=float(item["x2"]) if has_bbox else 0.0,
+            n_h=1 if has_h else 0,
+            sum_h=float(item["h_norm"]) if has_h else 0.0,
+            script_counts=counts,
+        )
+
+    @property
+    def n(self) -> int:
+        return len(self.items)
+
+    @property
+    def mean_cy(self) -> float:
+        return self.sum_cy / self.n
+
+    @property
+    def mean_cx(self) -> float:
+        return self.sum_cx / self.n
+
+    @property
+    def mean_x1(self) -> float:
+        return self.sum_x1 / self.n_bbox if self.n_bbox else self.mean_cx
+
+    @property
+    def mean_x2(self) -> float:
+        return self.sum_x2 / self.n_bbox if self.n_bbox else self.mean_cx
+
+    @property
+    def mean_h(self) -> float:
+        return self.sum_h / self.n_h if self.n_h else 0.0
+
+    @property
+    def dominant_script(self) -> str:
+        if not self.script_counts:
+            return "other"
+        return max(self.script_counts.items(), key=lambda kv: (kv[1], kv[0]))[0]
+
+    @property
+    def tie_key(self) -> tuple[float, float, int, str]:
+        first = min(self.items, key=lambda it: (it["start_ms"], str(it["track"].track_id)))
+        return (round(self.mean_cy, 6), round(self.mean_cx, 6), int(first["start_ms"]), str(first["track"].track_id))
+
+    def absorb(self, other: _ClusterState) -> None:
+        self.items.extend(other.items)
+        self.sum_cy += other.sum_cy
+        self.sum_cx += other.sum_cx
+        self.n_bbox += other.n_bbox
+        self.sum_x1 += other.sum_x1
+        self.sum_x2 += other.sum_x2
+        self.n_h += other.n_h
+        self.sum_h += other.sum_h
+        self.script_counts.update(other.script_counts)
+        self.version += 1
+
+
+def _clusters_overlap_temporally(a: _ClusterState, b: _ClusterState) -> bool:
+    """Return True if any track in ``a`` overlaps temporally with any track in ``b``."""
+    for ia in a.items:
+        sa, ea = ia["start_ms"], ia["eff_end_ms"]
+        for ib in b.items:
+            if max(sa, ib["start_ms"]) < min(ea, ib["eff_end_ms"]):
+                return True
+    return False
+
+
+def _cluster_pair_distance(
+    a: _ClusterState,
+    b: _ClusterState,
+    cfg: LayerDiscoveryThresholds,
+) -> float | None:
+    """Return symmetric linkage distance between two clusters, or None if incompatible."""
+    if a.is_credit_wall != b.is_credit_wall:
+        return None
+    cy_diff = abs(a.mean_cy - b.mean_cy)
+    if cy_diff > cfg.cluster_cy_tolerance:
+        return None
+
+    # Never merge vastly different font sizes (e.g. a 22px caption and a 144px title logo)
+    if a.n_h > 0 and b.n_h > 0:
+        ha, hb = a.mean_h, b.mean_h
+        if min(ha, hb) / max(ha, hb) < 0.45:
+            return None
+
+    # Script-vs-temporal separation invariant: simultaneous tracks of different
+    # script families are parallel translations and must never merge into one layer.
+    dom_a, dom_b = a.dominant_script, b.dominant_script
+    same_or_unknown_script = dom_a == dom_b or dom_a == "other" or dom_b == "other"
+    if not same_or_unknown_script:
+        if cy_diff > 0.025 or _clusters_overlap_temporally(a, b):
+            return None
+
+    cx_diff = abs(a.mean_cx - b.mean_cx)
+    edge_match = False
+    horiz_dist = cx_diff
+    if a.n_bbox > 0 and b.n_bbox > 0:
+        x1_diff = abs(a.mean_x1 - b.mean_x1)
+        x2_diff = abs(a.mean_x2 - b.mean_x2)
+        min_edge_diff = min(x1_diff, x2_diff)
+        if min_edge_diff <= cfg.aligned_edge_cluster_tol:
+            edge_match = True
+            horiz_dist = min(cx_diff, min_edge_diff)
+        elif (
+            cy_diff <= cfg.karaoke_same_y_tol
+            and cx_diff <= 0.32
+            and same_or_unknown_script
+            and (
+                min_edge_diff <= 0.05
+                or (
+                    (min(a.mean_x2, b.mean_x2) - max(a.mean_x1, b.mean_x1))
+                    >= 0.25 * max(0.01, min(a.mean_x2 - a.mean_x1, b.mean_x2 - b.mean_x1))
+                )
+            )
+        ):
+            edge_match = True
+            horiz_dist = min(cx_diff, min_edge_diff)
+
+    if cx_diff <= cfg.cluster_cx_tolerance or edge_match:
+        return cy_diff * cfg.cluster_cy_weight + horiz_dist
+    return None
+
+
+def _agglomerative_cluster_tracks(
+    track_info: list[dict[str, Any]],
+    cfg: LayerDiscoveryThresholds,
+) -> list[list[dict[str, Any]]]:
+    """Permutation-invariant average-linkage agglomerative clustering of tracks."""
+    if not track_info:
+        return []
+
+    # Sort canonically before assigning cluster IDs so input permutation cannot
+    # affect linkage order or tie-breaking.
+    canonical = sorted(
+        track_info,
+        key=lambda it: (
+            round(float(it["cy"]), 6),
+            round(float(it["cx"]), 6),
+            int(it["start_ms"]),
+            str(it["track"].track_id),
+        ),
+    )
+    active: dict[int, _ClusterState] = {
+        idx: _ClusterState.from_item(idx, item)
+        for idx, item in enumerate(canonical)
+    }
+
+    heap: list[tuple[float, tuple[Any, ...], tuple[Any, ...], int, int, int, int]] = []
+    cids = list(active.keys())
+    for i in range(len(cids)):
+        ca = active[cids[i]]
+        for j in range(i + 1, len(cids)):
+            cb = active[cids[j]]
+            dist = _cluster_pair_distance(ca, cb, cfg)
+            if dist is not None:
+                ka, kb = ca.tie_key, cb.tie_key
+                if ka <= kb:
+                    heapq.heappush(heap, (dist, ka, kb, ca.cid, ca.version, cb.cid, cb.version))
+                else:
+                    heapq.heappush(heap, (dist, kb, ka, cb.cid, cb.version, ca.cid, ca.version))
+
+    while heap:
+        dist, _ka, _kb, ida, va, idb, vb = heapq.heappop(heap)
+        ca = active.get(ida)
+        cb = active.get(idb)
+        if ca is None or cb is None or ca.version != va or cb.version != vb:
+            continue
+        ca.absorb(cb)
+        del active[idb]
+        ka = ca.tie_key
+        for other_id, other in active.items():
+            if other_id == ida:
+                continue
+            new_dist = _cluster_pair_distance(ca, other, cfg)
+            if new_dist is not None:
+                ko = other.tie_key
+                if ka <= ko:
+                    heapq.heappush(heap, (new_dist, ka, ko, ca.cid, ca.version, other.cid, other.version))
+                else:
+                    heapq.heappush(heap, (new_dist, ko, ka, other.cid, other.version, ca.cid, ca.version))
+
+    return [cl.items for cl in active.values()]
 
 
 def is_in_recurring_lyric_band(
@@ -180,6 +387,7 @@ def discover_layers(
     frame_h: int = 720,
     video_duration_ms: int = 0,
     *,
+    sample_interval_ms: int = 0,
     thresholds: LayerDiscoveryThresholds | None = None,
 ) -> list[TextLayer]:
     """Discover spatial text layers and classify them into dynamic lyrics vs overlays.
@@ -232,10 +440,20 @@ def discover_layers(
         if tr.features is None:
             tr.features = {}
         tr.features["line_lang"] = line_lang
+        t_start = int(tr.start_ms)
+        t_end = int(tr.end_ms)
+        single_pad = (
+            min(300, max(100, sample_interval_ms // 2))
+            if sample_interval_ms > 0
+            else 100
+        )
+        eff_end = t_end if t_end > t_start else t_start + single_pad
         track_info.append({
             "track": tr,
-            "start_ms": int(tr.start_ms),
-            "end_ms": int(tr.end_ms),
+            "start_ms": t_start,
+            "end_ms": eff_end,
+            "raw_end_ms": t_end,
+            "eff_end_ms": eff_end,
             "x1": x1,
             "cx": cx,
             "x2": x2,
@@ -254,70 +472,10 @@ def discover_layers(
     for idx in credit_wall_indices:
         track_info[idx]["is_credit_wall"] = True
 
-    # 2. Cluster tracks into 2D spatial groups (Y band + 3-edge horizontal coherence)
-    clusters: list[list[dict]] = []
-    for info in track_info:
-        best_cluster = None
-        best_dist = float("inf")
-        for cl in clusters:
-            if cl[0]["is_credit_wall"] != info["is_credit_wall"]:
-                continue
-            avg_cy = sum(item["cy"] for item in cl) / len(cl)
-            cy_diff = abs(info["cy"] - avg_cy)
-            if cy_diff > cfg.cluster_cy_tolerance:
-                continue
-
-            # Never merge vastly different font sizes (e.g. a 22px caption and a 144px title logo)
-            if info["h_norm"] > 0.0:
-                cl_hs = [item["h_norm"] for item in cl if item["h_norm"] > 0.0]
-                if cl_hs:
-                    avg_h = sum(cl_hs) / len(cl_hs)
-                    if min(info["h_norm"], avg_h) / max(info["h_norm"], avg_h) < 0.45:
-                        continue
-
-            avg_cx = sum(item["cx"] for item in cl) / len(cl)
-            cx_diff = abs(info["cx"] - avg_cx)
-            edge_match = False
-            horiz_dist = cx_diff
-            if info["has_bbox"] and any(item["has_bbox"] for item in cl):
-                bbox_items = [item for item in cl if item["has_bbox"]]
-                avg_x1 = sum(item["x1"] for item in bbox_items) / len(bbox_items)
-                avg_x2 = sum(item["x2"] for item in bbox_items) / len(bbox_items)
-                x1_diff = abs(info["x1"] - avg_x1)
-                x2_diff = abs(info["x2"] - avg_x2)
-                min_edge_diff = min(x1_diff, x2_diff)
-                if min_edge_diff <= cfg.aligned_edge_cluster_tol:
-                    edge_match = True
-                    horiz_dist = min(cx_diff, min_edge_diff)
-                elif (
-                    cy_diff <= cfg.karaoke_same_y_tol
-                    and cx_diff <= 0.32
-                    and info["script_family"] == cl[0]["script_family"]
-                    and (
-                        min_edge_diff <= 0.05
-                        or (
-                            (min(info["x2"], avg_x2) - max(info["x1"], avg_x1))
-                            >= 0.25 * max(0.01, min(info["x2"] - info["x1"], avg_x2 - avg_x1))
-                        )
-                    )
-                ):
-                    edge_match = True
-                    horiz_dist = min(cx_diff, min_edge_diff)
-
-            if cx_diff <= cfg.cluster_cx_tolerance or edge_match:
-                dist = cy_diff * cfg.cluster_cy_weight + horiz_dist
-                if dist < best_dist:
-                    best_dist = dist
-                    best_cluster = cl
-
-        if best_cluster is not None:
-            best_cluster.append(info)
-        else:
-            clusters.append([info])
+    # 2. Deterministic script-aware agglomerative clustering (Y band + 3-edge horizontal coherence)
+    clusters = _agglomerative_cluster_tracks(track_info, cfg)
 
     # 3. Analyze each cluster to determine layer kind and dominant language
-    from lyra_ocr.classify import is_credit_or_staff_text
-
     layers: list[TextLayer] = []
     cluster_meta: list[dict[str, Any]] = []
     # Sort clusters by mean Y from top to bottom
@@ -336,7 +494,13 @@ def discover_layers(
         avg_x1 = sum(x1s) / len(x1s)
         avg_x2 = sum(x2s) / len(x2s)
 
-        durs = [item["track"].end_ms - item["track"].start_ms for item in cl]
+        durs = [
+            max(
+                item["track"].end_ms - item["track"].start_ms,
+                sample_interval_ms if sample_interval_ms > 0 else 0,
+            )
+            for item in cl
+        ]
         med_dur = statistics.median(durs) if durs else 0
         std_cx = statistics.pstdev(cxs) if len(cxs) > 1 else 0.0
         bbox_items = [item for item in cl if item["has_bbox"]]
@@ -361,9 +525,8 @@ def discover_layers(
         n_credit_like = sum(
             1
             for t in texts
-            if ":" in t
-            or bool(re.search(r"\b(?:by|staff|director|produced|music)\b", t, re.IGNORECASE))
-            or is_credit_or_staff_text(t)
+            if is_credit_or_staff_text(t)
+            or bool(re.match(r"^[A-Z][A-Z0-9\s/&-]{2,28}:\s*\S", t))
         )
         is_credit_dominated = len(texts) > 0 and (n_credit_like / len(texts)) >= cfg.side_lyric_max_credit_ratio
         credit_ratio_ok = not is_credit_dominated
@@ -465,8 +628,6 @@ def discover_layers(
                 t.features["is_credit_wall"] = True
 
     # 4. Rescue sparse companion multi-line wrap bands adjacent to confirmed lyric layers
-    from lyra_ocr.classify import is_credit_or_staff_text
-
     lyric_metas = [m for m in cluster_meta if m["layer"].kind == "lyric"]
     for s_meta in cluster_meta:
         s_layer = s_meta["layer"]
@@ -550,6 +711,7 @@ def refresh_dict_tracks_layers(
     frame_h: int = 720,
     duration_ms: int = 0,
     *,
+    sample_interval_ms: int = 0,
     thresholds: LayerDiscoveryThresholds | None = None,
 ) -> None:
     """Re-run line language detection and spatial layer voting on dict tracks in-place.
@@ -647,6 +809,7 @@ def refresh_dict_tracks_layers(
             frame_w=eff_w,
             frame_h=eff_h,
             video_duration_ms=eff_dur,
+            sample_interval_ms=sample_interval_ms,
             thresholds=thresholds,
         )
     else:
@@ -662,7 +825,7 @@ def refresh_dict_tracks_layers(
     if not all_have_layer_id:
         for d, proxy in valid_pairs:
             feat = d["features"]
-            for key in ("layer_id", "layer_kind", "lang", "line_lang"):
+            for key in ("layer_id", "layer_kind", "lang", "line_lang", "allow_symspell", "is_credit_wall"):
                 if key in proxy.features:
                     feat[key] = proxy.features[key]
         return

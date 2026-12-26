@@ -152,14 +152,17 @@ def merge_duplicate_layers(
             members,
             key=lambda lid: (len(profiles[lid]["texts"]), len(by_layer[lid]), -profiles[lid]["y"]),
         )
-        keeper_texts = profiles[keeper]["texts"]
+        keeper_cues = by_layer[keeper]
         keeper_lang = profiles[keeper]["lang"]
         for lid in members:
             if lid == keeper:
                 continue
             for cue in by_layer[lid]:
                 norm = _normalize_text(cue.text)
-                if norm and _text_in(keeper_texts, norm, cfg):
+                if norm and any(
+                    _padded_overlap(cue, kc, 1500) and _texts_match(norm, _normalize_text(kc.text), cfg)
+                    for kc in keeper_cues
+                ):
                     dropped.add(id(cue))
                     continue
                 cue.layer_id = keeper
@@ -346,7 +349,6 @@ def _merge_or_filter_secondary_layer(
         dom_cues.extend(sec_cues)
         return
 
-    dom_texts = [_normalize_text(c.text) for c in dom_cues]
     orig_dom_cues = list(dom_cues)
     sec_x = sum(c.x_center for c in sec_cues) / len(sec_cues)
     is_companion_band = (
@@ -369,7 +371,6 @@ def _merge_or_filter_secondary_layer(
                 sc.layer_id = dominant_lid
                 sc.lang = lang
                 dom_cues.append(sc)
-                dom_texts.append(norm)
             continue
 
         sc_detected_lang = detect_line_lang(sc.text)
@@ -385,11 +386,13 @@ def _merge_or_filter_secondary_layer(
             sc.layer_id = dominant_lid
             sc.lang = lang
             dom_cues.append(sc)
-            dom_texts.append(norm)
-        elif norm and _text_in(dom_texts, norm, cfg):
+        elif norm and any(
+            _padded_overlap(sc, dc, 1500) and _texts_match(norm, _normalize_text(dc.text), cfg)
+            for dc in dom_cues
+        ):
             dropped_cues.add(id(sc))
         elif (not is_companion_band) and (
-            len(sec_cues) < cfg.noisy_layer_min_dom_ratio * len(dom_cues)
+            len(sec_cues) < cfg.noisy_layer_min_dom_ratio * len(orig_dom_cues)
             or len(sec_cues) < cfg.noisy_layer_min_cues
         ):
             dropped_cues.add(id(sc))
@@ -397,7 +400,6 @@ def _merge_or_filter_secondary_layer(
             sc.layer_id = dominant_lid
             sc.lang = lang
             dom_cues.append(sc)
-            dom_texts.append(norm)
 
 
 def consolidate_language_layers(
@@ -406,6 +408,7 @@ def consolidate_language_layers(
     overlap_threshold: float | None = None,
     asr_transcript: Any = None,
     thresholds: GroupingThresholds | None = None,
+    resolve_multiline: bool = True,
 ) -> list[LyricCue]:
     """Consolidate layers so each distinct language keeps one primary stream unless parallel bilingual."""
     if not cues:
@@ -421,7 +424,9 @@ def consolidate_language_layers(
 
     by_layer = _group_by_layer(cues)
     if len(by_layer) < 2:
-        return resolve_simultaneous_multiline_cues(cues, asr_transcript=asr_transcript, thresholds=cfg)
+        if resolve_multiline:
+            return resolve_simultaneous_multiline_cues(cues, asr_transcript=asr_transcript, thresholds=cfg)
+        return sorted(cues, key=lambda c: (c.start_ms, c.end_ms))
 
     layers_by_lang = _revote_layer_languages(by_layer)
     dropped_cues: set[int] = set()
@@ -435,14 +440,16 @@ def consolidate_language_layers(
         for sec_lid in sorted_lids[1:]:
             sec_cues = by_layer[sec_lid]
             if sec_cues:
+                cur_dom_lang = _layer_lang(dom_cues) or lang
                 _merge_or_filter_secondary_layer(
-                    dominant_lid, dom_cues, sec_cues, lang, eff_overlap_threshold, cfg, dropped_cues
+                    dominant_lid, dom_cues, sec_cues, cur_dom_lang, eff_overlap_threshold, cfg, dropped_cues
                 )
 
     if dropped_cues:
         cues = [c for c in cues if id(c) not in dropped_cues]
 
-    cues = resolve_simultaneous_multiline_cues(cues, asr_transcript=asr_transcript, thresholds=cfg)
+    if resolve_multiline:
+        cues = resolve_simultaneous_multiline_cues(cues, asr_transcript=asr_transcript, thresholds=cfg)
     cues.sort(key=lambda c: (c.start_ms, c.end_ms))
     return cues
 
@@ -641,6 +648,7 @@ def synchronize_parallel_layer_timestamps(
     max_delta_ms: int = 3000,
     min_overlap_ratio: float = 0.35,
     preferred_lang: str | None = None,
+    allow_word_realign: bool = False,
 ) -> list[LyricCue]:
     """Snap strictly 1-to-1 parallel cues across layers to a shared timestamp.
 
@@ -772,7 +780,9 @@ def synchronize_parallel_layer_timestamps(
         # Ensure snapping does not invert order with neighbors in any layer
         safe = True
         for i in comp:
-            if any(not _word_timing_fits_span(w, target_start, target_end) for w in result[i].words):
+            if not allow_word_realign and any(
+                not _word_timing_fits_span(w, target_start, target_end) for w in result[i].words
+            ):
                 safe = False
                 break
             prev_idx, next_idx = neighbors.get(i, (None, None))
@@ -788,8 +798,22 @@ def synchronize_parallel_layer_timestamps(
         for i in comp:
             c = result[i]
             if c.start_ms != target_start or c.end_ms != target_end:
+                words_ok = all(
+                    _word_timing_fits_span(w, target_start, target_end) for w in c.words
+                )
+                new_words = c.words if words_ok else []
+                new_flags = (
+                    c.qa_flags
+                    if words_ok
+                    else [f for f in c.qa_flags if f != "asr_word_aligned"]
+                )
                 result[i] = replace(
-                    c, start_ms=target_start, end_ms=target_end, timing_source="cross_layer",
+                    c,
+                    start_ms=target_start,
+                    end_ms=target_end,
+                    words=new_words,
+                    qa_flags=new_flags,
+                    timing_source="cross_layer",
                     timing={**c.timing, "before_sync_ms": c.start_ms, "before_sync_end_ms": c.end_ms},
                 )
 
