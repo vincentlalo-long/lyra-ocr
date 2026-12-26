@@ -747,7 +747,8 @@ def test_consolidate_track_segments_merges_cjk_ocr_jitter_segments():
 def test_select_cues_reference_rescue_blocks_phase8_non_lyric_flags():
     for flag in (
         "split_title_card_fragment",
-        "boundary_credit_or_signoff",
+        "long_lifetime_invariant",
+        "static_overlay_layer",
         "boundary_unvoiced_or_credit",
         "intro_outro_signoff",
         "intro_credit_pattern",

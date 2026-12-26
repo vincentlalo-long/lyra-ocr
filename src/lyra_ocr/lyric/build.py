@@ -28,6 +28,7 @@ from lyra_ocr.audio.asr import (
 )
 from lyra_ocr.audio.extract import extract_audio_for_vad_and_asr
 from lyra_ocr.classify import (
+    HARD_REJECT_QA_FLAGS,
     is_boundary_distractor_text,
     is_split_title_fragment,
     matches_supplementary_keyword,
@@ -105,28 +106,6 @@ _LEGACY_CACHE_CONFIG_DEFAULTS = {
     },
 }
 
-_HARD_REJECT_QA_FLAGS = frozenset({
-    "intro_bounded_card",
-    "intro_credit_pattern",
-    "intro_outro_signoff",
-    "metadata_title_match",
-    "metadata_channel_match",
-    "metadata_artist_match",
-    "only_intro_outro",
-    "social_handle_tag",
-    "static_overlay_layer",
-    "long_lifetime_invariant",
-    "high_spatial_variance",
-    "vad_silent_overlay",
-    "isolated_fragment_word",
-    "single_frame_isolated",
-    "boundary_unvoiced_or_credit",
-    "split_title_card_fragment",
-    "asr_unvoiced",
-    "low_ocr_confidence",
-    "low_text_quality",
-})
-
 _HARD_REJECT_SKIP_REASONS = frozenset({
     "tracking_error",
     "boundary_unvoiced_or_credit",
@@ -186,7 +165,7 @@ def _is_hard_rejected_track(
             return True
         qa_flags.update(item.get("qa_flags") or [])
 
-    if qa_flags & _HARD_REJECT_QA_FLAGS:
+    if qa_flags & HARD_REJECT_QA_FLAGS:
         return True
     if skipped_reasons & _HARD_REJECT_SKIP_REASONS:
         return True

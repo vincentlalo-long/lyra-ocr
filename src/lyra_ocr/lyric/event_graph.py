@@ -14,7 +14,11 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from lyra_ocr.audio.vad import vocal_active_ratio
-from lyra_ocr.classify import is_boundary_distractor_text, is_credit_or_staff_text
+from lyra_ocr.classify import (
+    BLOCKED_RESCUE_QA_FLAGS,
+    is_boundary_distractor_text,
+    is_credit_or_staff_text,
+)
 from lyra_ocr.config import DEFAULT_LAYER_DISCOVERY_THRESHOLDS
 from lyra_ocr.lang import detect_line_lang, romaji_score
 from lyra_ocr.layers import _count_distinct_texts, _credit_wall_co_aligned, _script_family
@@ -28,21 +32,6 @@ _CREDIT_CARD_HEADER_RE = re.compile(
     r"(?:[オォ][ー一][プフブ]ニングテーマ|エンディングテーマ|主題歌|^\s*(?:CAST|STAFF)\s*$)",
     re.IGNORECASE,
 )
-
-_BLOCKED_LOCKSTEP_QA_FLAGS: frozenset[str] = frozenset({
-    "intro_bounded_card",
-    "intro_credit_pattern",
-    "intro_outro_signoff",
-    "metadata_title_match",
-    "metadata_channel_match",
-    "metadata_artist_match",
-    "only_intro_outro",
-    "social_handle_tag",
-    "split_title_card_fragment",
-    "boundary_credit_or_signoff",
-    "boundary_unvoiced_or_credit",
-    "persistent_overlay",
-})
 
 _CJK_LANGS: frozenset[str] = frozenset({"ja", "zh", "ko"})
 _UNKNOWN_LANGS: frozenset[str] = frozenset({"", "und", "und-Latn"})
@@ -442,7 +431,7 @@ def verify_multilingual_lyric_events(
                 continue
 
         qa_flags = set(tr.get("qa_flags") or [])
-        if qa_flags & _BLOCKED_LOCKSTEP_QA_FLAGS:
+        if qa_flags & BLOCKED_RESCUE_QA_FLAGS:
             continue
 
         compact = re.sub(r"\s+", "", text)

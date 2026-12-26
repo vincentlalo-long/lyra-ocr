@@ -5,7 +5,7 @@ import re
 from pathlib import Path
 from typing import Any, Mapping
 
-from lyra_ocr.classify import _STAFF_CREDIT_RE, is_credit_or_staff_text
+from lyra_ocr.classify import BLOCKED_RESCUE_QA_FLAGS, _STAFF_CREDIT_RE, is_credit_or_staff_text
 from lyra_ocr.config import DEFAULT_GROUPING_THRESHOLDS
 from lyra_ocr.labels import load_labels_jsonl
 from lyra_ocr.lang import detect_line_lang, get_language_profile
@@ -405,25 +405,11 @@ def select_cues(
             # Trusted manual or LRCLIB reference can rescue a non_lyric track.
             # Human labels always win, and known card/credit/overlay subtypes
             # remain rejected even when their text happens to match a lyric.
-            blocked_rescue_flags = {
-                "intro_bounded_card",
-                "intro_credit_pattern",
-                "intro_outro_signoff",
-                "metadata_title_match",
-                "metadata_channel_match",
-                "metadata_artist_match",
-                "only_intro_outro",
-                "social_handle_tag",
-                "split_title_card_fragment",
-                "boundary_credit_or_signoff",
-                "boundary_unvoiced_or_credit",
-                "persistent_overlay",
-            }
             seg_lockstep_verified = False
             if (
                 is_lockstep_verified
                 and not has_human_label
-                and not any(f in qa_flags for f in blocked_rescue_flags)
+                and not any(f in qa_flags for f in BLOCKED_RESCUE_QA_FLAGS)
             ):
                 seg_label = "lyric"
                 seg_decision = "accept"
@@ -442,7 +428,7 @@ def select_cues(
                 and ref_cfg.rescue_non_lyric
                 and valid_rescue_source
                 and eff_seg_dur >= 1000
-                and not any(f in qa_flags for f in blocked_rescue_flags)
+                and not any(f in qa_flags for f in BLOCKED_RESCUE_QA_FLAGS)
                 and (
                     len(seg_text_raw.split()) >= 2
                     or any(

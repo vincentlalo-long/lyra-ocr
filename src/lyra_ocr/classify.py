@@ -42,6 +42,32 @@ class ClassificationResult:
         }
 
 
+BLOCKED_RESCUE_QA_FLAGS: frozenset[str] = frozenset({
+    "intro_bounded_card",
+    "intro_credit_pattern",
+    "intro_outro_signoff",
+    "metadata_title_match",
+    "metadata_channel_match",
+    "metadata_artist_match",
+    "only_intro_outro",
+    "social_handle_tag",
+    "split_title_card_fragment",
+    "boundary_unvoiced_or_credit",
+    "long_lifetime_invariant",
+    "static_overlay_layer",
+})
+
+HARD_REJECT_QA_FLAGS: frozenset[str] = BLOCKED_RESCUE_QA_FLAGS | frozenset({
+    "high_spatial_variance",
+    "vad_silent_overlay",
+    "isolated_fragment_word",
+    "single_frame_isolated",
+    "asr_unvoiced",
+    "low_ocr_confidence",
+    "low_text_quality",
+})
+
+
 CHAT_CONTENT_RE = re.compile(
     r"(?:"
     r"[:;=8][\-^o']?[)(\]\[DPpOo/\\|]"  # emoticons such as :) or :D
@@ -366,6 +392,9 @@ def classify_track(
         or (area_ratio >= cfg.card_min_area_ratio and aspect_ratio <= cfg.card_max_aspect_ratio)
     )
     end_time_ratio = start_time_ratio + lifetime_ratio
+    if video_duration_ms > 0:
+        feat["start_time_ratio"] = round(start_time_ratio, 4)
+        feat["end_time_ratio"] = round(end_time_ratio, 4)
     only_intro_outro = (not in_lyric_layer) and (
         (end_time_ratio <= cfg.intro_end_ratio_max and looks_like_card)
         or (start_time_ratio >= cfg.outro_start_ratio_min and looks_like_card)
@@ -691,7 +720,7 @@ def classify_track(
                         "in reading zone (likely chorus/hook)"
                     ),
                     decision="review",
-                    qa_flags=["metadata_title_match", "title_match_outside_intro", "potential_chorus"],
+                    qa_flags=["title_match_outside_intro", "potential_chorus"],
                 )
             else:
                 res = ClassificationResult(

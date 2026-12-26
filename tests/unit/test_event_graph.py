@@ -168,3 +168,109 @@ def test_verify_multilingual_events_rejects_op_theme_card_and_short_phone_ui():
     for bad in ("79", "77", "80", "227", "228"):
         assert bad not in res.verified_track_ids
 
+
+def test_verify_multilingual_events_allows_potential_chorus_and_blocks_overlay_flags():
+    vp = _make_vocal_profile(180, [(30, 150)])
+    tracks = [
+        # Mid-video title chorus (potential_chorus + title_match_outside_intro) with lockstep partner
+        _track(
+            1,
+            60000,
+            64000,
+            "Echoes in the Rain",
+            x1=0.20,
+            x2=0.80,
+            cy=0.82,
+            lang="en",
+            layer_id=1,
+            layer_kind="sparse",
+            label="lyric",
+            decision="review",
+            qa_flags=["title_match_outside_intro", "potential_chorus"],
+        ),
+        _track(
+            2,
+            60000,
+            64000,
+            "雨の中の残響",
+            x1=0.20,
+            x2=0.80,
+            cy=0.88,
+            lang="ja",
+            layer_id=2,
+            layer_kind="lyric",
+            label="lyric",
+            decision="accept",
+        ),
+        # Blocked by long_lifetime_invariant
+        _track(
+            3,
+            90000,
+            94000,
+            "Channel Watermark Line",
+            x1=0.20,
+            x2=0.80,
+            cy=0.82,
+            lang="en",
+            layer_id=3,
+            layer_kind="sparse",
+            qa_flags=["long_lifetime_invariant"],
+        ),
+        _track(
+            4,
+            90000,
+            94000,
+            "チャンネルの透かし",
+            x1=0.20,
+            x2=0.80,
+            cy=0.88,
+            lang="ja",
+            layer_id=4,
+            layer_kind="lyric",
+            label="lyric",
+            decision="accept",
+        ),
+        # Blocked by static_overlay_layer
+        _track(
+            5,
+            120000,
+            124000,
+            "Static Overlay Line",
+            x1=0.20,
+            x2=0.80,
+            cy=0.82,
+            lang="en",
+            layer_id=5,
+            layer_kind="sparse",
+            qa_flags=["static_overlay_layer"],
+        ),
+        _track(
+            6,
+            120000,
+            124000,
+            "固定オーバーレイ行",
+            x1=0.20,
+            x2=0.80,
+            cy=0.88,
+            lang="ja",
+            layer_id=6,
+            layer_kind="lyric",
+            label="lyric",
+            decision="accept",
+        ),
+    ]
+
+    res = verify_multilingual_lyric_events(
+        tracks,
+        frame_width=1920,
+        frame_height=1080,
+        duration_ms=180_000,
+        vocal_profile=vp,
+    )
+
+    assert "1" in res.verified_track_ids
+    assert "2" in res.verified_track_ids
+    assert "3" not in res.verified_track_ids
+    assert "5" not in res.verified_track_ids
+
+

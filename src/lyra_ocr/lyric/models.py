@@ -57,7 +57,7 @@ class LyricCue:
     qa_flags: list[str] = field(default_factory=list)
     ocr_confidence: float | None = None
     text_quality: float | None = None
-    layer_id: int | None = None
+    layer_id: int | str | None = None
     lang: str = "und"
     words: list[dict[str, Any]] = field(default_factory=list)
     text_source: str = "ocr"

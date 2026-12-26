@@ -236,7 +236,7 @@ def test_classify_title_match_outside_intro_defers_to_review():
 
     assert result.label == "lyric"
     assert result.decision == "review"
-    assert "metadata_title_match" in result.qa_flags
+    assert "metadata_title_match" not in result.qa_flags
     assert "title_match_outside_intro" in result.qa_flags
     assert "potential_chorus" in result.qa_flags
 
@@ -1062,6 +1062,44 @@ def test_matches_supplementary_keyword_and_boundary_word_boundaries():
     assert is_boundary_distractor_text("Living without now") is False
     assert is_boundary_distractor_text("OUT NOW") is True
     assert is_boundary_distractor_text("Channel presents") is True
+
+
+def test_mid_video_title_chorus_not_blocked_by_rescue_flags():
+    from lyra_ocr.classify import BLOCKED_RESCUE_QA_FLAGS, classify_track
+
+    track = create_mock_track(
+        track_id=140,
+        start_ms=90000,
+        end_ms=92500,
+        texts=["Echoes in the Rain"],
+        bbox=[300, 600, 980, 650],
+        video_duration_ms=180000,
+    )
+    result = classify_track(
+        track,
+        metadata={"title": "Echoes in the Rain", "channel": "Studio Band"},
+        video_duration_ms=180000,
+    )
+
+    assert result.label == "lyric"
+    assert result.decision == "review"
+    assert "potential_chorus" in result.qa_flags
+    assert "title_match_outside_intro" in result.qa_flags
+    assert "metadata_title_match" not in result.qa_flags
+    assert set(result.qa_flags).isdisjoint(BLOCKED_RESCUE_QA_FLAGS)
+    assert "end_time_ratio" in track.features
+    assert 0.49 < track.features["end_time_ratio"] < 0.53
+
+
+def test_blocked_rescue_qa_flags_has_no_ghost_flags_and_blocks_overlays():
+    from lyra_ocr.classify import BLOCKED_RESCUE_QA_FLAGS, HARD_REJECT_QA_FLAGS
+
+    assert "boundary_credit_or_signoff" not in BLOCKED_RESCUE_QA_FLAGS
+    assert "persistent_overlay" not in BLOCKED_RESCUE_QA_FLAGS
+    assert "long_lifetime_invariant" in BLOCKED_RESCUE_QA_FLAGS
+    assert "static_overlay_layer" in BLOCKED_RESCUE_QA_FLAGS
+    assert BLOCKED_RESCUE_QA_FLAGS.issubset(HARD_REJECT_QA_FLAGS)
+
 
 
 

@@ -6,7 +6,7 @@ import re
 import unicodedata
 from typing import Any, Mapping
 
-from lyra_ocr.classify import _STAFF_CREDIT_RE, is_credit_or_staff_text
+from lyra_ocr.classify import BLOCKED_RESCUE_QA_FLAGS, _STAFF_CREDIT_RE, is_credit_or_staff_text
 from lyra_ocr.config import DEFAULT_SLIDING_KARAOKE_THRESHOLDS, SlidingKaraokeThresholds
 from lyra_ocr.lang import get_language_profile
 from lyra_ocr.lyric.models import CorrectionConfig, CorrectionInfo
@@ -211,22 +211,6 @@ def _representative(
 
     return max(cluster, key=_score)
 
-
-_BLOCKED_PREV_STITCH_FLAGS: frozenset[str] = frozenset({
-    "intro_bounded_card",
-    "intro_credit_pattern",
-    "intro_outro_signoff",
-    "metadata_title_match",
-    "metadata_artist_match",
-    "metadata_channel_match",
-    "only_intro_outro",
-    "social_handle_tag",
-    "split_title_card_fragment",
-    "boundary_credit_or_signoff",
-    "boundary_unvoiced_or_credit",
-    "persistent_overlay",
-    "long_lifetime_invariant",
-})
 
 _ASCII_PREFER_LANGS: frozenset[str] = frozenset({"en", "ja-Latn", "und-Latn"})
 
@@ -456,7 +440,7 @@ def _find_preceding_opening_occs(
             continue
         if ot.get("label") == "lyric" and ot.get("decision") == "accept":
             continue
-        if set(ot.get("qa_flags") or ()) & _BLOCKED_PREV_STITCH_FLAGS:
+        if set(ot.get("qa_flags") or ()) & BLOCKED_RESCUE_QA_FLAGS:
             continue
 
         ot_end = int(ot.get("end_ms") or 0)

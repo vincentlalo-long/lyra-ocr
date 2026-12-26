@@ -34,14 +34,12 @@ class LayerDiscoveryThresholds:
     credit_wall_min_simultaneous: int = 5
     credit_wall_min_overlap_ratio: float = 0.50
     credit_wall_min_y_sep: float = 0.030
-    credit_wall_max_cx_diff: float = 0.35
     credit_wall_max_edge_diff: float = 0.08
     credit_wall_max_overlap_cx_diff: float = 0.18
     credit_wall_max_adj_y_gap: float = 0.15
     credit_wall_recurring_band_min_distinct: int = 4
     credit_wall_min_y_span: float = 0.20
     karaoke_same_y_tol: float = 0.015
-    karaoke_edge_tol: float = 0.08
     hud_code_max_len: int = 6
     hud_code_min_ratio: float = 0.60
     lyric_min_tracks: int = 4
@@ -85,7 +83,6 @@ class GroupingThresholds:
     noisy_layer_min_dom_ratio: float = 0.35
     noisy_layer_min_cues: int = 10
     gap_cue_max_y_diff: float = 0.22
-    sparse_non_lockstep_max_cues: int = 4
 
     # Track segment jitter consolidation
     segment_cjk_min_similarity: float = 0.55
@@ -144,7 +141,6 @@ class GroupingThresholds:
     share_major_layer_min_small_cues: int = 2
     share_major_layer_min_ratio: float = 0.25
     share_solitary_pad_ms: int = 800
-    share_span_margin_ms: int = 5000
     share_neighbor_slack_ms: int = 200
     share_non_en_layer_min_en_prob: float = 0.85
     share_non_en_layer_min_words: int = 2
@@ -216,7 +212,6 @@ class ClassificationThresholds:
     intro_card_start_ratio_max: float = 0.05
     intro_card_end_ms_max: int = 15000
     intro_card_max_text_changes: int = 1
-    intro_card_max_dur_ms: int = 10000
     intro_card_strict_min_dur_ms: int = 2000
     intro_card_strict_max_dur_ms: int = 9000
     lyric_stream_min_distinct_changes: int = 2
@@ -270,12 +265,10 @@ class OcrPreprocessThresholds:
     whitespace_min_split_char_gap: int = 2
 
     # Fallback recognition routing
-    latin_alt_min_unspaced_len: int = 8
     fallback_min_confidence: float = 0.88
 
     # DecompST outline peeling & multicolor karaoke stroke detection
     outline_peel_min_bg_l: float = 85.0
-    outline_peel_fill_percentile: float = 90.0
     outline_peel_min_fill_pixels: int = 8
     outline_peel_min_fill_ratio: float = 0.005
     outline_peel_bright_fill_delta_l: float = 20.0
