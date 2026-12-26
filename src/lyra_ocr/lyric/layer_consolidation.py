@@ -205,6 +205,29 @@ def _detect_parallel_bilingual_langs(
     ):
         return None
 
+    ratio = thresholds.bilingual_dominant_ratio
+    min_ro = thresholds.bilingual_min_romaji_score
+    min_es = thresholds.bilingual_min_spanish_rate
+
+    dom_pred = predict_layer_lang([c.text for c in dom_cues])
+    sec_pred = predict_layer_lang([c.text for c in sec_cues])
+    if (
+        dom_pred.lang not in ("", "und", "und-Latn")
+        and sec_pred.lang not in ("", "und", "und-Latn")
+        and dom_pred.lang != sec_pred.lang
+    ):
+        def _is_dominant(target_cues: list[LyricCue], other_cues: list[LyricCue], pred: Any) -> bool:
+            if pred.lang in TARGET_LATIN_LANGS:
+                own_share = _layer_token_share(target_cues, pred.lang)
+                other_share = _layer_token_share(other_cues, pred.lang)
+                return own_share >= min_es and own_share >= ratio * other_share
+            return float(pred.probs.get(pred.lang, 0.0)) >= 0.70
+
+        if _is_dominant(dom_cues, sec_cues, dom_pred) and _is_dominant(sec_cues, dom_cues, sec_pred):
+            return (dom_pred.lang, sec_pred.lang)
+
+    # Legacy Romaji/Spanish ratio fallback when generic LM pooling is inconclusive
+    # (e.g. noisy OCR returning und-Latn or collapsing both layers to 'en').
     dom_ro = max(
         sum(romaji_score(c.text) for c in dom_cues) / len(dom_cues),
         _layer_token_share(dom_cues, "ja-Latn"),
@@ -215,9 +238,6 @@ def _detect_parallel_bilingual_langs(
     )
     dom_es = _layer_spanish_rate(dom_cues)
     sec_es = _layer_spanish_rate(sec_cues)
-    ratio = thresholds.bilingual_dominant_ratio
-    min_ro = thresholds.bilingual_min_romaji_score
-    min_es = thresholds.bilingual_min_spanish_rate
 
     if dom_ro >= min_ro and dom_ro >= ratio * sec_ro:
         other_lang = "es" if (sec_es >= min_es and sec_es >= ratio * dom_es) else "en"
@@ -229,25 +249,6 @@ def _detect_parallel_bilingual_langs(
         return ("es", "en")
     if sec_es >= min_es and sec_es >= ratio * dom_es:
         return ("en", "es")
-
-    dom_pred = predict_layer_lang([c.text for c in dom_cues])
-    sec_pred = predict_layer_lang([c.text for c in sec_cues])
-    if (
-        dom_pred.lang in ("", "und", "und-Latn")
-        or sec_pred.lang in ("", "und", "und-Latn")
-        or dom_pred.lang == sec_pred.lang
-    ):
-        return None
-
-    def _is_dominant(target_cues: list[LyricCue], other_cues: list[LyricCue], pred: Any) -> bool:
-        if pred.lang in TARGET_LATIN_LANGS:
-            own_share = _layer_token_share(target_cues, pred.lang)
-            other_share = _layer_token_share(other_cues, pred.lang)
-            return own_share >= min_es and own_share >= ratio * other_share
-        return float(pred.probs.get(pred.lang, 0.0)) >= 0.70
-
-    if _is_dominant(dom_cues, sec_cues, dom_pred) and _is_dominant(sec_cues, dom_cues, sec_pred):
-        return (dom_pred.lang, sec_pred.lang)
     return None
 
 
@@ -539,9 +540,15 @@ def share_solitary_cross_layer_cues(
             if not is_parallel_shared:
                 if has_other_lang_overlap:
                     continue
-                if cue.lang == cue_share_lang and cue_share_lang != "en":
+                is_native_layer_lang = (
+                    cue.lang == cue_share_lang
+                    # Pure-Kanji lines (0 Kana) are classified as 'zh' by script rules,
+                    # so treat them as native inside a 'ja' layer unless parallel-shared.
+                    or (cue.lang == "ja" and cue_share_lang == "zh")
+                )
+                if is_native_layer_lang and cue_share_lang != "en":
                     continue
-                if cue.lang != cue_share_lang:
+                if not is_native_layer_lang:
                     if cue_share_lang in ("ja", "zh", "ko"):
                         st = compute_script_stats(cue.text)
                         script_chars = (

@@ -2969,3 +2969,156 @@ def test_share_solitary_cross_layer_cues_does_not_clone_normal_non_solitary_tran
     res_native_gap = share_solitary_cross_layer_cues(cues_native_gap, vocal_profile=voiced)
     assert not any(c.layer_id == 1 and c.text == "君の名前を呼んでいる" for c in res_native_gap)
     assert not any("cross_layer_inherited" in c.qa_flags for c in res_native_gap)
+
+
+def test_detect_parallel_bilingual_langs_supports_vi_ja_latn_and_es_vi():
+    from lyra_ocr.lyric.layer_consolidation import _detect_parallel_bilingual_langs
+
+    vi_lines = [
+        "Ánh nắng sớm nhẹ nhàng rơi trên phố",
+        "Tôi bước đi giữa những giấc mơ dài",
+        "Gió mùa thu thổi qua hàng cây xanh",
+        "Kỷ niệm xưa vẫn còn mãi trong tim",
+        "Đêm nay sao trời sáng rực trên cao",
+        "Em mỉm cười dưới cơn mưa chiều nay",
+        "Con đường về nhà nghe thật bình yên",
+        "Chờ đợi ngày mai nắng ấm quay về",
+    ]
+    ro_lines = [
+        "Yoru ni magirete kaze wo kanjite",
+        "Kimi no koe ga kikoeru kara",
+        "Hikari no saki he hashiridasu yo",
+        "Sono te wo tsuyoku nigirishimete",
+        "Kawaranai yume wo mitsumete iru",
+        "Ashita no sora he habataku tame ni",
+        "Namida wo fuite waratte misete",
+        "Bokura no mirai ga kagayaku made",
+    ]
+    es_lines = [
+        "Aunque llore ya nada volvera como antes",
+        "El futuro contigo siempre sera mejor",
+        "Solo quiero olvidar este gran dolor",
+        "Nunca voy a olvidar tu dulce voz",
+        "Aunque pase el tiempo seguire aqui",
+        "Buscando la luz en este mundo gris",
+        "Siempre estaras dentro de mi corazon",
+        "Hasta que podamos volver a vernos hoy",
+    ]
+
+    def _make_cues(lines: list[str], layer_id: int, lang: str, y: float) -> list[LyricCue]:
+        return [
+            LyricCue(
+                start_ms=i * 3000 + 1000,
+                end_ms=i * 3000 + 3500,
+                text=txt,
+                layer_id=layer_id,
+                lang=lang,
+                y_center=y,
+            )
+            for i, txt in enumerate(lines)
+        ]
+
+    vi_cues = _make_cues(vi_lines, 1, "vi", 0.85)
+    ro_cues = _make_cues(ro_lines, 2, "ja-Latn", 0.92)
+    es_cues = _make_cues(es_lines, 3, "es", 0.78)
+
+    assert _detect_parallel_bilingual_langs(vi_cues, ro_cues, 0.85, 0.92, 0.9) == ("vi", "ja-Latn")
+    assert _detect_parallel_bilingual_langs(es_cues, vi_cues, 0.78, 0.85, 0.9) == ("es", "vi")
+
+
+def test_share_solitary_cross_layer_cues_guards_pure_kanji_in_ja_layer():
+    import numpy as np
+    from lyra_ocr.lyric.layer_consolidation import share_solitary_cross_layer_cues
+
+    timestamps = [
+        (2000, 5000),
+        (6000, 9000),
+        (10000, 13000),
+        (13500, 15000),
+        (20000, 23000),
+        (24000, 27000),
+        (28000, 31000),
+        (32000, 35000),
+    ]
+    cues: list[LyricCue] = []
+    for idx, (s, e) in enumerate(timestamps):
+        cues.append(LyricCue(start_ms=s, end_ms=e, text=f"日本語ライン{idx}", layer_id=0, lang="ja"))
+        cues.append(LyricCue(start_ms=s, end_ms=e, text=f"Dòng lời tiếng Việt {idx}", layer_id=1, lang="vi"))
+    # Pure-Kanji 4-char Japanese line inside a ja layer is ambiguous with zh and must NOT clone as zh.
+    cues.append(LyricCue(start_ms=16600, end_ms=18400, text="約束場所", layer_id=0, lang="ja"))
+
+    voiced = np.ones(1000, dtype=np.float32)
+    res = share_solitary_cross_layer_cues(cues, vocal_profile=voiced)
+    assert not any(c.layer_id == 1 and c.text == "約束場所" for c in res)
+    assert not any("cross_layer_inherited" in c.qa_flags for c in res)
+
+
+def test_share_solitary_cross_layer_cues_non_latin_and_latin_rejection_guards():
+    import numpy as np
+    from lyra_ocr.config import GroupingThresholds
+    from lyra_ocr.lang import predict_line_lang
+    from lyra_ocr.lyric.layer_consolidation import share_solitary_cross_layer_cues
+
+    timestamps = [
+        (2000, 5000),
+        (6000, 9000),
+        (10000, 13000),
+        (13500, 15000),
+        (20000, 23000),
+        (24000, 27000),
+        (28000, 31000),
+        (32000, 35000),
+    ]
+    voiced = np.ones(1000, dtype=np.float32)
+    unvoiced = np.zeros(1000, dtype=np.float32)
+
+    def _two_layers() -> list[LyricCue]:
+        out: list[LyricCue] = []
+        for idx, (s, e) in enumerate(timestamps):
+            out.append(LyricCue(start_ms=s, end_ms=e, text=f"Dòng lời tiếng Việt {idx}", layer_id=0, lang="vi"))
+            out.append(LyricCue(start_ms=s, end_ms=e, text=f"English lyric line {idx}", layer_id=1, lang="en"))
+        return out
+
+    # 1. Non-Latin foreign hook (ja with Kana >= 4 chars) in vi layer -> cloned to en with lang="ja"
+    cues_ja_ok = _two_layers() + [
+        LyricCue(start_ms=16600, end_ms=18400, text="君の名は", layer_id=0, lang="vi"),
+    ]
+    res_ja_ok = share_solitary_cross_layer_cues(cues_ja_ok, vocal_profile=voiced)
+    ja_cloned = [c for c in res_ja_ok if c.layer_id == 1 and c.text == "君の名は"]
+    assert len(ja_cloned) == 1
+    assert ja_cloned[0].lang == "ja"
+    assert "cross_layer_inherited" in ja_cloned[0].qa_flags
+
+    # 2. Short < 4-char CJK hook in vi layer -> rejected
+    cues_cjk_short = _two_layers() + [
+        LyricCue(start_ms=16600, end_ms=18400, text="夢愛", layer_id=0, lang="vi"),
+    ]
+    res_cjk_short = share_solitary_cross_layer_cues(cues_cjk_short, vocal_profile=voiced)
+    assert not any(c.layer_id == 1 and c.text == "夢愛" for c in res_cjk_short)
+
+    # 3. Single-word accented Latin foreign hook in vi layer -> rejected (< 2 words)
+    cues_one_word = _two_layers() + [
+        LyricCue(start_ms=16600, end_ms=18400, text="Mañana", layer_id=0, lang="vi"),
+    ]
+    res_one_word = share_solitary_cross_layer_cues(cues_one_word, vocal_profile=voiced)
+    assert not any(c.layer_id == 1 and c.text == "Mañana" for c in res_one_word)
+
+    # 4. Low-probability Latin foreign hook (below configured threshold) -> rejected
+    es_low = "yo te amo"
+    assert predict_line_lang(es_low).probs.get("es", 0.0) < 0.95
+    cues_low_prob = _two_layers() + [
+        LyricCue(start_ms=16600, end_ms=18400, text=es_low, layer_id=0, lang="vi"),
+    ]
+    res_low_prob = share_solitary_cross_layer_cues(
+        cues_low_prob,
+        vocal_profile=voiced,
+        thresholds=GroupingThresholds(share_non_en_layer_min_en_prob=0.95),
+    )
+    assert not any(c.layer_id == 1 and c.text == es_low for c in res_low_prob)
+
+    # 5. Unvoiced Latin foreign hook -> rejected
+    cues_unvoiced = _two_layers() + [
+        LyricCue(start_ms=16600, end_ms=18400, text="Hasta mañana mi amor", layer_id=0, lang="vi"),
+    ]
+    res_unvoiced = share_solitary_cross_layer_cues(cues_unvoiced, vocal_profile=unvoiced)
+    assert not any(c.layer_id == 1 and c.text == "Hasta mañana mi amor" for c in res_unvoiced)
