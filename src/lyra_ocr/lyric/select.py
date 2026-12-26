@@ -600,7 +600,12 @@ def select_cues(
             seg_start_ms = int(seg.get("start_ms", track.get("start_ms", 0)))
             seg_end_ms = int(seg.get("end_ms", seg_start_ms))
             if seg_end_ms <= seg_start_ms:
-                seg_end_ms = seg_start_ms + 300
+                single_pad = (
+                    min(300, max(100, sample_interval_ms // 2))
+                    if sample_interval_ms > 0
+                    else 300
+                )
+                seg_end_ms = seg_start_ms + single_pad
 
             seg_bbox, seg_x_center, seg_y_center = _segment_spatial_info(
                 seg,

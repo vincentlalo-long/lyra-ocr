@@ -784,6 +784,15 @@ def _is_compact_affix(a: str, b: str) -> bool:
     return longer.startswith(shorter) or longer.endswith(shorter)
 
 
+def _single_frame_max_dur_ms(sample_interval_ms: int) -> int:
+    """Scale single-frame glitch duration cutoff with video sampling interval."""
+    return (
+        min(500, max(200, int(round(sample_interval_ms * 0.6))))
+        if sample_interval_ms > 0
+        else 500
+    )
+
+
 def _bbox_horizontally_contained(short_bbox: list[int], long_bbox: list[int]) -> bool:
     """Return True when ``short_bbox`` sits horizontally inside ``long_bbox`` (split/wipe fragment)."""
     if (
@@ -796,7 +805,7 @@ def _bbox_horizontally_contained(short_bbox: list[int], long_bbox: list[int]) ->
     ):
         return False
     avg_h = 0.5 * (max(1, short_bbox[3] - short_bbox[1]) + max(1, long_bbox[3] - long_bbox[1]))
-    pad = max(12.0, 0.5 * avg_h)
+    pad = max(4.0, 0.5 * avg_h)
     return short_bbox[0] >= long_bbox[0] - pad and short_bbox[2] <= long_bbox[2] + pad
 
 
@@ -957,6 +966,7 @@ def _should_merge_duplicate_cue(
         if sample_interval_ms > 0
         else cfg.fade_max_gap_ms
     )
+    single_frame_max_dur = _single_frame_max_dur_ms(sample_interval_ms)
     shorter_cue, longer_cue = (
         (existing, cue)
         if len(re.sub(r"\s+", "", existing.text)) <= len(re.sub(r"\s+", "", cue.text))
@@ -993,7 +1003,7 @@ def _should_merge_duplicate_cue(
     # Single-frame same-track karaoke sweep-in (e.g. 'hikari ga ima zo' [0ms] -> 'ima zero wo umu')
     same_track_sweep_in = (
         bool(set(existing.source_track_ids) & set(cue.source_track_ids))
-        and existing_dur <= 500 < cue_dur
+        and existing_dur <= single_frame_max_dur < cue_dur
         and y_diff < cfg.same_y_band_tolerance
         and 0 <= gap_ms <= eff_fade_max_gap_ms
         and len(a_compact) >= 6
@@ -1020,7 +1030,7 @@ def _should_merge_duplicate_cue(
                     cue.text,
                     sim,
                     cfg,
-                    is_single_frame=(min_dur <= 500),
+                    is_single_frame=(min_dur <= single_frame_max_dur),
                 )
             )
             or spatial_partial_fragment
@@ -1031,7 +1041,7 @@ def _should_merge_duplicate_cue(
     # The onset comparison spans both cues and needs a common explicit language.
     cue_lang = cue.lang if cue.lang == existing.lang else ""
     is_single_frame_lead_in = (
-        existing_dur <= 500 < cue_dur
+        existing_dur <= single_frame_max_dur < cue_dur
         and (
             _is_compact_affix(a_compact, b_compact)
             or _is_crossfade_blend(a_compact, b_compact)

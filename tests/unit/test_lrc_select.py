@@ -971,3 +971,29 @@ def test_select_cues_vocal_lang_gates_secondary_en_symspell():
     cues_sec, _ = select_cues([track], human_labels={}, vocal_lang="ja")
     assert cues_sec[0].text == "walking round the town"
     assert cues_sec[0].text_source == "ocr_repaired"
+
+
+def test_select_cues_single_frame_padding_scales_with_sample_interval():
+    track = {
+        "track_id": 208,
+        "start_ms": 5000,
+        "end_ms": 5000,
+        "label": "lyric",
+        "decision": "accept",
+        "confidence": 0.95,
+        "bbox": [300, 600, 980, 650],
+        "features": {"dominant_text": "Hold on tight", "lang": "en", "layer_kind": "lyric"},
+        "occurrences": [{"frame_id": 1, "timestamp_ms": 5000, "bbox": [300, 600, 980, 650], "text_norm": "Hold on tight", "confidence": 0.95}],
+        "segments": [
+            {"segment_id": 0, "start_ms": 5000, "end_ms": 5000, "text": "Hold on tight", "confidence": 0.95}
+        ],
+    }
+
+    cues_200, _ = select_cues([track], human_labels={}, sample_interval_ms=200)
+    assert len(cues_200) == 1
+    assert cues_200[0].end_ms == 5100
+
+    cues_1000, _ = select_cues([track], human_labels={}, sample_interval_ms=1000)
+    assert len(cues_1000) == 1
+    assert cues_1000[0].end_ms == 5300
+

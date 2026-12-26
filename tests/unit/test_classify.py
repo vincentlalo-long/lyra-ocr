@@ -1101,6 +1101,62 @@ def test_blocked_rescue_qa_flags_has_no_ghost_flags_and_blocks_overlays():
     assert BLOCKED_RESCUE_QA_FLAGS.issubset(HARD_REJECT_QA_FLAGS)
 
 
+def test_confirmed_lyric_layer_beats_chat_rail_and_chat_content_rules():
+    from lyra_ocr.classify import classify_track
+
+    def _rail_track(track_id: int, layer_kind: str) -> TextTrack:
+        t = create_mock_track(
+            track_id=track_id,
+            start_ms=40000,
+            end_ms=42500,
+            texts=["Shine into the sky"],
+            bbox=[926, 580, 1174, 635],
+            video_duration_ms=180000,
+        )
+        t.features["layer_kind"] = layer_kind
+        t.features["mean_centroid"] = [0.82, 0.84]
+        t.features["area_ratio"] = 0.015
+        t.features["aspect_ratio"] = 4.5
+        return t
+
+    def _chat_content_track(track_id: int, layer_kind: str) -> TextTrack:
+        t = create_mock_track(
+            track_id=track_id,
+            start_ms=50000,
+            end_ms=53000,
+            texts=["Run down the stream!!"],
+            bbox=[320, 580, 960, 630],
+            video_duration_ms=180000,
+        )
+        t.features["layer_kind"] = layer_kind
+        t.features["mean_centroid"] = [0.50, 0.84]
+        return t
+
+    # Case A: confirmed lyric layer beats right-rail chat overlay rule (3b)
+    res_a = classify_track(_rail_track(141, "lyric"), video_duration_ms=180000)
+    assert res_a.label == "lyric"
+    assert res_a.decision == "accept"
+    assert "chat_overlay_suspect" not in res_a.qa_flags
+
+    # Case B: confirmed lyric layer beats chat content cue rule (3c)
+    res_b = classify_track(_chat_content_track(142, "lyric"), video_duration_ms=180000)
+    assert res_b.label == "lyric"
+    assert res_b.decision == "accept"
+    assert "chat_like_content" not in res_b.qa_flags
+
+    # Case C (negative): sparse layer still triggers chat rules for review
+    res_c_rail = classify_track(_rail_track(143, "sparse"), video_duration_ms=180000)
+    assert res_c_rail.label == "non_lyric"
+    assert res_c_rail.decision == "review"
+    assert "chat_overlay_suspect" in res_c_rail.qa_flags
+
+    res_c_content = classify_track(_chat_content_track(144, "sparse"), video_duration_ms=180000)
+    assert res_c_content.label == "non_lyric"
+    assert res_c_content.decision == "review"
+    assert "chat_like_content" in res_c_content.qa_flags
+
+
+
 
 
 

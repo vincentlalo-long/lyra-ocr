@@ -1429,6 +1429,13 @@ def build_lrc_from_artifacts(
             art_path,
             audio_source_label=asr_source or "",
         )
+    cfg_meta = manifest.get("config") if isinstance(manifest.get("config"), dict) else {}
+    try:
+        sample_fps = float(cfg_meta.get("sample_fps") or 0.0)
+    except (TypeError, ValueError):
+        sample_fps = 0.0
+    sample_interval_ms = int(1000 / max(0.1, sample_fps)) if sample_fps > 0 else 1000
+
     # 2b. Position-invariant multilingual lockstep verification (rescues left/right/mid/harmony lyrics)
     event_verif = verify_multilingual_lyric_events(
         tracks,
@@ -1440,6 +1447,7 @@ def build_lrc_from_artifacts(
         title=m_title,
         artist=m_artist,
         channel=m_channel,
+        sample_interval_ms=sample_interval_ms,
     )
     if event_verif.verified_track_ids:
         existing_pairs = set(prelim_pairs)
@@ -1600,13 +1608,6 @@ def build_lrc_from_artifacts(
         if primary_ref_bundle
         else ""
     )
-
-    cfg_meta = manifest.get("config") if isinstance(manifest.get("config"), dict) else {}
-    try:
-        sample_fps = float(cfg_meta.get("sample_fps") or 0.0)
-    except (TypeError, ValueError):
-        sample_fps = 0.0
-    sample_interval_ms = int(1000 / max(0.1, sample_fps)) if sample_fps > 0 else 1000
 
     # 3. Cue selection (disables SymSpell on primary sung lang; preserves ocr_confidence=None)
     cues, skipped = select_cues(

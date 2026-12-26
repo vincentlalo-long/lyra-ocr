@@ -556,7 +556,11 @@ def share_solitary_cross_layer_cues(
                             in_lyric_layer=True,
                         ):
                             continue
-                        if vocal_active_ratio(vocal_profile, cue.start_ms, cue.end_ms) < 0.30:
+                        if (
+                            vocal_profile is not None
+                            and vocal_active_ratio(vocal_profile, cue.start_ms, cue.end_ms)
+                            < cfg.share_min_vocal_ratio
+                        ):
                             continue
                 else:
                     left_bound = max(prev_ends)

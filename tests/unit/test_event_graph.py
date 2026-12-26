@@ -274,3 +274,83 @@ def test_verify_multilingual_events_allows_potential_chorus_and_blocks_overlay_f
     assert "5" not in res.verified_track_ids
 
 
+def test_event_graph_2fps_two_frame_lyric_not_rejected_as_flash():
+    vp = _make_vocal_profile(60, [(5, 30)])
+    t1 = _track(
+        1,
+        10000,
+        10500,
+        "光を追う",
+        x1=0.25,
+        x2=0.75,
+        cy=0.82,
+        lang="ja",
+        layer_id=1,
+        layer_kind="sparse",
+        label="non_lyric",
+        decision="review",
+    )
+    t2 = _track(
+        2,
+        10000,
+        10500,
+        "Chasing the light",
+        x1=0.25,
+        x2=0.75,
+        cy=0.88,
+        lang="en",
+        layer_id=2,
+        layer_kind="sparse",
+        label="non_lyric",
+        decision="review",
+    )
+    t1["occurrences"] = [1, 2]
+    t2["occurrences"] = [1, 2]
+
+    flash_ja = _track(
+        3,
+        20000,
+        20000,
+        "閃光文字",
+        x1=0.25,
+        x2=0.75,
+        cy=0.82,
+        lang="ja",
+        layer_id=1,
+        layer_kind="sparse",
+        label="non_lyric",
+        decision="review",
+    )
+    flash_en = _track(
+        4,
+        20000,
+        20000,
+        "Flash word",
+        x1=0.25,
+        x2=0.75,
+        cy=0.88,
+        lang="en",
+        layer_id=2,
+        layer_kind="sparse",
+        label="non_lyric",
+        decision="review",
+    )
+    flash_ja["occurrences"] = [1]
+    flash_en["occurrences"] = [1]
+
+    res = verify_multilingual_lyric_events(
+        [t1, t2, flash_ja, flash_en],
+        frame_width=1920,
+        frame_height=1080,
+        duration_ms=60_000,
+        vocal_profile=vp,
+        sample_interval_ms=500,
+    )
+
+    assert "1" in res.verified_track_ids
+    assert "2" in res.verified_track_ids
+    assert "3" not in res.verified_track_ids
+    assert "4" not in res.verified_track_ids
+
+
+

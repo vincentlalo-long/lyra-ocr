@@ -2704,4 +2704,37 @@ def test_join_horizontal_same_y_fragments_skips_credit_and_oversized_boxes():
     assert len(res_big) == 2
 
 
+def test_share_solitary_uses_configured_share_min_vocal_ratio():
+    import numpy as np
+    from lyra_ocr.config import GroupingThresholds
+    from lyra_ocr.lyric.grouping import share_solitary_cross_layer_cues
+
+    cues: list[LyricCue] = []
+    for idx in range(8):
+        s = 5000 + idx * 4000
+        e = s + 2500
+        cues.append(LyricCue(start_ms=s, end_ms=e, text=f"日本語ライン{idx}", layer_id=1, lang="ja"))
+        cues.append(LyricCue(start_ms=s, end_ms=e, text=f"Dong loi tieng Viet {idx}", layer_id=2, lang="vi"))
+    cues.append(LyricCue(start_ms=0, end_ms=2000, text="Fly to the sky", layer_id=1, lang="en"))
+
+    # 2000ms = 40 frames at 50ms hop -> 10 active frames = 0.25 vocal ratio
+    vp = np.zeros(1000, dtype=np.float32)
+    vp[0:10] = 1.0
+
+    res_allow = share_solitary_cross_layer_cues(
+        cues,
+        vocal_profile=vp,
+        thresholds=GroupingThresholds(share_min_vocal_ratio=0.20),
+    )
+    assert any(c.layer_id == 2 and c.text == "Fly to the sky" for c in res_allow)
+
+    res_block = share_solitary_cross_layer_cues(
+        cues,
+        vocal_profile=vp,
+        thresholds=GroupingThresholds(share_min_vocal_ratio=0.35),
+    )
+    assert not any(c.layer_id == 2 and c.text == "Fly to the sky" for c in res_block)
+
+
+
 

@@ -560,7 +560,8 @@ def classify_track(
     # seconds, and are much wider than they are tall. They are not lyrics even
     # though they can fall inside a naive reading-zone test.
     if (
-        mean_cx >= cfg.chat_rail_min_cx
+        not in_lyric_layer
+        and mean_cx >= cfg.chat_rail_min_cx
         and area_ratio <= cfg.chat_rail_max_area_ratio
         and duration_ms <= cfg.chat_rail_max_dur_ms
         and aspect_ratio >= cfg.chat_rail_min_aspect_ratio
@@ -578,7 +579,7 @@ def classify_track(
     # Rule 3c: Chat-like content cues anywhere on screen. Review, never reject:
     # words like "stream" can legitimately appear in a lyric, but emoticons and
     # repeated exclamation marks are strong chat signatures.
-    if CHAT_CONTENT_RE.search(dominant_text):
+    if not in_lyric_layer and CHAT_CONTENT_RE.search(dominant_text):
         res = ClassificationResult(
             label="non_lyric",
             confidence=0.62,

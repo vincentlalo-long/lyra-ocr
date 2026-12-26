@@ -152,7 +152,12 @@ def _detect_static_overlay_ids(nodes: list[dict[str, Any]]) -> set[str]:
     return flagged
 
 
-def _temporal_lockstep(a: dict[str, Any], b: dict[str, Any]) -> bool:
+def _temporal_lockstep(
+    a: dict[str, Any],
+    b: dict[str, Any],
+    *,
+    min_lockstep_dur_ms: int = 600,
+) -> bool:
     """Return True when two tracks are temporally synchronized subtitle counterparts."""
     a_start, a_end = a["start_ms"], a["end_ms"]
     b_start, b_end = b["start_ms"], b["end_ms"]
@@ -165,7 +170,7 @@ def _temporal_lockstep(a: dict[str, Any], b: dict[str, Any]) -> bool:
     max_dur = max(a_dur, b_dur)
     union = a_dur + b_dur - ov
     iou = ov / union if union > 0 else 0.0
-    if iou >= 0.55 and min_dur >= 600:
+    if iou >= 0.55 and min_dur >= min_lockstep_dur_ms:
         return True
     # Allow a sustained multi-segment container track (e.g. 1 combined 2-line translation track)
     # tightly containing a sustained counterpart line with aligned onset or offset.
@@ -215,6 +220,7 @@ def verify_multilingual_lyric_events(
     title: str = "",
     artist: str = "",
     channel: str = "",
+    sample_interval_ms: int = 0,
 ) -> MultilingualEventVerification:
     """Identify tracks verified by cross-language temporal lockstep + vocal activity.
 
@@ -228,6 +234,16 @@ def verify_multilingual_lyric_events(
     eff_h = max(1, int(frame_height or 720))
     eff_dur = max(0, int(duration_ms or 0))
     h_labels = human_labels or {}
+    single_pad = (
+        min(300, max(100, sample_interval_ms // 2))
+        if sample_interval_ms > 0
+        else 300
+    )
+    min_non_lyric_dur = (
+        min(600, max(250, int(round(sample_interval_ms * 0.6))))
+        if sample_interval_ms > 0
+        else 600
+    )
 
     # 1. Extract lightweight spatial/temporal/text nodes for all tracks (needed for credit-wall check)
     all_nodes: list[dict[str, Any]] = []
@@ -240,7 +256,7 @@ def verify_multilingual_lyric_events(
         start_ms = int(tr.get("start_ms") or 0)
         end_ms = int(tr.get("end_ms") or start_ms)
         if end_ms <= start_ms:
-            end_ms = start_ms + 300
+            end_ms = start_ms + single_pad
         text = _track_dominant_text(tr)
         features = tr.get("features") or {}
         if not isinstance(features, dict):
@@ -340,7 +356,10 @@ def verify_multilingual_lyric_events(
 
         # Reject ultra-short single-frame flashes (scene text / wipe glitches) when not already lyric
         raw_dur = int(tr.get("end_ms") or 0) - int(tr.get("start_ms") or 0)
-        if raw_dur < 600 and tr.get("label") != "lyric":
+        n_occ = len(tr.get("occurrences") or [])
+        if tr.get("label") != "lyric" and (
+            (n_occ == 1 and raw_dur <= 0) or raw_dur < min_non_lyric_dur
+        ):
             continue
 
         # Respect human labels
@@ -420,7 +439,7 @@ def verify_multilingual_lyric_events(
                 break
             if a["eff_lang"] == b["eff_lang"]:
                 continue
-            if _temporal_lockstep(a, b) and _spatial_coherence(a, b):
+            if _temporal_lockstep(a, b, min_lockstep_dur_ms=min_non_lyric_dur) and _spatial_coherence(a, b):
                 union(i, j)
 
     components: dict[int, list[dict[str, Any]]] = defaultdict(list)
