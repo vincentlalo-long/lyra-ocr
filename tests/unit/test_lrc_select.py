@@ -175,7 +175,7 @@ def test_select_cues_chorus_rescue():
             "label": "lyric",
             "decision": "review",
             "confidence": 0.85,
-            "qa_flags": ["metadata_title_match", "title_match_outside_intro", "potential_chorus"],
+            "qa_flags": ["title_match_outside_intro", "potential_chorus"],
             "features": {"dominant_text": "CASTLE", "mean_centroid": [0.5, 0.85]},
             "segments": [{"segment_id": 0, "start_ms": 45000, "end_ms": 48000, "text": "CASTLE", "confidence": 0.85}],
         }
@@ -748,7 +748,6 @@ def test_select_cues_reference_rescue_blocks_phase8_non_lyric_flags():
     for flag in (
         "split_title_card_fragment",
         "long_lifetime_invariant",
-        "static_overlay_layer",
         "boundary_unvoiced_or_credit",
         "intro_outro_signoff",
         "intro_credit_pattern",
@@ -997,3 +996,45 @@ def test_select_cues_single_frame_padding_scales_with_sample_interval():
     assert len(cues_1000) == 1
     assert cues_1000[0].end_ms == 5300
 
+
+def test_select_cues_strip_trailing_staff_credit():
+    def _lyric_track(tid: int, layer_id: int, text: str, start_ms: int) -> dict:
+        return {
+            "track_id": tid,
+            "start_ms": start_ms,
+            "end_ms": start_ms + 3000,
+            "label": "lyric",
+            "decision": "accept",
+            "confidence": 0.95,
+            "bbox": [300, 600, 980, 650],
+            "features": {
+                "dominant_text": text,
+                "layer_id": layer_id,
+                "layer_kind": "lyric",
+                "lang": "ja-Latn",
+                "mean_centroid": [0.5, 0.85],
+            },
+            "segments": [
+                {
+                    "segment_id": 0,
+                    "start_ms": start_ms,
+                    "end_ms": start_ms + 3000,
+                    "text": text,
+                    "confidence": 0.95,
+                }
+            ],
+        }
+
+    tracks = [
+        # 16 ASCII letters before CJK credit suffix -> stripped and kept
+        _lyric_track(301, 1, "Kaze ga fuite iru yo 作詞: 山田", 10000),
+        # 11 ASCII letters (< 15 in select_cues) -> NOT stripped, rejected whole
+        _lyric_track(302, 2, "Kaze ga fuite 作詞: 山田", 15000),
+        # Non-CJK credit suffix -> NOT stripped, rejected whole
+        _lyric_track(303, 3, "We kept running in the rain Director: Alice", 20000),
+    ]
+    cues, skipped = select_cues(tracks, human_labels={})
+    assert [c.source_track_ids[0] for c in cues] == [301]
+    assert cues[0].text == "Kaze ga fuite iru yo"
+    skipped_by_tid = {s["track_id"]: s["reason"] for s in skipped}
+    assert skipped_by_tid == {302: "credit_or_staff_text", 303: "credit_or_staff_text"}

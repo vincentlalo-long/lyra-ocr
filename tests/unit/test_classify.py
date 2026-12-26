@@ -1097,7 +1097,8 @@ def test_blocked_rescue_qa_flags_has_no_ghost_flags_and_blocks_overlays():
     assert "boundary_credit_or_signoff" not in BLOCKED_RESCUE_QA_FLAGS
     assert "persistent_overlay" not in BLOCKED_RESCUE_QA_FLAGS
     assert "long_lifetime_invariant" in BLOCKED_RESCUE_QA_FLAGS
-    assert "static_overlay_layer" in BLOCKED_RESCUE_QA_FLAGS
+    assert "static_overlay_layer" not in BLOCKED_RESCUE_QA_FLAGS
+    assert "static_overlay_layer" in HARD_REJECT_QA_FLAGS
     assert BLOCKED_RESCUE_QA_FLAGS.issubset(HARD_REJECT_QA_FLAGS)
 
 
@@ -1156,8 +1157,14 @@ def test_confirmed_lyric_layer_beats_chat_rail_and_chat_content_rules():
     assert "chat_like_content" in res_c_content.qa_flags
 
 
+def test_strip_trailing_staff_credit():
+    from lyra_ocr.classify import strip_trailing_staff_credit
 
-
-
-
-
+    # CJK credit suffix stripped when Latin prefix has >= 12 ASCII letters
+    assert strip_trailing_staff_credit("Kaze ga fuite iru 作詞: 山田") == "Kaze ga fuite iru"
+    assert strip_trailing_staff_credit("Kaze ga fuite iru 作曲・編曲 山田") == "Kaze ga fuite iru"
+    # Short Latin prefix (< 12 ASCII letters) NOT stripped
+    assert strip_trailing_staff_credit("Kaze ga 作詞: 山田") == "Kaze ga 作詞: 山田"
+    assert strip_trailing_staff_credit("Kaze ga fuite 作詞: 山田", min_latin_chars=15) == "Kaze ga fuite 作詞: 山田"
+    # Non-CJK credit suffix NOT stripped
+    assert strip_trailing_staff_credit("We kept running in the rain Director: Alice") == "We kept running in the rain Director: Alice"

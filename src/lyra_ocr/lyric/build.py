@@ -1682,6 +1682,7 @@ def _align_layers_with_references(
                 layer_ref_source = best_bundle.source or reference_source
                 ref_bundle_warnings.extend(best_bundle.warnings)
                 layer_changed = False
+                pre_align_sig = _cue_group_signature(layer_cues)
                 if best_bundle.synced:
                     align_res = align_reference(
                         layer_cues,
@@ -1712,7 +1713,10 @@ def _align_layers_with_references(
                         reference_source = layer_ref_source
                     out_warnings.extend(overlap_warnings)
                     out_warnings.extend(gap_res.warnings)
-                    layer_changed = bool(align_res.replaced_count or gap_res.n_filled)
+                    layer_changed = (
+                        bool(align_res.replaced_count or gap_res.n_filled)
+                        or _cue_group_signature(layer_cues) != pre_align_sig
+                    )
                 else:
                     other_layer_cues = [
                         c for other_lid, lc in layer_groups.items() if other_lid != layer_id for c in lc
@@ -1732,7 +1736,10 @@ def _align_layers_with_references(
                     n_reference_gap_fills += filled_delta
                     if not reference_source and (align_res.replaced_count or filled_delta):
                         reference_source = layer_ref_source
-                    layer_changed = bool(align_res.replaced_count or filled_delta)
+                    layer_changed = (
+                        bool(align_res.replaced_count or filled_delta)
+                        or _cue_group_signature(layer_cues) != pre_align_sig
+                    )
 
                 for gc in layer_cues:
                     if gc.layer_id is None and layer_id is not None:
@@ -1766,10 +1773,12 @@ def _align_layers_with_references(
 
 def _cue_group_signature(
     cues: list[LyricCue],
-) -> list[tuple[int, int, int, str, Any, str, float]]:
-    return sorted(
-        (id(c), c.start_ms, c.end_ms, c.text, c.layer_id, c.lang, c.y_center)
-        for c in cues
+) -> tuple[tuple[int, int, str, str, str, float], ...]:
+    return tuple(
+        sorted(
+            (c.start_ms, c.end_ms, c.text, str(c.layer_id), c.lang, c.y_center)
+            for c in cues
+        )
     )
 
 
@@ -1796,6 +1805,7 @@ def _refine_and_sync_cues(
     include_review: bool,
     correction_cfg: CorrectionConfig,
     reference_cfg: ReferenceConfig,
+    post_step4_sig: tuple[tuple[int, int, str, str, str, float], ...] | None = None,
 ) -> tuple[list[LyricCue], list[str]]:
     """Run Step 6 consolidation/grouping/sharing/audit/ASR-align/forced-align and parallel sync."""
     if not did_pre_consolidate:
@@ -1824,7 +1834,6 @@ def _refine_and_sync_cues(
             sample_interval_ms=sample_interval_ms,
         )
 
-    pre_share_len = len(cues)
     cues = share_solitary_cross_layer_cues(
         cues,
         vocal_profile=vocal_profile,
@@ -1832,7 +1841,7 @@ def _refine_and_sync_cues(
         artist=m_artist,
         channel=m_channel,
     )
-    if len(cues) != pre_share_len:
+    if post_step4_sig is None or _cue_group_signature(cues) != post_step4_sig:
         cues = filter_boundary_unvoiced_and_distractor_cues(
             cues,
             skipped,
@@ -2210,6 +2219,7 @@ def build_lrc_from_artifacts(
         duration_ms=duration_ms, m_title=m_title, m_artist=m_artist, m_channel=m_channel,
         include_review=include_review, reference_cfg=reference_cfg,
     )
+    post_step4_sig = _cue_group_signature(cues)
 
     # 5. Per-layer reference alignment
     cues, reference_source, n_reference_matches, n_reference_gap_fills, reference_warnings, ref_bundle_warnings = (
@@ -2230,7 +2240,7 @@ def build_lrc_from_artifacts(
         vad_audio=vad_audio, asr_audio=asr_audio, vad_source=vad_source, duration_ms=duration_ms,
         frame_width=frame_width, frame_height=frame_height, m_title=m_title, m_artist=m_artist,
         m_channel=m_channel, sample_interval_ms=sample_interval_ms, include_review=include_review,
-        correction_cfg=correction_cfg, reference_cfg=reference_cfg,
+        correction_cfg=correction_cfg, reference_cfg=reference_cfg, post_step4_sig=post_step4_sig,
     )
     reference_warnings.extend(audit_warnings)
 

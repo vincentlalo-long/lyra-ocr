@@ -4417,3 +4417,158 @@ def test_build_lrc_skips_inner_ref_dedupe_when_no_matches_or_fills(tmp_path: Pat
     assert res["n_reference_gap_fills"] == 0
     assert res["n_cues"] == 2
     assert dedupe_calls == 1
+
+
+def test_build_lrc_runs_inner_ref_dedupe_when_reconcile_mutates_in_place(tmp_path: Path):
+    from lyra_ocr.lyric import grouping as real_grouping
+
+    artifacts_dir = tmp_path / "art_reconcile_inplace"
+    artifacts_dir.mkdir()
+    (artifacts_dir / "manifest.json").write_text(
+        json.dumps({"video_id": "rip", "probe": {"duration": 30.0, "width": 1280, "height": 720}}),
+        encoding="utf-8",
+    )
+    tracks = {
+        "tracks": [
+            {
+                "track_id": 1,
+                "start_ms": 5000,
+                "end_ms": 8000,
+                "label": "lyric",
+                "decision": "accept",
+                "confidence": 0.96,
+                "bbox": [300, 600, 980, 640],
+                "features": {"dominant_text": "Silver raindrops on glass", "layer_id": 1, "lang": "en", "mean_centroid": [0.5, 0.85]},
+                "segments": [{"segment_id": 0, "start_ms": 5000, "end_ms": 8000, "text": "Silver raindrops on glass", "confidence": 0.96}],
+            },
+            {
+                "track_id": 2,
+                "start_ms": 12000,
+                "end_ms": 15000,
+                "label": "lyric",
+                "decision": "accept",
+                "confidence": 0.96,
+                "bbox": [300, 600, 980, 640],
+                "features": {"dominant_text": "Lanterns drift across harbor", "layer_id": 1, "lang": "en", "mean_centroid": [0.5, 0.85]},
+                "segments": [{"segment_id": 0, "start_ms": 12000, "end_ms": 15000, "text": "Lanterns drift across harbor", "confidence": 0.96}],
+            },
+        ]
+    }
+    (artifacts_dir / "tracks.json").write_text(json.dumps(tracks), encoding="utf-8")
+
+    # Mutate timestamp in place while replaced_count == 0 and n_filled == 0
+    def mutating_reconcile(cues_in, bundle, **kwargs):
+        cues_in[0].start_ms += 100
+        return cues_in, []
+
+    unrelated_ref = "[00:05.00]Completely unrelated banana symphony\n[00:12.00]Quantum potato marching parade\n"
+    dedupe_calls = 0
+
+    def spy_dedupe(cues_in, **kwargs):
+        nonlocal dedupe_calls
+        dedupe_calls += 1
+        return real_grouping.dedupe_and_group(cues_in, **kwargs)
+
+    with (
+        patch("lyra_ocr.lyric.build.reconcile_reference_overlaps", side_effect=mutating_reconcile),
+        patch("lyra_ocr.lyric.build.dedupe_and_group", side_effect=spy_dedupe),
+    ):
+        res = build_lrc_from_artifacts(
+            artifacts_dir,
+            tmp_path / "rip.lrc",
+            reference_text=unrelated_ref,
+            force=True,
+        )
+
+    assert res["n_reference_matches"] == 0
+    assert res["n_reference_gap_fills"] == 0
+    assert res["n_cues"] == 2
+    assert dedupe_calls == 2
+
+
+def test_build_lrc_reruns_boundary_filter_on_text_time_mutation_or_shared_cue(tmp_path: Path):
+    from lyra_ocr.lyric import build as build_mod
+    from lyra_ocr.lyric.models import LyricCue
+
+    artifacts_dir = tmp_path / "art_step6_boundary_rerun"
+    artifacts_dir.mkdir()
+    (artifacts_dir / "manifest.json").write_text(
+        json.dumps({"video_id": "s6br", "probe": {"duration": 60.0, "width": 1280, "height": 720}}),
+        encoding="utf-8",
+    )
+    tracks = {
+        "tracks": [
+            {
+                "track_id": 1,
+                "start_ms": 10000,
+                "end_ms": 13000,
+                "label": "lyric",
+                "decision": "accept",
+                "confidence": 0.96,
+                "bbox": [300, 600, 980, 640],
+                "features": {"dominant_text": "Silver raindrops on glass", "layer_id": 1, "lang": "en", "mean_centroid": [0.5, 0.85]},
+                "segments": [{"segment_id": 0, "start_ms": 10000, "end_ms": 13000, "text": "Silver raindrops on glass", "confidence": 0.96}],
+            },
+            {
+                "track_id": 2,
+                "start_ms": 20000,
+                "end_ms": 23000,
+                "label": "lyric",
+                "decision": "accept",
+                "confidence": 0.96,
+                "bbox": [300, 600, 980, 640],
+                "features": {"dominant_text": "Lanterns drift across harbor", "layer_id": 1, "lang": "en", "mean_centroid": [0.5, 0.85]},
+                "segments": [{"segment_id": 0, "start_ms": 20000, "end_ms": 23000, "text": "Lanterns drift across harbor", "confidence": 0.96}],
+            },
+        ]
+    }
+    (artifacts_dir / "tracks.json").write_text(json.dumps(tracks), encoding="utf-8")
+
+    real_boundary = build_mod.filter_boundary_unvoiced_and_distractor_cues
+
+    # Case A: Step 5/6 mutates a cue's text/timestamp while keeping len(cues) unchanged
+    def mutating_share(cues_in, **kwargs):
+        cues_in[0].text = "Silver raindrops on the window"
+        cues_in[0].start_ms += 250
+        return cues_in
+
+    boundary_calls_a = 0
+
+    def spy_boundary_a(cues_in, skipped, **kwargs):
+        nonlocal boundary_calls_a
+        boundary_calls_a += 1
+        return real_boundary(cues_in, skipped, **kwargs)
+
+    with (
+        patch("lyra_ocr.lyric.build.share_solitary_cross_layer_cues", side_effect=mutating_share),
+        patch("lyra_ocr.lyric.build.filter_boundary_unvoiced_and_distractor_cues", side_effect=spy_boundary_a),
+    ):
+        build_lrc_from_artifacts(artifacts_dir, tmp_path / "s6br_a.lrc", force=True)
+    assert boundary_calls_a == 2
+
+    # Case B: share_solitary_cross_layer_cues adds a cue
+    def adding_share(cues_in, **kwargs):
+        return list(cues_in) + [
+            LyricCue(
+                start_ms=30000,
+                end_ms=33000,
+                text="Shared echo across layer",
+                layer_id=2,
+                lang="en",
+                y_center=0.72,
+            )
+        ]
+
+    boundary_calls_b = 0
+
+    def spy_boundary_b(cues_in, skipped, **kwargs):
+        nonlocal boundary_calls_b
+        boundary_calls_b += 1
+        return real_boundary(cues_in, skipped, **kwargs)
+
+    with (
+        patch("lyra_ocr.lyric.build.share_solitary_cross_layer_cues", side_effect=adding_share),
+        patch("lyra_ocr.lyric.build.filter_boundary_unvoiced_and_distractor_cues", side_effect=spy_boundary_b),
+    ):
+        build_lrc_from_artifacts(artifacts_dir, tmp_path / "s6br_b.lrc", force=True)
+    assert boundary_calls_b == 2

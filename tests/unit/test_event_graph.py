@@ -230,7 +230,8 @@ def test_verify_multilingual_events_allows_potential_chorus_and_blocks_overlay_f
             label="lyric",
             decision="accept",
         ),
-        # Blocked by static_overlay_layer
+        # Stale static_overlay_layer on a diverse non-repetitive lockstep pair is NOT blocked
+        # by BLOCKED_RESCUE_QA_FLAGS (genuine static overlays are blocked by _detect_static_overlay_ids)
         _track(
             5,
             120000,
@@ -271,7 +272,8 @@ def test_verify_multilingual_events_allows_potential_chorus_and_blocks_overlay_f
     assert "1" in res.verified_track_ids
     assert "2" in res.verified_track_ids
     assert "3" not in res.verified_track_ids
-    assert "5" not in res.verified_track_ids
+    assert "5" in res.verified_track_ids
+    assert "6" in res.verified_track_ids
 
 
 def test_event_graph_2fps_two_frame_lyric_not_rejected_as_flash():
@@ -352,5 +354,14 @@ def test_event_graph_2fps_two_frame_lyric_not_rejected_as_flash():
     assert "3" not in res.verified_track_ids
     assert "4" not in res.verified_track_ids
 
-
-
+    # The same 500ms pair IS rejected as a flash under 1fps default (sample_interval_ms=1000)
+    res_1fps = verify_multilingual_lyric_events(
+        [t1, t2],
+        frame_width=1920,
+        frame_height=1080,
+        duration_ms=60_000,
+        vocal_profile=vp,
+        sample_interval_ms=1000,
+    )
+    assert "1" not in res_1fps.verified_track_ids
+    assert "2" not in res_1fps.verified_track_ids

@@ -54,10 +54,10 @@ BLOCKED_RESCUE_QA_FLAGS: frozenset[str] = frozenset({
     "split_title_card_fragment",
     "boundary_unvoiced_or_credit",
     "long_lifetime_invariant",
-    "static_overlay_layer",
 })
 
 HARD_REJECT_QA_FLAGS: frozenset[str] = BLOCKED_RESCUE_QA_FLAGS | frozenset({
+    "static_overlay_layer",
     "high_spatial_variance",
     "vad_silent_overlay",
     "isolated_fragment_word",
